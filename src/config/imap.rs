@@ -39,6 +39,15 @@ source_config! {
         /// mail.qq.com and Fastmail require straight after authentication.
         #[serde(default, skip_serializing_if = "is_default")]
         pub id: ImapIdConfig,
+        /// How many UIDs one window of a round's `UID SEARCH` covers, 5,000
+        /// by default, from 1 to 65,535.
+        ///
+        /// A round reads the UID space window by window, one command each,
+        /// so no single search answer holds a whole mailbox's UIDs: a server
+        /// slow to answer one command takes a smaller window, one with a high
+        /// per-command cost a larger.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub search_window: Option<u32>,
     }
 }
 

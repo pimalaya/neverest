@@ -501,12 +501,24 @@ fn answer(command: &str, mailbox: &mut FakeMailbox, headers: &BTreeMap<u32, Vec<
         let header = upper
             .find("HEADER MESSAGE-ID ")
             .map(|at| command[at + 18..].trim_matches('"'));
+        // The UID set a windowed search names as its `UID` criterion, `*`
+        // when none: the answer must hold it.
+        let set = upper
+            .strip_prefix("UID SEARCH ")
+            .and_then(|rest| {
+                rest.split_whitespace()
+                    .skip_while(|word| *word != "UID")
+                    .nth(1)
+            })
+            .map(|set| set.to_ascii_uppercase())
+            .unwrap_or(String::from("*"));
         let uids: Vec<String> = mailbox
             .messages
             .iter()
             .filter(|message| {
                 header.is_none_or(|id| format!("<{}>", message.message_id).contains(id))
             })
+            .filter(|message| set == "*" || in_set(&set, message.uid))
             .map(|message| message.uid.to_string())
             .collect();
         out.extend_from_slice(format!("* SEARCH {}\r\n", uids.join(" ")).as_bytes());

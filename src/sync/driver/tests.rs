@@ -820,6 +820,7 @@ fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
             proxy: pimalaya_stream::proxy::Proxy::None,
             sasl_ir: None,
             auto_id: None,
+            search_window: std::num::NonZeroU32::new(5_000).unwrap(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,
@@ -1661,6 +1662,7 @@ fn bound_imap_messages(
             proxy: pimalaya_stream::proxy::Proxy::None,
             sasl_ir: None,
             auto_id: None,
+            search_window: std::num::NonZeroU32::new(5_000).unwrap(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,

@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the enumerate of a large IMAP mailbox failing `stream stopped responding after 60s`: a round's searches — its own listing, the undated search and the `enumerated` list of a narrowed round's last page — read the UID space in windows of the new `imap.search-window` UIDs (5,000 by default, from 1 to 65,535), one `UID SEARCH` per window, bounded by the `UIDNEXT` of the round's `SELECT`, so no single search answer holds a whole mailbox's UIDs (#41).
+
 ## [1.0.0] - 2026-11-26
 
 Neverest 1 is rebuilt around the pimdir store: every account syncs into one shared store, which the Pimalaya frontends read, search and queue their writes into. It syncs mail, contacts and calendars over IMAP, Gmail, Microsoft Graph, Google Calendar, Google People, CalDAV and CardDAV. The wizard is gone, unknown keys are refused, and `--json` follows the Pimalaya output contract.

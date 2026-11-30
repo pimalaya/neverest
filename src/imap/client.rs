@@ -10,7 +10,7 @@ use std::{
     ops::{Deref, DerefMut},
 };
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use io_imap::{
     client::{ImapClient as _, ImapClientStd as Inner, ImapClientStdConnectOptions},
     rfc3501::select::ImapMailboxSelectData,
@@ -59,6 +59,8 @@ pub struct ImapClient {
     qresync: bool,
     /// What the connection opened from, kept to open it again.
     opening: ImapAccount,
+    /// How many UIDs one window of a round's `UID SEARCH` covers.
+    pub(crate) search_window: NonZeroU32,
 }
 
 /// The UIDs left to list in a round of one mailbox, newest first.
@@ -87,6 +89,7 @@ impl ImapClient {
             proxy: Proxy::None,
             sasl_ir: None,
             auto_id: None,
+            search_window: NonZeroU32::new(SEARCH_WINDOW).expect("a non-zero default"),
         })
     }
 
@@ -120,6 +123,7 @@ impl ImapClient {
             undated_refused: false,
             qresync: false,
             opening,
+            search_window: account.search_window,
         };
         if client.capabilities.contains(&Capability::QResync) {
             let condstore = CapabilityEnable::CondStore;
@@ -236,6 +240,21 @@ impl DerefMut for ImapClient {
     }
 }
 
+/// How many UIDs one window of a round's `UID SEARCH` covers by default.
+pub const SEARCH_WINDOW: u32 = 5_000;
+
+/// The window `imap.search-window` names, its default where absent.
+///
+/// Zero and above 65,535 are refused: the window rides a `UID SEARCH`
+/// sequence set, which a `u32` UID bounds.
+pub fn search_window(configured: Option<u32>) -> Result<NonZeroU32> {
+    let window = configured.unwrap_or(SEARCH_WINDOW);
+    if window == 0 || window > u16::MAX as u32 {
+        bail!("imap.search-window is from 1 to 65,535, not {window}");
+    }
+    Ok(NonZeroU32::new(window).expect("checked above"))
+}
+
 /// The parameters the automatic `ID` (RFC 2971) of `config` sends, `None`
 /// when `auto` is off.
 ///
@@ -307,5 +326,14 @@ mod tests {
         assert!(supports_move(&caps(&["IMAP4rev2"])));
         assert!(supports_move(&caps(&["imap4rev2"])));
         assert!(!supports_move(&caps(&["IMAP4rev1", "UIDPLUS", "IDLE"])));
+    }
+
+    #[test]
+    fn a_search_window_is_defaulted_and_bounded() {
+        assert_eq!(search_window(None).unwrap().get(), SEARCH_WINDOW);
+        assert_eq!(search_window(Some(1)).unwrap().get(), 1);
+        assert_eq!(search_window(Some(65_535)).unwrap().get(), 65_535);
+        assert!(search_window(Some(0)).is_err());
+        assert!(search_window(Some(65_536)).is_err());
     }
 }

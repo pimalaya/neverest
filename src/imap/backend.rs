@@ -299,6 +299,7 @@ impl ImapClient {
         self.mark_selected(mailbox);
         let uid_validity = select.uid_validity.map(|v| v.get()).unwrap_or(0);
         let highest_mod_seq = select.highest_mod_seq.unwrap_or(0);
+        let uid_next = select.uid_next.map(|v| v.get());
         let empty = select.exists == Some(0);
 
         if renumbered(held, uid_validity) {
@@ -326,7 +327,7 @@ impl ImapClient {
                 .into_iter()
                 .filter(|uid| below.is_none_or(|below| *uid < below))
                 .collect(),
-            None => self.search_round(scope, None, below, empty)?,
+            None => self.search_round(scope, None, below, empty, uid_next)?,
         };
         let top = match cursor {
             Some(cursor) => cursor.top,
@@ -352,7 +353,7 @@ impl ImapClient {
         }
 
         if next.is_none() && cursor.is_some() {
-            page_uids.extend(self.search_round(scope, Some(top), None, empty)?);
+            page_uids.extend(self.search_round(scope, Some(top), None, empty, uid_next)?);
             page_uids.sort_unstable_by(|a, b| b.cmp(a));
             page_uids.dedup();
         }
@@ -361,7 +362,7 @@ impl ImapClient {
 
         let narrowed = narrows(scope);
         let enumerated = match narrowed && next.is_none() {
-            true => Some(self.search_all(empty)?),
+            true => Some(self.search_all(empty, uid_next)?),
             false => None,
         };
 
@@ -380,18 +381,20 @@ impl ImapClient {
         }))
     }
 
-    /// Every UID of the selected mailbox, by `UID SEARCH ALL`, as handles.
-    /// None when the `SELECT` stated it `empty`.
-    fn search_all(&mut self, empty: bool) -> Result<Vec<String>> {
+    /// Every UID of the selected mailbox, as handles, read in windows of
+    /// the source's `imap.search-window` UIDs (`UID SEARCH ALL` bounded by
+    /// each window's `UID` range), so no single answer holds a whole
+    /// mailbox's UIDs. None when the `SELECT` stated it `empty`.
+    ///
+    /// `uid_next` bounds the last window; `None` (a server that left it out)
+    /// walks the UID space until a window finds none, which the windows
+    /// before it keep finite.
+    fn search_all(&mut self, empty: bool, uid_next: Option<u32>) -> Result<Vec<String>> {
         if empty {
             return Ok(Vec::new());
         }
 
-        let found = self.search(
-            Vec1::from(SearchKey::All),
-            ImapMessageSearchOptions { uid: true },
-        )?;
-        let uids = rows_of("SEARCH", found)?;
+        let uids = self.search_uid_windows(SearchKey::All, uid_next)?;
         Ok(uids.into_iter().map(|uid| uid.get().to_string()).collect())
     }
 
@@ -426,12 +429,17 @@ impl ImapClient {
     /// A scope narrows by `SENTSINCE`/`SENTBEFORE` with a day's margin, plus a
     /// search for the undated, never asked again once refused (iCloud). `n:*`
     /// matches the top UID even below `n` (RFC 9051 §9), hence the filter.
+    /// The UID space is read in windows of the source's `imap.search-window`
+    /// UIDs, one command each, so no single answer holds a whole mailbox's
+    /// UIDs; `uid_next` bounds the last window, `None` walking the space
+    /// until a window finds none.
     fn search_round(
         &mut self,
         scope: &PimdirScope,
         above: Option<u32>,
         below: Option<u32>,
         empty: bool,
+        uid_next: Option<u32>,
     ) -> Result<Vec<u32>> {
         if empty {
             return Ok(Vec::new());
@@ -469,26 +477,32 @@ impl ImapClient {
         if criteria.is_empty() {
             criteria.push(SearchKey::All);
         }
-        let criteria = Vec1::try_from(criteria).map_err(|_| anyhow!("Empty IMAP search"))?;
 
-        let found = self.search(criteria, ImapMessageSearchOptions { uid: true })?;
-        let mut uids = rows_of("SEARCH", found)?;
+        let mut uids = self.search_windows(&criteria, uid_next)?;
 
         if narrowed && !self.undated_refused {
             let field = AString::try_from("Date").map_err(|_| anyhow!("Invalid IMAP field"))?;
             let empty = AString::try_from("").map_err(|_| anyhow!("Invalid IMAP value"))?;
             let mut undated = ranges;
             undated.push(SearchKey::Not(Box::new(SearchKey::Header(field, empty))));
-            let undated = Vec1::try_from(undated).map_err(|_| anyhow!("Empty IMAP search"))?;
-            match self.search(undated, ImapMessageSearchOptions { uid: true }) {
-                Ok(found) => uids.extend(rows_of("SEARCH", found)?),
-                Err(err) if err.status().is_some() => {
+            let undated = self.search_windows(&undated, uid_next);
+            let refused = undated
+                .as_ref()
+                .err()
+                .and_then(|err| {
+                    err.chain()
+                        .find_map(|cause| cause.downcast_ref::<ImapClientError>())
+                })
+                .is_some_and(|err| err.status().is_some());
+            match undated {
+                Ok(found) => uids.extend(found),
+                Err(_) if refused => {
                     warn!(
-                        "the server refused to search the messages with no Date ({err}), listing the dated ones"
+                        "the server refused to search the messages with no Date, listing the dated ones"
                     );
                     self.undated_refused = true;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             }
         }
 
@@ -500,6 +514,61 @@ impl ImapClient {
         uids.sort_unstable_by(|a, b| b.cmp(a));
         uids.dedup();
         Ok(uids)
+    }
+
+    /// `criteria` searched in windows of the source's `imap.search-window`
+    /// UIDs, one `UID SEARCH` per window, the answers joined.
+    ///
+    /// Each window adds its `UID` range beside `criteria`, so no single
+    /// answer holds a whole mailbox's UIDs. `uid_next` bounds the last
+    /// window; `None` (a server that left it out) walks the UID space until
+    /// a window finds none, which the windows before it keep finite.
+    fn search_windows(
+        &mut self,
+        criteria: &[SearchKey<'static>],
+        uid_next: Option<u32>,
+    ) -> Result<Vec<NonZeroU32>> {
+        let window = self.search_window.get();
+        let mut uids = Vec::new();
+        let mut from = 1u32;
+        loop {
+            let to = from.saturating_add(window - 1);
+            let to = uid_next.map_or(to, |next| to.min(next));
+            let range: SequenceSet = format!("{from}:{to}")
+                .as_str()
+                .try_into()
+                .map_err(|_| anyhow!("Invalid IMAP UID window {from}:{to}"))?;
+            let mut windowed = criteria.to_vec();
+            windowed.push(SearchKey::Uid(range));
+            let windowed = Vec1::try_from(windowed).map_err(|_| anyhow!("Empty IMAP search"))?;
+
+            let found = self.search(windowed, ImapMessageSearchOptions { uid: true })?;
+            let found = rows_of("SEARCH", found)?;
+            let last = found.iter().map(|uid| uid.get()).max();
+            uids.extend(found);
+
+            match (uid_next, last) {
+                (Some(next), _) if to >= next => break,
+                (_, Some(last)) if last < to => break,
+                (_, None) if to == u32::MAX => break,
+                _ => {}
+            }
+            from = match to.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+        }
+        Ok(uids)
+    }
+
+    /// One `SearchKey` searched in windows, [`Self::search_windows`] with a
+    /// single criterion.
+    fn search_uid_windows(
+        &mut self,
+        criterion: SearchKey<'static>,
+        uid_next: Option<u32>,
+    ) -> Result<Vec<NonZeroU32>> {
+        self.search_windows(&[criterion], uid_next)
     }
 
     /// The flags of a UID set, by `UID FETCH (UID FLAGS)`.
@@ -1990,12 +2059,88 @@ mod tests {
                 enumerated.map(|uids| uids.into_iter().map(String::from).collect());
             assert_eq!(page.enumerated, enumerated, "{case}");
             let sent = server.sent("UID SEARCH");
-            let all = sent[searches..]
+            // The enumerated list is read in UID windows, one command each,
+            // never one `UID SEARCH ALL` over the whole mailbox.
+            let windows = sent[searches..]
                 .iter()
-                .filter(|line| line.eq_ignore_ascii_case("UID SEARCH ALL"))
+                .filter(|line| line.to_ascii_uppercase().starts_with("UID SEARCH ALL UID "))
                 .count();
-            assert_eq!(all, 1, "{case}: {sent:?}");
+            assert!(windows >= 1, "{case}: {sent:?}");
+            assert!(
+                sent[searches..]
+                    .iter()
+                    .all(|line| !line.eq_ignore_ascii_case("UID SEARCH ALL")),
+                "{case}: {sent:?}"
+            );
         }
+    }
+
+    /// A mailbox over the window size is listed whole through several
+    /// windowed `UID SEARCH` commands, none holding the whole mailbox's
+    /// UIDs, and the `UIDNEXT` of the `SELECT` bounds the last window.
+    #[test]
+    fn a_mailbox_over_the_window_size_lists_through_windowed_searches() {
+        let server = FakeImap::start(
+            FakeMailbox {
+                uid_validity: 2,
+                highest_mod_seq: 9,
+                messages: (1..=7)
+                    .map(|uid| FakeMessage {
+                        uid,
+                        flags: Vec::new(),
+                        message_id: format!("m{uid}@x"),
+                    })
+                    .collect(),
+                states_exists: true,
+            },
+            false,
+        );
+        let mut client = ImapClient::connect(&server.url, &Tls::default(), false, None).unwrap();
+        client.search_window = NonZeroU32::new(3).unwrap();
+        let handles = HashSet::new();
+        let held = Held {
+            handles: &handles,
+            checkpoint: None,
+            coverage: None,
+        };
+        let request = PimdirEnumerate {
+            listing: PimdirListing::Round {
+                cursor: None,
+                band: false,
+            },
+            scope: PimdirScope::unbounded(),
+        };
+
+        let Listed::Page(page) = client.enumerate("INBOX", &request, held).unwrap() else {
+            panic!("a page");
+        };
+        let uids: Vec<_> = page.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            uids,
+            ["1", "2", "3", "4", "5", "6", "7"],
+            "every UID of the mailbox"
+        );
+
+        let sent = server.sent("UID SEARCH");
+        let windows: Vec<&String> = sent
+            .iter()
+            .filter(|line| line.to_ascii_uppercase().starts_with("UID SEARCH ALL UID "))
+            .collect();
+        // UIDs 1..=7 under a UIDNEXT of 8, windows of 3: 1:3, 4:6, 7:8.
+        assert_eq!(
+            windows,
+            [
+                &String::from("UID SEARCH ALL UID 1:3"),
+                &String::from("UID SEARCH ALL UID 4:6"),
+                &String::from("UID SEARCH ALL UID 7:8"),
+            ],
+            "three windows, the last bounded by UIDNEXT"
+        );
+        assert!(
+            sent.iter()
+                .all(|line| !line.eq_ignore_ascii_case("UID SEARCH ALL")),
+            "no whole-mailbox search: {sent:?}"
+        );
     }
 
     /// A server advertising QRESYNC and enabling nothing (iCloud answers

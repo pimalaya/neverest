@@ -20,6 +20,7 @@
 
 use std::{
     collections::HashMap,
+    num::NonZeroU32,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -70,6 +71,8 @@ use crate::config::{
 #[cfg(any(feature = "carddav", feature = "caldav"))]
 use crate::dav::client::DavKind;
 use crate::error::{ErrorCode, Failure};
+#[cfg(feature = "imap")]
+use crate::imap::client::search_window;
 #[cfg(feature = "msgraph")]
 use crate::msgraph::client::{GraphKind, SeriesClips, SizeHints};
 #[cfg(any(
@@ -352,6 +355,7 @@ impl SourceAccountBackend {
                     proxy: proxy(resolver)?,
                     sasl_ir: config.sasl_ir,
                     auto_id: crate::imap::client::auto_id(&config.id)?,
+                    search_window: search_window(config.search_window)?,
                 }))
             }
             #[cfg(feature = "carddav")]
@@ -470,6 +474,8 @@ pub struct ImapAccount {
     /// The parameters of the `ID` sent after authentication, `None` sending
     /// none.
     pub auto_id: Option<Vec<(IString<'static>, NString<'static>)>>,
+    /// How many UIDs one window of a round's `UID SEARCH` covers.
+    pub search_window: NonZeroU32,
 }
 
 /// A resolved DAV endpoint, `kind` telling CardDAV and CalDAV apart.

@@ -25,6 +25,7 @@
 #imap.sasl-ir = false			# inline the credentials, unset following SASL-IR, false for Coremail
 #imap.id.auto = false			# send ID once signed in, as QQ Mail and Fastmail want
 #imap.id.fields.name = true		# what ID sends: true neverest's value, false NIL
+#imap.search-window = 5000		# UIDs one window of a round's UID SEARCH covers, 1 to 65535
 
 #imap.sasl.plain.username = "alice@example.org"	# PLAIN; login and scram-sha-256 take the same keys
 #imap.sasl.plain.password.command = "exit 127"	# prints the password

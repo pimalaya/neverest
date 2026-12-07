@@ -186,6 +186,18 @@ impl GmailClientMethods for GmailHost {
     }
 }
 
+/// A `messages.send` that failed.
+#[derive(Debug)]
+pub struct SendRawFailure {
+    /// The client error, its status read off it.
+    pub error: GmailClientError,
+    /// Whether the request went whole and no answer was read whole.
+    ///
+    /// The message may have been taken. A status or a redirect is an answer;
+    /// one that did not parse may be a 2xx, so it counts as none.
+    pub unanswered: bool,
+}
+
 /// The live Gmail session of one side.
 pub struct GmailClient {
     /// The connections to the API and to the batch endpoint, each opened at
@@ -1144,15 +1156,23 @@ impl GmailClient {
     /// SENT itself, and returns the id Gmail gave it.
     ///
     /// Sent again on a refusal alone ([`create`](Self::create)). Gmail reads
-    /// the recipients from the headers, `Bcc` included and stripped: other
-    /// envelope ones are lost.
-    pub fn send_raw(&mut self, raw: &[u8]) -> Result<String, GmailClientError> {
+    /// the recipients from the headers, `Bcc` included and stripped. A
+    /// failure tells, as a Graph send's, whether it went whole unanswered.
+    pub fn send_raw(&mut self, raw: &[u8]) -> Result<String, SendRawFailure> {
         let message = GmailMessage {
             raw: Some(encode_raw(raw)),
             ..Default::default()
         };
-        self.create(units::MESSAGE_SEND, |client| client.message_send(&message))
-            .map(|sent| sent.id)
+        let error = match self.create(units::MESSAGE_SEND, |client| client.message_send(&message)) {
+            Ok(sent) => return Ok(sent.id),
+            Err(error) => error,
+        };
+        let verdict = matches!(
+            &error,
+            GmailClientError::Send(GmailSendError::Api(_) | GmailSendError::UnexpectedRedirect(_))
+        );
+        let unanswered = !verdict && self.host.exchange().written;
+        Err(SendRawFailure { error, unanswered })
     }
 
     /// Adds the label of `collection` to the message `id`, the one way a
@@ -2484,11 +2504,77 @@ mod tests {
 
         let invalid = r#"{"error":{"code":400,"message":"Recipient address required","errors":[{"reason":"invalidArgument"}]}}"#;
         api.answer(json("400 Bad Request", invalid));
-        let err = client.send_raw(raw).unwrap_err();
+        let failure = client.send_raw(raw).unwrap_err();
         assert!(
-            matches!(&err, GmailClientError::Send(GmailSendError::Api(api)) if api.status == 400),
-            "{err:#}"
+            matches!(&failure.error, GmailClientError::Send(GmailSendError::Api(api)) if api.status == 400),
+            "{:#}",
+            failure.error
         );
+        assert!(!failure.unanswered, "a status answers the request");
+    }
+
+    /// A send written whole, then cut off unanswered, may have been taken:
+    /// never sent again, and told unanswered.
+    #[test]
+    fn a_send_written_whole_and_not_answered_whole_is_unanswered() {
+        let raw = b"Subject: hi\r\n\r\nhi";
+        let labels = || Step::Reply(json("200 OK", r#"{"labels":[]}"#));
+        let cut = Step::Reply(b"HTTP/1.1 200 O".to_vec());
+        for (dead, after) in [
+            (Step::EndUnseen, vec![]),
+            (Step::ResetUnseen, vec![]),
+            (Step::Timeout, vec![]),
+            (cut, vec![Step::Close]),
+        ] {
+            let mut script = vec![labels(), dead];
+            script.extend(after);
+            let api = Server::new(vec![script, vec![labels()]]);
+            let (mut client, _, _) = scripted();
+            client.host = scripted::host(api.clone());
+
+            client.list_labels().unwrap();
+            let failure = client.send_raw(raw).unwrap_err();
+            assert!(failure.unanswered, "{failure:?}");
+            let sends = api
+                .requests()
+                .concat()
+                .into_iter()
+                .filter(|line| line.contains("messages/send"))
+                .count();
+            assert_eq!(sends, 1, "a send is never sent again");
+        }
+    }
+
+    /// A send whose request could not be written over a reused connection
+    /// went nowhere.
+    #[test]
+    fn a_send_not_written_whole_is_answered_as_never_sent() {
+        let raw = b"Subject: hi\r\n\r\nhi";
+        let labels = Step::Reply(json("200 OK", r#"{"labels":[]}"#));
+        let api = Server::new(vec![vec![labels, Step::Broken]]);
+        let (mut client, _, _) = scripted();
+        client.host = scripted::host(api.clone());
+
+        client.list_labels().unwrap();
+        let failure = client.send_raw(raw).unwrap_err();
+        assert!(!failure.unanswered, "{failure:?}");
+    }
+
+    /// A send refused before any request went nowhere, whatever the
+    /// exchange before it wrote.
+    #[test]
+    fn a_send_refused_before_any_request_is_answered_as_never_sent() {
+        let raw = b"Subject: hi\r\n\r\nhi";
+        let labels = Step::Reply(json("200 OK", r#"{"labels":[]}"#));
+        let api = Server::new(vec![vec![labels]]);
+        let (mut client, _, _) = scripted();
+        client.host = scripted::host(api.clone());
+
+        client.list_labels().unwrap();
+        client.host.context.http_auth = SecretString::from("Bearer \n");
+        let failure = client.send_raw(raw).unwrap_err();
+        assert!(!failure.unanswered, "{failure:?}");
+        assert_eq!(api.requests().concat().len(), 1, "nothing sent");
     }
 
     /// A fresh stream reaches the API's own origin, never another.

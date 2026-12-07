@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed a Gmail send whose request never went out whole (a write failing on a reused connection) being parked unconfirmed: it stays pending and goes again at the next run, as a Microsoft Graph send does. A send that went out whole and lost its answer is still parked unconfirmed, never sent twice.
 - Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`.
 
 ### Security

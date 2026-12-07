@@ -184,7 +184,7 @@ pub(super) fn run_local(
         mode,
     };
     let fresh = record_listing(
-        &stores[0],
+        &mut stores[0],
         &declaring,
         state,
         source_name,
@@ -355,18 +355,20 @@ impl Declaring<'_> {
             warn!("cannot declare what the sources hold after a listing: {err:#}");
         }
     }
+}
 
-    /// Records `source` as syncing `collections` from their listing on.
-    ///
-    /// The declaration that follows then holds before their first checkpoint
-    /// ([`register_syncing`]); a failure is logged, the first item sync
-    /// records it.
-    pub(super) fn register(&self, source: &str, collections: &[String]) {
-        match register_syncing(self.dir, source, collections) {
-            Ok(0) => {}
-            Ok(n) => debug!("{source} registered as syncing {n} new collection(s)"),
-            Err(err) => warn!("cannot record {source} as syncing what it listed: {err:#}"),
-        }
+/// Records the source `store` acts as syncing `collections` from their
+/// listing on.
+///
+/// The declaration that follows then holds before their first checkpoint
+/// (pimdir STORAGE §15.6), a held checkpoint kept; a failure is logged, the
+/// first item sync records it.
+pub(super) fn register_listed(store: &mut PimdirSourceStore, collections: &[String]) {
+    let source = store.source().to_owned();
+    match store.register(collections) {
+        Ok(0) => {}
+        Ok(n) => debug!("{source} registered as syncing {n} new collection(s)"),
+        Err(err) => warn!("cannot record {source} as syncing what it listed: {err}"),
     }
 }
 
@@ -389,7 +391,7 @@ pub(super) struct Listing<'a> {
 /// then the source registered and declared again, so a calendar met first is
 /// gated from its listing on (pimdir STORAGE §15.6), dry runs aside.
 pub(super) fn record_listing(
-    store: &PimdirSourceStore,
+    store: &mut PimdirSourceStore,
     declaring: &Declaring<'_>,
     state: &mut AccountState,
     source: &str,
@@ -422,7 +424,7 @@ pub(super) fn record_listing(
 
     if !dry_run {
         let kept: Vec<String> = listing.kept.iter().map(|id| hub_id(source, id)).collect();
-        declaring.register(source, &kept);
+        register_listed(store, &kept);
         declaring.again(state);
     }
     Ok(fresh)

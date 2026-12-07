@@ -127,7 +127,7 @@ use crate::{
         },
         run_verb, run_verb_paged, source_id,
         state::{AccountState, LookedUpRoles, StoreState},
-        storage::{HydrationSide, hydration_targets, load_side, projection_view, register_syncing},
+        storage::{HydrationSide, hydration_targets, load_side, projection_view},
         submit,
     },
     throttle,

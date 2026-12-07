@@ -7,20 +7,14 @@
 //! This module adds the multi-source reads the driver needs on top of that
 //! seam: [`load_side`] reads through one source handle, its own bindings and
 //! pending work, [`projection_view`] and [`hydration_targets`] the whole hub.
-//! [`register_syncing`] records a source syncing before its first checkpoint.
 
-use std::path::Path;
-
-use anyhow::{Context, Result};
 use io_pimdir::{
     client::{PimdirError, PimdirSourceStore, PimdirStore},
     collection::PimdirCollectionId,
     hub::PimdirSourceId,
     load::PimdirLoadSelection,
     placement::{PimdirHandle, PimdirPlacement},
-    sql,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, named_params};
 
 use crate::sync::source_id;
 
@@ -138,45 +132,6 @@ pub fn hydration_targets(
     }
 
     Ok(out)
-}
-
-/// Records `source` as syncing each of `collections` (already in the store)
-/// it holds no state in yet, with no checkpoint, answering how many.
-///
-/// The store counts a source syncing from its `sources` row (STORAGE §15.6),
-/// so its declarations hold from the listing on; a row there is kept, its
-/// checkpoint the next delta's base. io-pimdir has no owner write for it.
-pub fn register_syncing(dir: &Path, source: &str, collections: &[String]) -> Result<usize> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let mut conn = Connection::open_with_flags(dir.join("pimdir.db"), flags)
-        .context("Open the store to record the sources syncing it")?;
-    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 30000;")?;
-    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-    let mut registered = 0;
-    for collection in collections {
-        let key = named_params! { ":collection": collection, ":source": source };
-        let held = tx
-            .query_row(sql::LOAD_CHECKPOINT, key, |_| Ok(()))
-            .optional()?
-            .is_some();
-        if held {
-            continue;
-        }
-        tx.execute(
-            sql::UPSERT_CHECKPOINT,
-            named_params! {
-                ":collection": collection,
-                ":source": source,
-                ":checkpoint": None::<Vec<u8>>,
-            },
-        )
-        .with_context(|| format!("Record {source} as syncing {collection}"))?;
-        registered += 1;
-    }
-
-    tx.commit()?;
-    Ok(registered)
 }
 
 #[cfg(test)]

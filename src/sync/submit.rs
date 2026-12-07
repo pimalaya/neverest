@@ -43,7 +43,7 @@ use crate::account::SmtpAccount;
 use crate::error::ErrorCode;
 use crate::error::Failure;
 #[cfg(feature = "gmail")]
-use crate::gmail::client::GmailClient;
+use crate::gmail::client::{GmailClient, SendRawFailure};
 #[cfg(feature = "msgraph")]
 use crate::msgraph::client::{GraphClient, SendMimeFailure};
 #[cfg(feature = "smtp")]
@@ -54,8 +54,6 @@ use anyhow::Context;
 use anyhow::{Result, anyhow};
 #[cfg(feature = "gmail")]
 use io_gmail::v1::{client::GmailClientError, send::GmailSendError};
-#[cfg(feature = "gmail")]
-use io_http::coroutine::HttpSendError;
 #[cfg(any(feature = "smtp", feature = "msgraph", feature = "gmail"))]
 use io_pimdir::client::blobs::PimdirBlobs;
 use io_pimdir::{
@@ -705,12 +703,12 @@ pub fn deliver(
         }
         #[cfg(feature = "gmail")]
         Link::Gmail(client) => {
-            let error = match client.send_raw(&bytes) {
+            let failure = match client.send_raw(&bytes) {
                 Ok(id) => return Ok(Some(id)),
-                Err(error) => error,
+                Err(failure) => failure,
             };
-            let (status, taken) = gmail_verdict(&error);
-            let error = anyhow!(error).context("Gmail send error");
+            let (status, taken) = gmail_verdict(&failure);
+            let error = anyhow!(failure.error).context("Gmail send error");
             let failure = gmail_disposition(status, taken).with(error);
             if status.is_none() {
                 channel.lost = Some(format!("the send channel broke: {:#}", failure.error()));
@@ -725,22 +723,17 @@ pub fn deliver(
 /// What a failed Gmail send says: the status Gmail answered, `None` when it
 /// read none, and whether the request may have been taken by then.
 ///
-/// A request refused before any byte left (an argument, its URL, a
-/// connection that could not be opened) was not taken; any failure once
-/// the exchange started may have been.
+/// As a Graph send: a request that did not go whole (refused, never
+/// connected, a write that failed) was not taken; one that went whole and
+/// read no answer whole may have been.
 #[cfg(feature = "gmail")]
-fn gmail_verdict(error: &GmailClientError) -> (Option<u16>, bool) {
-    match error {
+fn gmail_verdict(failure: &SendRawFailure) -> (Option<u16>, bool) {
+    match &failure.error {
         GmailClientError::Send(GmailSendError::Api(api)) => (Some(api.status), false),
-        GmailClientError::Send(
-            GmailSendError::ParseUrl(_)
-            | GmailSendError::SerializeRequest(_)
-            | GmailSendError::InvalidRequest(_)
-            | GmailSendError::Send(HttpSendError::Connect(_)),
-        ) => (None, false),
-        _ => (None, true),
+        _ => (None, failure.unanswered),
     }
 }
+
 /// Whether a failed submission wrote the data's final `.` and read no reply
 /// to it: the server may have taken the message (RFC 5321 §4.1.1.4).
 #[cfg(feature = "smtp")]
@@ -935,13 +928,16 @@ mod dispositions {
         }
     }
 
-    /// A Gmail send whose connection could not be opened wrote nothing and
-    /// was not taken; one lost once the exchange started may have been.
+    /// A Gmail send whose connection could not be opened was not taken.
+    ///
+    /// One that went whole and lost its answer may have been; a status
+    /// answers, whatever the exchange.
     #[cfg(feature = "gmail")]
     #[test]
     fn a_gmail_send_lost_before_its_connection_was_not_taken() {
         use io_free::net::NetError;
         use io_gmail::v1::send::GmailApiError;
+        use io_http::coroutine::HttpSendError;
 
         let send = |err| GmailClientError::Send(GmailSendError::Send(err));
         let api = GmailApiError {
@@ -951,18 +947,26 @@ mod dispositions {
         let cases = [
             (
                 send(HttpSendError::Connect(NetError::TimedOut)),
+                false,
                 None,
                 false,
             ),
-            (send(HttpSendError::Net(NetError::TimedOut)), None, true),
+            (
+                send(HttpSendError::Net(NetError::TimedOut)),
+                true,
+                None,
+                true,
+            ),
             (
                 GmailClientError::Send(GmailSendError::Api(Box::new(api))),
+                false,
                 Some(500),
                 false,
             ),
         ];
-        for (error, status, taken) in cases {
-            assert_eq!(gmail_verdict(&error), (status, taken), "{error:?}");
+        for (error, unanswered, status, taken) in cases {
+            let failure = SendRawFailure { error, unanswered };
+            assert_eq!(gmail_verdict(&failure), (status, taken), "{failure:?}");
         }
     }
 

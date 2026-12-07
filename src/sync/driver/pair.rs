@@ -158,8 +158,8 @@ impl PairTaskless {
     }
 }
 
-/// Records what one pair's listings state of tasks, registers `common` and
-/// declares the account again, before any item of the pair moves.
+/// Records what one pair's listings state of tasks, registers `common` for
+/// `store`'s source and declares the account again, before any item moves.
 ///
 /// A task in a hub calendar crosses, so a calendar either endpoint keeps from
 /// tasks takes none (pimdir STORAGE §15.6). Until every target has listed the
@@ -167,20 +167,21 @@ impl PairTaskless {
 pub(super) fn record_pair_listing(
     declaring: &Declaring<'_>,
     state: &mut AccountState,
-    namespace: &str,
+    store: &mut PimdirSourceStore,
     taskless: &mut PairTaskless,
     listings: [&[Collection]; 2],
     common: &[String],
     dry_run: bool,
 ) {
+    let namespace = store.source().to_owned();
     for listed in listings {
-        taskless.listed.extend(taskless_ids(namespace, listed));
+        taskless.listed.extend(taskless_ids(&namespace, listed));
     }
     let known = taskless.previous.union(&taskless.listed).cloned().collect();
-    record_taskless(state, namespace, &known);
+    record_taskless(state, &namespace, &known);
 
     if !dry_run {
-        declaring.register(namespace, common);
+        register_listed(store, common);
         declaring.again(state);
     }
 }
@@ -436,7 +437,7 @@ impl OpenPair {
         record_pair_listing(
             &declaring,
             state,
-            namespace,
+            &mut self.left_store,
             taskless,
             [&left_listed, &right_listed],
             &syncing,

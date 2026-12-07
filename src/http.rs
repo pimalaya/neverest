@@ -188,7 +188,7 @@ impl<C> HttpHost<C> {
     }
 
     /// What the last exchange of [`HttpHost::pump`] did on the network.
-    #[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
+    #[cfg_attr(not(any(feature = "gmail", feature = "msgraph")), allow(dead_code))]
     pub fn exchange(&self) -> Exchange {
         self.exchange
     }

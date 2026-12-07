@@ -3144,7 +3144,7 @@ fn a_target_s_events_only_calendar_refuses_a_task_before_it_is_queued() {
     record_pair_listing(
         &declaring,
         &mut state,
-        "caldav",
+        &mut open_store(dir.path(), "caldav", "live").unwrap(),
         &mut taskless,
         [&source, &target],
         &[],
@@ -3209,7 +3209,7 @@ fn a_calendar_met_mid_run_is_gated_from_its_first_item_sync() {
     let mut state = AccountState::default();
     declare(dir.path(), "live", &config, &mode, &state).unwrap();
 
-    let store = open_store(dir.path(), "caldav", "live").unwrap();
+    let mut store = open_store(dir.path(), "caldav", "live").unwrap();
     let listed = [
         calendar("events", Some(false)),
         calendar("work", Some(true)),
@@ -3223,7 +3223,7 @@ fn a_calendar_met_mid_run_is_gated_from_its_first_item_sync() {
         roles: None,
     };
     record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3258,7 +3258,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
     let config: AccountConfig = toml::from_str(CALDAV).unwrap();
     let mode = config.mode().unwrap();
     declare(dir.path(), "live", &config, &mode, &state).unwrap();
-    let store = open_store(dir.path(), "caldav", "live").unwrap();
+    let mut store = open_store(dir.path(), "caldav", "live").unwrap();
     store
         .ensure_collection("caldav/events", "text/calendar")
         .unwrap();
@@ -3279,7 +3279,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
     };
 
     let fresh = record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3291,7 +3291,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
 
     assert_eq!(fresh, ["work"]);
     let again = record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3337,7 +3337,7 @@ fn record_local(dir: &Path, state: &mut AccountState, listed: &[Collection]) {
         config: &config,
         mode: &mode,
     };
-    let store = open_store(dir, "caldav", "live").unwrap();
+    let mut store = open_store(dir, "caldav", "live").unwrap();
     let names = names_by_id(listed);
     let kept: Vec<String> = listed.iter().map(|c| c.id.clone()).collect();
     let listing = Listing {
@@ -3347,7 +3347,7 @@ fn record_local(dir: &Path, state: &mut AccountState, listed: &[Collection]) {
         roles: None,
     };
     record_listing(
-        &store,
+        &mut store,
         &declaring,
         state,
         "caldav",
@@ -3473,7 +3473,7 @@ fn a_pair_s_listed_calendar_refuses_a_task_before_its_first_sync() {
     record_pair_listing(
         &declaring,
         &mut state,
-        "caldav",
+        &mut open_store(dir.path(), "caldav", "live").unwrap(),
         &mut taskless,
         [&source, &target],
         &common,

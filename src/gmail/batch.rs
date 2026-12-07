@@ -366,18 +366,16 @@ pub fn read_all<B: Batcher>(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use io_gmail::{
-        coroutine::*,
-        v1::{
-            batch::{GmailBatch, GmailBatchRequest},
-            client::GmailClientStd,
-            rest::messages::encode_raw,
-            send::{GmailSendError, GmailSendOutput},
-        },
+    use io_gmail::v1::{
+        batch::GmailBatchRequest, client::GmailClient as _, rest::messages::encode_raw,
     };
 
     use super::*;
-    use crate::error::{ErrorCode, Failure};
+    use crate::{
+        error::{ErrorCode, Failure},
+        gmail::client::scripted::host,
+        scripted::Server,
+    };
 
     /// The per-minute quota refusal Gmail answered on 2026-10-07, its
     /// project number made up.
@@ -449,28 +447,6 @@ mod tests {
         serde_json::json!({ "id": id, "labelIds": ["INBOX"], "sizeEstimate": size }).to_string()
     }
 
-    /// Runs a Gmail coroutine against one canned answer.
-    fn drive<C, T>(mut coroutine: C, answer: &[u8]) -> Result<GmailSendOutput<T>, GmailSendError>
-    where
-        C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-    {
-        let mut answered = false;
-        let mut arg: Option<&[u8]> = None;
-        loop {
-            match coroutine.resume(arg.take()) {
-                GmailCoroutineState::Complete(result) => return result,
-                GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-                GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                    arg = Some(match answered {
-                        false => answer,
-                        true => &[],
-                    });
-                    answered = true;
-                }
-            }
-        }
-    }
-
     /// A batch answer: one part per `(id, status, body)`, in the order
     /// given, which Google does not promise to keep.
     pub fn batch_answer(parts: &[(&str, &str, String)]) -> Vec<u8> {
@@ -501,13 +477,8 @@ mod tests {
             .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
             .collect::<Result<_, _>>()
             .unwrap();
-        let client = GmailClientStd::new(
-            std::io::Cursor::new(Vec::new()),
-            "token",
-            Default::default(),
-        );
-        let batch = GmailBatch::new(&client.auth, &requests).unwrap();
-        drive(batch, &batch_answer(parts)).unwrap().response
+        let mut gmail = host(Server::replying([batch_answer(parts)]));
+        gmail.batch(&requests).unwrap()
     }
 
     /// An id with no part in the answer (e5) is busy.

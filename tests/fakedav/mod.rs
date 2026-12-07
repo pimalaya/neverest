@@ -13,6 +13,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{Arc, Mutex},
     thread,
+    time::Duration,
 };
 
 /// The sync token of the spare book, which never changes.
@@ -38,6 +39,15 @@ pub struct Faults {
     /// The cards of `/dav/other/` a `sync-collection` delta lists as
     /// changed.
     pub foreign_changed: Vec<&'static str>,
+    /// Whether the server closes the connection after each answer without
+    /// saying so.
+    pub close: bool,
+    /// Whether the server holds every REPORT unanswered until the fault is
+    /// lifted.
+    pub stall: bool,
+    /// Whether the server applies a PUT, then closes the connection without
+    /// answering it.
+    pub lose_put_answer: bool,
 }
 
 #[derive(Default)]
@@ -52,6 +62,11 @@ struct State {
     deleted: bool,
     /// Whether the home set also lists an empty book at `/dav/spare/`.
     spare: bool,
+    /// Whether the collection is a calendar of iCalendar objects rather than
+    /// an address book (RFC 4791).
+    calendar: bool,
+    /// Whether a REPORT is held by the `stall` fault.
+    stalled: bool,
 }
 
 /// A fake server running in the background, for as long as the test.
@@ -64,9 +79,21 @@ pub struct FakeDav {
 impl FakeDav {
     /// Starts a server holding no card.
     pub fn start() -> Self {
+        Self::start_with(false)
+    }
+
+    /// Starts a server whose collection is a calendar holding no object.
+    pub fn start_calendar() -> Self {
+        Self::start_with(true)
+    }
+
+    fn start_with(calendar: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let state = Arc::new(Mutex::new(State::default()));
+        let state = Arc::new(Mutex::new(State {
+            calendar,
+            ..State::default()
+        }));
 
         let shared = state.clone();
         thread::spawn(move || {
@@ -123,6 +150,11 @@ impl FakeDav {
         self.state.lock().unwrap().faults = faults;
     }
 
+    /// Whether a REPORT is held by the `stall` fault.
+    pub fn stalled(&self) -> bool {
+        self.state.lock().unwrap().stalled
+    }
+
     /// The requests read with `method`, as `<method> <path>`.
     pub fn requests(&self, method: &str) -> Vec<String> {
         let prefix = format!("{method} ");
@@ -169,10 +201,28 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         }
         let body = String::from_utf8_lossy(&body).into_owned();
 
-        let (status, headers, out) = {
+        if method == "REPORT" && state.lock().unwrap().faults.stall {
+            state.lock().unwrap().stalled = true;
+            while state.lock().unwrap().faults.stall {
+                thread::sleep(Duration::from_millis(10));
+            }
+            state.lock().unwrap().stalled = false;
+        }
+
+        let (status, headers, out, close) = {
             let mut state = state.lock().unwrap();
             state.requests.push(format!("{method} {path}"));
-            answer(&mut state, &method, &path, &body)
+            let close = state.faults.close;
+            let lost = state.faults.lose_put_answer && method == "PUT";
+            let (status, mut headers, mut out) = answer(&mut state, &method, &path, &body);
+            if state.calendar {
+                out = as_calendar(&out);
+                headers = headers.iter().map(|header| as_calendar(header)).collect();
+            }
+            if lost {
+                return;
+            }
+            (status, headers, out, close)
         };
 
         let mut response = format!("HTTP/1.1 {status}\r\n");
@@ -182,10 +232,22 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
         }
         response.push_str(&format!("Content-Length: {}\r\n\r\n", out.len()));
         response.push_str(&out);
-        if writer.write_all(response.as_bytes()).is_err() {
+        if writer.write_all(response.as_bytes()).is_err() || close {
             return;
         }
     }
+}
+
+/// A CardDAV answer turned into the CalDAV one, names and media type.
+fn as_calendar(text: &str) -> String {
+    text.replace(
+        "urn:ietf:params:xml:ns:carddav",
+        "urn:ietf:params:xml:ns:caldav",
+    )
+    .replace("<c:addressbook/>", "<c:calendar/>")
+    .replace("c:addressbook-multiget", "c:calendar-multiget")
+    .replace("c:address-data", "c:calendar-data")
+    .replace("text/vcard", "text/calendar")
 }
 
 fn answer(

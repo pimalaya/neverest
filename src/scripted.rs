@@ -1,9 +1,13 @@
 //! # Scripted server
 //!
-//! A scripted HTTP server for the backend tests: each connection answers
-//! its requests from its own script, in order, and records what was written
-//! to it; once a script runs dry, the server's responder answers, when one
-//! is set, else the stream ends as a server closing the connection.
+//! A scripted HTTP server answering the HTTP host's network requests: each
+//! connection answers from its own script, in order, recording what was
+//! written to it; once a script runs dry, the server's responder answers,
+//! when one is set, else the stream ends as a server closing it.
+//!
+//! A read asking a zero timeout, which the HTTP layer sends to find whether
+//! an idle connection is still open, sees only what the server did while
+//! the connection idled: a close or a reset it scripted next, else nothing.
 
 #![cfg_attr(
     not(all(
@@ -19,9 +23,24 @@
 
 use std::{
     collections::VecDeque,
-    io::{self, ErrorKind, Read, Write},
+    env,
+    fs::OpenOptions,
+    io::{self, ErrorKind, Write},
+    path::Path,
     sync::{Arc, Mutex},
+    thread,
+    time::Duration,
 };
+
+use io_free::{
+    buffer::HostBuffers,
+    net::{Handle, Net, NetEndpoint, NetError, NetOutput, NetRead, NetWrite, NetYield},
+    pump::Answer,
+};
+
+/// The directory each test's requests are written to when set, one file
+/// per test, to compare two builds' requests.
+const DUMP_VAR: &str = "NEVEREST_SCRIPT_DUMP";
 
 /// What answers a request once its connection's script runs dry: its
 /// request line in, the answer out.
@@ -41,6 +60,14 @@ pub enum Step {
     Timeout,
     /// Fails the write of the request with a broken pipe.
     Broken,
+    /// Ends the stream at the read of the answer, the connection found
+    /// open before the request.
+    ///
+    /// A server closing it between the layer's check and the request.
+    EndUnseen,
+    /// Fails the read of the answer with a reset, the connection found
+    /// open before the request.
+    ResetUnseen,
 }
 
 impl Step {
@@ -101,8 +128,8 @@ pub fn ok(body: serde_json::Value) -> Vec<u8> {
     json("200 OK", &body.to_string())
 }
 
-#[derive(Default)]
 struct Connection {
+    index: usize,
     script: VecDeque<Step>,
     written: Vec<u8>,
     requests: Vec<Vec<u8>>,
@@ -111,11 +138,17 @@ struct Connection {
 
 /// The server: the scripts of the connections still to open, every
 /// connection opened, and the responder.
+///
+/// A server made of routes ([`Server::routed`]) opens each connection on
+/// the route of its host, sharing it, so each route sees its own.
 #[derive(Clone, Default)]
 pub struct Server {
+    origins: Arc<Mutex<Vec<String>>>,
     pending: Arc<Mutex<VecDeque<Vec<Step>>>>,
     opened: Arc<Mutex<Vec<Arc<Mutex<Connection>>>>>,
     responder: Arc<Mutex<Option<Responder>>>,
+    routes: Arc<Mutex<Vec<(String, Server)>>>,
+    routed: Arc<Mutex<Vec<Server>>>,
 }
 
 impl Server {
@@ -123,6 +156,17 @@ impl Server {
     pub fn new(scripts: Vec<Vec<Step>>) -> Self {
         let server = Self::default();
         server.pending.lock().unwrap().extend(scripts);
+        server
+    }
+
+    /// A server opening each connection on the server its host names in
+    /// `routes`, refusing a host it does not name.
+    pub fn routed<'a>(routes: impl IntoIterator<Item = (&'a str, Server)>) -> Self {
+        let server = Self::default();
+        let routes = routes
+            .into_iter()
+            .map(|(host, route)| (host.to_owned(), route));
+        server.routes.lock().unwrap().extend(routes);
         server
     }
 
@@ -135,21 +179,177 @@ impl Server {
         Self::new(vec![script])
     }
 
-    /// Opens the next scripted connection; refused when none is left.
-    pub fn open(&self) -> io::Result<Stream> {
-        let script =
-            self.pending.lock().unwrap().pop_front().ok_or_else(|| {
-                io::Error::new(ErrorKind::ConnectionRefused, "no connection left")
-            })?;
+    /// Answers one network request of the HTTP host.
+    ///
+    /// A connection opens the next script, refused when none is left; a
+    /// write is recorded; a read plays the connection's next step.
+    pub fn serve<B: HostBuffers>(&self, ask: NetYield, mut answer: Answer<'_, Net, B>) {
+        match ask {
+            NetYield::Connect(to) => match self.open(to.endpoint) {
+                Some(handle) => answer.reply(NetOutput::Connect(Ok(handle))),
+                None => {
+                    let refused =
+                        io::Error::new(ErrorKind::ConnectionRefused, "no connection left");
+                    answer.reply(NetOutput::Connect(Err(NetError::failed(refused))));
+                }
+            },
+            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+            NetYield::Close(handle) => {
+                answer.buffers().remove(handle);
+                answer.reply(NetOutput::Close(Ok(())));
+            }
+            NetYield::Write((handle, bytes)) => {
+                let connection = self.connection(handle);
+                let mut connection = connection.lock().unwrap();
+
+                if connection.out.is_empty()
+                    && matches!(connection.script.front(), Some(Step::Broken))
+                {
+                    connection.script.pop_front();
+                    let broken = io::Error::new(ErrorKind::BrokenPipe, "broken pipe");
+                    return answer.fail::<NetWrite>(NetError::failed(broken));
+                }
+
+                connection.written.extend_from_slice(&bytes);
+                match connection.requests.last_mut() {
+                    Some(request) if !begins_request(&bytes) => request.extend_from_slice(&bytes),
+                    _ => connection.requests.push(bytes),
+                }
+                answer.reply(NetOutput::Write(Ok(())));
+            }
+            NetYield::Read((handle, timeout)) => {
+                let probe = timeout == Some(Duration::ZERO);
+                match self.read(handle, probe) {
+                    Read::Bytes(bytes) => {
+                        let spare = answer.spare(handle).expect("read buffer full");
+                        let n = spare.len().min(bytes.len());
+                        spare[..n].copy_from_slice(&bytes[..n]);
+                        self.connection(handle)
+                            .lock()
+                            .unwrap()
+                            .out
+                            .extend(&bytes[n..]);
+                        answer.filled(handle, n);
+                    }
+                    Read::End => answer.filled(handle, 0),
+                    Read::Fail(err) => answer.fail::<NetRead>(err),
+                }
+            }
+        }
+    }
+
+    /// Reaches `endpoint` as a probe opening no script: refused when the
+    /// server has routes and none names its host.
+    pub fn reaches(&self, endpoint: &NetEndpoint) -> Result<(), NetError> {
+        let host = match endpoint {
+            NetEndpoint::Tcp { host, .. } | NetEndpoint::Tls { host, .. } => host,
+            NetEndpoint::Unix(path) => path,
+        };
+        let routes = self.routes.lock().unwrap();
+        if routes.is_empty() || routes.iter().any(|(name, _)| name == host) {
+            return Ok(());
+        }
+        let refused = io::Error::new(ErrorKind::ConnectionRefused, format!("no route to {host}"));
+        Err(NetError::failed(refused))
+    }
+
+    /// Opens the next scripted connection to `endpoint`, `None` when none
+    /// is left, or on the route of its host when the server has routes.
+    fn open(&self, endpoint: NetEndpoint) -> Option<Handle> {
+        let host = match &endpoint {
+            NetEndpoint::Tcp { host, .. } | NetEndpoint::Tls { host, .. } => host.clone(),
+            NetEndpoint::Unix(path) => path.clone(),
+        };
+        let route = self
+            .routes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(name, _)| *name == host)
+            .map(|(_, route)| route.clone());
+        let origin = match endpoint {
+            NetEndpoint::Tcp { host, port } | NetEndpoint::Tls { host, port, .. } => {
+                format!("{host}:{port}")
+            }
+            NetEndpoint::Unix(path) => path,
+        };
+        self.origins.lock().unwrap().push(origin.clone());
+
+        if !self.routes.lock().unwrap().is_empty() {
+            let route = route?;
+            route.origins.lock().unwrap().push(origin);
+            let script = route.pending.lock().unwrap().pop_front()?;
+            let connection = route.push(script);
+            let mut opened = self.opened.lock().unwrap();
+            opened.push(connection);
+            self.routed.lock().unwrap().push(route);
+            return Some(Handle((opened.len() - 1) as u32));
+        }
+
+        let script = self.pending.lock().unwrap().pop_front()?;
+        self.push(script);
+        Some(Handle((self.opened.lock().unwrap().len() - 1) as u32))
+    }
+
+    /// Opens a connection answering `script`.
+    fn push(&self, script: Vec<Step>) -> Arc<Mutex<Connection>> {
+        let mut opened = self.opened.lock().unwrap();
         let connection = Arc::new(Mutex::new(Connection {
+            index: opened.len(),
             script: script.into(),
-            ..Default::default()
+            written: Vec::new(),
+            requests: Vec::new(),
+            out: VecDeque::new(),
         }));
-        self.opened.lock().unwrap().push(Arc::clone(&connection));
-        Ok(Stream {
-            connection,
-            responder: Arc::clone(&self.responder),
-        })
+        opened.push(Arc::clone(&connection));
+        connection
+    }
+
+    /// The connection `handle` names.
+    fn connection(&self, handle: Handle) -> Arc<Mutex<Connection>> {
+        Arc::clone(&self.opened.lock().unwrap()[handle.0 as usize])
+    }
+
+    /// Plays the next step of `handle`'s connection for a read, a `probe`
+    /// seeing only a close or a reset scripted next.
+    fn read(&self, handle: Handle, probe: bool) -> Read {
+        let connection = self.connection(handle);
+        let mut connection = connection.lock().unwrap();
+
+        if !connection.out.is_empty() {
+            return Read::Bytes(connection.out.drain(..).collect());
+        }
+
+        if probe {
+            return match connection.script.front() {
+                Some(Step::Close) => {
+                    connection.script.pop_front();
+                    Read::End
+                }
+                Some(Step::Reset) => {
+                    connection.script.pop_front();
+                    Read::Fail(reset())
+                }
+                _ => Read::Fail(NetError::TimedOut),
+            };
+        }
+
+        match connection.script.pop_front() {
+            Some(Step::Reply(reply)) => Read::Bytes(reply),
+            Some(Step::Close | Step::Broken | Step::EndUnseen) => Read::End,
+            Some(Step::Reset | Step::ResetUnseen) => Read::Fail(reset()),
+            Some(Step::Timeout) => Read::Fail(NetError::TimedOut),
+            None => {
+                let route = self.routed.lock().unwrap().get(handle.0 as usize).cloned();
+                let owner = route.as_ref().unwrap_or(self);
+                let mut responder = owner.responder.lock().unwrap();
+                let Some(responder) = responder.as_mut() else {
+                    return Read::End;
+                };
+                let request = connection.requests.last().map(|r| line(r));
+                Read::Bytes(responder(request.as_deref().unwrap_or_default()))
+            }
+        }
     }
 
     /// Adds `reply` to the script of the connection opened last, or of the
@@ -184,6 +384,11 @@ impl Server {
             .sum();
         let pending: usize = self.pending.lock().unwrap().iter().map(Vec::len).sum();
         opened + pending
+    }
+
+    /// The `host:port` each connection was opened to, in order.
+    pub fn origins(&self) -> Vec<String> {
+        self.origins.lock().unwrap().clone()
     }
 
     /// Everything written to the connection opened `index`th.
@@ -230,6 +435,31 @@ impl Server {
     }
 }
 
+impl Drop for Connection {
+    /// Writes the connection's requests to the test's file under
+    /// [`DUMP_VAR`], when set.
+    fn drop(&mut self) {
+        let Some(dir) = env::var_os(DUMP_VAR) else {
+            return;
+        };
+
+        let test = thread::current()
+            .name()
+            .unwrap_or("unnamed")
+            .replace("::", ".");
+        let path = Path::new(&dir).join(test);
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap();
+        for request in &self.requests {
+            let request = String::from_utf8_lossy(request);
+            writeln!(file, "connection {}\n{request}\n", self.index).unwrap();
+        }
+    }
+}
+
 /// The method and target of `request`, from its request line.
 fn line(request: &[u8]) -> String {
     let request = String::from_utf8_lossy(request);
@@ -246,60 +476,14 @@ fn begins_request(chunk: &[u8]) -> bool {
     chunk[..end].ends_with(b" HTTP/1.1")
 }
 
-/// The client's side of one scripted connection.
-pub struct Stream {
-    connection: Arc<Mutex<Connection>>,
-    responder: Arc<Mutex<Option<Responder>>>,
+/// What a read of a scripted connection gives.
+enum Read {
+    Bytes(Vec<u8>),
+    End,
+    Fail(NetError),
 }
 
-impl Read for Stream {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut connection = self.connection.lock().unwrap();
-        if connection.out.is_empty() {
-            match connection.script.pop_front() {
-                Some(Step::Reply(reply)) => connection.out.extend(reply),
-                Some(Step::Close) | Some(Step::Broken) => return Ok(0),
-                Some(Step::Reset) => {
-                    return Err(io::Error::new(ErrorKind::ConnectionReset, "reset"));
-                }
-                Some(Step::Timeout) => {
-                    return Err(io::Error::new(ErrorKind::WouldBlock, "timed out"));
-                }
-                None => {
-                    let mut responder = self.responder.lock().unwrap();
-                    let Some(responder) = responder.as_mut() else {
-                        return Ok(0);
-                    };
-                    let request = connection.requests.last().map(|r| line(r));
-                    let reply = responder(request.as_deref().unwrap_or_default());
-                    connection.out.extend(reply);
-                }
-            }
-        }
-        let n = buf.len().min(connection.out.len());
-        for (slot, byte) in buf.iter_mut().zip(connection.out.drain(..n)) {
-            *slot = byte;
-        }
-        Ok(n)
-    }
-}
-
-impl Write for Stream {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut connection = self.connection.lock().unwrap();
-        if connection.out.is_empty() && matches!(connection.script.front(), Some(Step::Broken)) {
-            connection.script.pop_front();
-            return Err(io::Error::new(ErrorKind::BrokenPipe, "broken pipe"));
-        }
-        connection.written.extend_from_slice(buf);
-        match connection.requests.last_mut() {
-            Some(request) if !begins_request(buf) => request.extend_from_slice(buf),
-            _ => connection.requests.push(buf.to_vec()),
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+/// A connection the server reset.
+fn reset() -> NetError {
+    NetError::failed(io::Error::new(ErrorKind::ConnectionReset, "reset"))
 }

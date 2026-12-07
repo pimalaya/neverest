@@ -5795,7 +5795,7 @@ fn carddav_ctx(dry_run: bool) -> SourceCtx {
                 url::Url::parse("https://dav.example.org/").unwrap(),
             ),
             tls: Tls::default(),
-            auth: io_webdav::rfc4918::WebdavAuth::None,
+            auth: None,
             proxy: pimalaya_stream::proxy::Proxy::None,
         }),
         #[cfg(feature = "smtp")]

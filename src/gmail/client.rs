@@ -29,7 +29,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    io::{self, Read, Write},
+    future::Future,
+    io::{Read, Write},
+    pin::pin,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -38,21 +40,17 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
 use io_gmail::v1::{
-    batch::{GMAIL_BATCH_URL, GmailBatch, GmailBatchRequest, GmailBatchResponse},
-    client::{GmailClientStd, GmailClientStdConnectOptions, GmailClientStdError},
+    batch::{GmailBatchRequest, GmailBatchResponse},
+    client::{GmailClient as GmailClientMethods, GmailClientError},
     rest::{
-        history::{
-            GmailHistory, GmailHistoryType,
-            list::{GmailHistoryList, GmailHistoryListParams},
-        },
+        history::{GmailHistory, GmailHistoryType, list::GmailHistoryListParams},
         labels::{GmailLabel, GmailLabelType},
         messages::{
-            GmailInternalDateSource, GmailMessage, GmailMessageFormat,
-            batch_modify::GmailMessagesBatchModify, decode_raw, encode_raw,
-            import::GmailMessageImport, list::GmailMessagesListParams, send::GmailMessageSend,
+            GmailInternalDateSource, GmailMessage, GmailMessageFormat, decode_raw, encode_raw,
+            import::GmailMessageImportParams, list::GmailMessageListParams,
         },
     },
-    send::{GMAIL_API_BASE, GmailApiError, GmailSendError, GmailSendOutput},
+    send::{GMAIL_API_BASE, GmailApiError, GmailSendError},
 };
 use io_pimdir::{
     collection::{PimdirCheckpoint, PimdirScope},
@@ -64,8 +62,9 @@ use io_pimdir::{
 };
 use log::{debug, trace, warn};
 use pimalaya_cli::error::CodedError;
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
+
 use secrecy::{ExposeSecret, SecretString};
+use url::Url;
 
 use super::{
     batch::{self, Batcher, Read as ReadAs, Sizes},
@@ -79,12 +78,9 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::{Flag, FlagOp, IanaFlag},
-    http::open_tls,
+    http::{HttpHost, READ_TIMEOUT},
     sync::invitation::Refusal,
-    throttle::{
-        GoogleAnswer, GoogleError, GoogleSession, Pick, Reopen, Request, Throttle, google_code,
-        google_send, rfc3339,
-    },
+    throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send, rfc3339},
 };
 
 /// Gmail system label marking an unread message; its absence means seen.
@@ -159,27 +155,42 @@ mod units {
     pub const BATCH_MODIFY: u32 = 50;
 }
 
-/// The host a request goes to.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Host {
-    /// `gmail.googleapis.com`, every REST call.
-    Api,
-    /// `www.googleapis.com`, the batch endpoint.
-    Batch,
+/// neverest's HTTP host serving Gmail, the API and the batch endpoint on
+/// one connection per origin.
+pub type GmailHost = HttpHost<GmailContext>;
+
+/// What io-gmail's client trait reads off the host.
+pub struct GmailContext {
+    /// The `Authorization` value every request carries.
+    http_auth: SecretString,
+    /// The owner of the mailbox, `me` or an address.
+    user_id: String,
+}
+
+impl GmailClientMethods for GmailHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GmailClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+
+    fn user_id(&self) -> &str {
+        &self.context.user_id
+    }
 }
 
 /// The live Gmail session of one side.
 pub struct GmailClient {
-    /// The session to the API, reopening its stream as it dies.
-    inner: GoogleSession<GmailClientStd>,
-    /// The session to the batch endpoint, opened at the first batch.
-    batch: Option<GoogleSession<GmailClientStd>>,
-    /// The bearer token, kept to open the batch session.
-    token: SecretString,
-    /// The TLS configuration, kept to open the batch session.
-    tls: Tls,
-    /// The proxy, kept to open the batch session.
-    proxy: Proxy,
+    /// The connections to the API and to the batch endpoint, each opened at
+    /// its first request and again as the server closes it.
+    host: GmailHost,
     /// Label name to label id, refreshed from the label listing when a name
     /// misses.
     labels: HashMap<String, String>,
@@ -194,28 +205,23 @@ pub struct GmailClient {
 }
 
 impl GmailClient {
-    /// Opens the TLS connection to the Gmail API with a bearer token, scoped
-    /// to the mailbox owner (`me` or an address).
+    /// Reaches the Gmail API, which then takes a bearer token, scoped to the
+    /// mailbox owner (`me` or an address).
+    ///
+    /// A connection to the API is opened and closed here, so a server out
+    /// of reach fails before the sync starts.
     pub fn connect(account: &GmailAccount, throttle: Arc<Throttle>) -> Result<Self> {
-        let options = GmailClientStdConnectOptions {
-            tls: account.tls.clone(),
-            proxy: account.proxy.clone(),
+        let context = GmailContext {
+            http_auth: format!("Bearer {}", account.token.expose_secret()).into(),
             user_id: account.user_id.clone(),
         };
-        let inner = GmailClientStd::connect(account.token.expose_secret(), options)
-            .context("Cannot connect to Gmail")?;
-        let inner = GoogleSession::new(
-            "gmail",
-            inner,
-            reopen(&account.tls, &account.proxy, GMAIL_API_BASE),
-        );
+        let (tls, proxy) = (account.tls.clone(), account.proxy.clone());
+        let mut host = HttpHost::new(tls, proxy, READ_TIMEOUT, context);
+        let base = Url::parse(GMAIL_API_BASE).context("Cannot parse the Gmail API base")?;
+        host.reach(&base).context("Cannot connect to Gmail")?;
 
         Ok(Self {
-            inner,
-            batch: None,
-            token: account.token.clone(),
-            tls: account.tls.clone(),
-            proxy: account.proxy.clone(),
+            host,
             labels: HashMap::new(),
             throttle,
             run: Arc::clone(&account.run),
@@ -223,40 +229,8 @@ impl GmailClient {
         })
     }
 
-    /// The session to the API.
-    fn api_session(&mut self) -> Result<&mut GoogleSession<GmailClientStd>, GmailClientStdError> {
-        Ok(&mut self.inner)
-    }
-
-    /// The session to the batch endpoint, opened or reopened when the
-    /// server closed it.
-    fn batch_session(&mut self) -> Result<&mut GoogleSession<GmailClientStd>, GmailClientStdError> {
-        let broken =
-            |err: anyhow::Error| GmailClientStdError::Io(io::Error::other(format!("{err:#}")));
-        match &mut self.batch {
-            Some(session) if !session.alive() => session.reopen().map_err(broken)?,
-            Some(_) => {}
-            None => {
-                debug!("opening the gmail batch stream");
-                let stream = open_tls(GMAIL_BATCH_URL, &self.tls, &self.proxy).map_err(broken)?;
-                let options = GmailClientStdConnectOptions {
-                    tls: self.tls.clone(),
-                    proxy: self.proxy.clone(),
-                    user_id: self.inner.client.user_id.clone(),
-                };
-                let token = self.token.expose_secret();
-                let client = GmailClientStd::new(stream, token, options);
-                let reopen = reopen(&self.tls, &self.proxy, GMAIL_BATCH_URL);
-                self.batch = Some(GoogleSession::new("gmail batch", client, reopen));
-            }
-        }
-        self.batch
-            .as_mut()
-            .ok_or_else(|| GmailClientStdError::Io(io::Error::other("no gmail batch session")))
-    }
-
-    /// Runs one Gmail operation costing `units` of quota, reopening a closed
-    /// stream first and recording the new keep-alive hint.
+    /// Runs one Gmail operation costing `units` of quota over the host,
+    /// which opens a connection again once the server closed it.
     ///
     /// The source's [`Throttle`] paces it and resends it while Gmail throttles
     /// it (429, 502 to 504, a 403 rate limit), by Google's reason
@@ -264,9 +238,9 @@ impl GmailClient {
     fn op<T>(
         &mut self,
         units: u32,
-        run: impl FnMut(&mut GmailClientStd) -> Result<GmailSendOutput<T>, GmailClientStdError>,
-    ) -> Result<T, GmailClientStdError> {
-        self.send(Host::Api, Request::Idempotent, units, run)
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
+    ) -> Result<T, GmailClientError> {
+        self.send(Request::Idempotent, units, run)
     }
 
     /// Runs one Gmail request that creates something (a label, an import).
@@ -276,28 +250,20 @@ impl GmailClient {
     fn create<T>(
         &mut self,
         units: u32,
-        run: impl FnMut(&mut GmailClientStd) -> Result<GmailSendOutput<T>, GmailClientStdError>,
-    ) -> Result<T, GmailClientStdError> {
-        self.send(Host::Api, Request::Create, units, run)
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
+    ) -> Result<T, GmailClientError> {
+        self.send(Request::Create, units, run)
     }
 
-    /// Runs one Gmail request of `request` on `host`, as [`op`](Self::op)
-    /// describes.
+    /// Runs one Gmail request of `request`, as [`op`](Self::op) describes.
     fn send<T>(
         &mut self,
-        host: Host,
         request: Request,
         units: u32,
-        mut run: impl FnMut(&mut GmailClientStd) -> Result<GmailSendOutput<T>, GmailClientStdError>,
-    ) -> Result<T, GmailClientStdError> {
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
+    ) -> Result<T, GmailClientError> {
         let throttle = Arc::clone(&self.throttle);
-        let pick: Pick<Self, GmailClientStd, GmailClientStdError> = match host {
-            Host::Api => Self::api_session,
-            Host::Batch => Self::batch_session,
-        };
-        google_send(self, pick, &throttle, request, units, |client| {
-            run(client).map(|out| (out.response, out.keep_alive))
-        })
+        google_send(&mut self.host, &throttle, request, units, run)
     }
 
     /// Reads `ids` as `read` through batches ([`batch::read_all`]), handing
@@ -368,7 +334,7 @@ impl GmailClient {
     /// Lists the labels synced as collections, refreshing the name map.
     fn list_labels(&mut self) -> Result<Vec<GmailLabel>> {
         let labels: Vec<GmailLabel> = self
-            .op(units::LABELS_LIST, |client| client.labels_list())
+            .op(units::LABELS_LIST, |client| client.label_list())
             .context("List labels error")?
             .labels
             .into_iter()
@@ -668,14 +634,14 @@ impl GmailClient {
 
         let query = scope_query(scope);
         let label_ids = [label.to_owned()];
-        let params = GmailMessagesListParams {
+        let params = GmailMessageListParams {
             q: query.as_deref(),
             label_ids: &label_ids,
             max_results: Some(ROUND_PAGE_SIZE),
             page_token: token.as_deref(),
             include_spam_trash: label == SPAM || label == TRASH,
         };
-        let page = match self.op(units::MESSAGES_LIST, |client| client.messages_list(&params)) {
+        let page = match self.op(units::MESSAGES_LIST, |client| client.message_list(&params)) {
             Ok(page) => page,
             Err(err) if token.is_some() && is_bad_request(&err) => {
                 warn!("gmail page token of {collection} refused, restarting the round");
@@ -848,7 +814,7 @@ impl GmailClient {
         let mut ids = Vec::new();
         let mut token: Option<String> = None;
         loop {
-            let params = GmailMessagesListParams {
+            let params = GmailMessageListParams {
                 q: query,
                 label_ids: &label_ids,
                 max_results: Some(PAGE_SIZE),
@@ -856,7 +822,7 @@ impl GmailClient {
                 include_spam_trash: label == SPAM || label == TRASH,
             };
             let page = self
-                .op(units::MESSAGES_LIST, |client| client.messages_list(&params))
+                .op(units::MESSAGES_LIST, |client| client.message_list(&params))
                 .with_context(|| format!("List messages of {label_ids:?} error"))?;
 
             ids.extend(page.messages.into_iter().map(|message| message.id));
@@ -877,7 +843,7 @@ impl GmailClient {
         label: Option<&str>,
         start: &str,
         types: &[GmailHistoryType],
-    ) -> Result<(Vec<GmailHistory>, String), GmailClientStdError> {
+    ) -> Result<(Vec<GmailHistory>, String), GmailClientError> {
         let mut records = Vec::new();
         let mut checkpoint = start.to_owned();
         let mut token: Option<String> = None;
@@ -889,10 +855,7 @@ impl GmailClient {
                 max_results: Some(PAGE_SIZE),
                 page_token: token.as_deref(),
             };
-            let page = self.op(units::HISTORY_LIST, |client| {
-                let coroutine = GmailHistoryList::new(&client.auth, &client.user_id, &params)?;
-                client.run(coroutine)
-            })?;
+            let page = self.op(units::HISTORY_LIST, |client| client.history_list(&params))?;
 
             records.extend(page.history);
             if let Some(id) = page.history_id {
@@ -912,7 +875,7 @@ impl GmailClient {
         label: &str,
         start: &str,
         held: &Held<'_>,
-    ) -> Result<Changes, GmailClientStdError> {
+    ) -> Result<Changes, GmailClientError> {
         let run = Arc::clone(&self.run);
         run.history(
             start,
@@ -965,7 +928,7 @@ impl GmailClient {
                 debug!("read the gmail history since {start}");
                 let at = Instant::now();
                 let (records, next) = self.history(None, &start, DELTA_HISTORY)?;
-                Ok::<_, GmailClientStdError>(History::new(&start, at, &records, next))
+                Ok::<_, GmailClientError>(History::new(&start, at, &records, next))
             },
             |history| -> Result<Vec<(String, String)>> {
                 let mut quiet = Vec::new();
@@ -1165,10 +1128,16 @@ impl GmailClient {
         raw_body(id, message)
     }
 
-    /// Gives the API session a new connection, so a send never goes out
-    /// over one Gmail closed while it idled.
+    /// Closes the host's connections and reaches the API again.
+    ///
+    /// A send then never goes out over a connection Gmail closed while it
+    /// idled, nor at a server out of reach.
     pub fn fresh_stream(&mut self) -> Result<()> {
-        self.inner.reopen()
+        self.host
+            .fresh()
+            .context("Cannot close the Gmail connections")?;
+        let base = Url::parse(GMAIL_API_BASE).context("Cannot parse the Gmail API base")?;
+        self.host.reach(&base).context("Cannot connect to Gmail")
     }
 
     /// Sends raw MIME through `messages.send`, which files the message in
@@ -1177,16 +1146,13 @@ impl GmailClient {
     /// Sent again on a refusal alone ([`create`](Self::create)). Gmail reads
     /// the recipients from the headers, `Bcc` included and stripped: other
     /// envelope ones are lost.
-    pub fn send_raw(&mut self, raw: &[u8]) -> Result<String, GmailClientStdError> {
+    pub fn send_raw(&mut self, raw: &[u8]) -> Result<String, GmailClientError> {
         let message = GmailMessage {
             raw: Some(encode_raw(raw)),
             ..Default::default()
         };
-        self.create(units::MESSAGE_SEND, |client| {
-            let coroutine = GmailMessageSend::new(&client.auth, &client.user_id, &message)?;
-            client.run(coroutine)
-        })
-        .map(|sent| sent.id)
+        self.create(units::MESSAGE_SEND, |client| client.message_send(&message))
+            .map(|sent| sent.id)
     }
 
     /// Adds the label of `collection` to the message `id`, the one way a
@@ -1232,18 +1198,15 @@ impl GmailClient {
             ..Default::default()
         };
         drop(raw);
+        let params = GmailMessageImportParams {
+            internal_date_source: Some(GmailInternalDateSource::DateHeader),
+            deleted: false,
+            never_mark_spam: true,
+            process_for_calendar: false,
+        };
         let answered = self
             .create(units::MESSAGE_IMPORT, |client| {
-                let coroutine = GmailMessageImport::new(
-                    &client.auth,
-                    &client.user_id,
-                    &message,
-                    Some(GmailInternalDateSource::DateHeader),
-                    false,
-                    true,
-                    false,
-                )?;
-                client.run(coroutine)
+                client.message_import(&message, params)
             })
             .with_context(|| format!("Import message into {collection} error"))?
             .id;
@@ -1408,14 +1371,7 @@ impl GmailClient {
         for chunk in ids.chunks(BATCH_SIZE) {
             let owned: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
             let modified = self.op(units::BATCH_MODIFY, |client| {
-                let coroutine = GmailMessagesBatchModify::new(
-                    &client.auth,
-                    &client.user_id,
-                    &owned,
-                    add,
-                    remove,
-                )?;
-                client.run(coroutine)
+                client.message_batch_modify(&owned, add, remove)
             });
             match modified {
                 Ok(_) => done.extend(owned),
@@ -1465,7 +1421,7 @@ impl Batcher for LiveBatcher<'_> {
         ids: &[String],
         read: ReadAs,
     ) -> Result<Vec<GmailBatchResponse<GmailMessage>>> {
-        let user = self.client.inner.client.user_id.clone();
+        let user = self.client.host.context.user_id.clone();
         let requests = ids
             .iter()
             .enumerate()
@@ -1480,9 +1436,8 @@ impl Batcher for LiveBatcher<'_> {
         let pass = run.enter();
         let answers = self
             .client
-            .send(Host::Batch, Request::Idempotent, units, |client| {
-                let coroutine = GmailBatch::<GmailMessage>::new(&client.auth, &requests)?;
-                client.run(coroutine)
+            .send(Request::Idempotent, units, |client| {
+                client.batch::<GmailMessage>(&requests)
             })
             .context("Send Gmail batch error")?;
         drop(pass);
@@ -1546,11 +1501,7 @@ struct Changes {
     since: Instant,
 }
 
-impl GoogleError for GmailClientStdError {
-    fn broke(&self) -> bool {
-        matches!(self, Self::Io(_))
-    }
-
+impl GoogleError for GmailClientError {
     fn answer(&self) -> Option<GoogleAnswer<'_>> {
         match self {
             Self::Send(GmailSendError::Api(err)) => Some(google_answer(err)),
@@ -1559,21 +1510,12 @@ impl GoogleError for GmailClientStdError {
     }
 
     fn throttled(message: String) -> Self {
-        Self::Send(GmailSendError::Api(GmailApiError {
+        Self::Send(GmailSendError::Api(Box::new(GmailApiError {
             status: 429,
             message,
             ..Default::default()
-        }))
+        })))
     }
-}
-
-/// Gives a Gmail client a new stream to the host of `url`, through `proxy`.
-fn reopen(tls: &Tls, proxy: &Proxy, url: &'static str) -> Reopen<GmailClientStd> {
-    let (tls, proxy) = (tls.clone(), proxy.clone());
-    Box::new(move |gmail| {
-        gmail.set_stream(open_tls(url, &tls, &proxy)?);
-        Ok(())
-    })
 }
 
 /// Whether a Gmail answer in an error chain refused the change as it stands.
@@ -1581,16 +1523,16 @@ fn reopen(tls: &Tls, proxy: &Proxy, url: &'static str) -> Reopen<GmailClientStd>
 /// Its status names the request ([`names_the_request`]); a rate limit is told
 /// apart by [`crate::error::refusal`].
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    match cause.downcast_ref::<GmailClientStdError>() {
-        Some(GmailClientStdError::Send(GmailSendError::Api(err))) => names_the_request(err.status),
+    match cause.downcast_ref::<GmailClientError>() {
+        Some(GmailClientError::Send(GmailSendError::Api(err))) => names_the_request(err.status),
         _ => false,
     }
 }
 
 /// The code of a Gmail refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GmailClientStdError>()? {
-        GmailClientStdError::Send(GmailSendError::Api(err)) => google_code(&google_answer(err)),
+    match cause.downcast_ref::<GmailClientError>()? {
+        GmailClientError::Send(GmailSendError::Api(err)) => google_code(&google_answer(err)),
         _ => None,
     }
 }
@@ -1666,14 +1608,14 @@ fn settle(
 
 /// Whether a client error is a missing resource (HTTP 404): an expired
 /// history id, or a message that does not exist.
-fn is_not_found(err: &GmailClientStdError) -> bool {
-    matches!(err, GmailClientStdError::Send(send) if send.status() == Some(404))
+fn is_not_found(err: &GmailClientError) -> bool {
+    matches!(err, GmailClientError::Send(send) if send.status() == Some(404))
 }
 
 /// Whether Gmail refused a request as malformed (HTTP 400), which is how it
 /// answers a page token it no longer takes.
-fn is_bad_request(err: &GmailClientStdError) -> bool {
-    matches!(err, GmailClientStdError::Send(send) if send.status() == Some(400))
+fn is_bad_request(err: &GmailClientError) -> bool {
+    matches!(err, GmailClientError::Send(send) if send.status() == Some(400))
 }
 
 /// The flag-like labels of a label's messages, as id sets.
@@ -1928,17 +1870,26 @@ pub(crate) mod scripted {
         .into_bytes()
     }
 
+    /// A Gmail host over the scripted `server`, for the mailbox `me`.
+    pub(crate) fn host(server: Server) -> GmailHost {
+        let context = GmailContext {
+            http_auth: SecretString::from("Bearer token"),
+            user_id: String::from("me"),
+        };
+        HttpHost::scripted(server, context)
+    }
+
     /// A client over two scripted wires, the API's and the batch
     /// endpoint's, knowing the labels `INBOX` and `Work` (`Label_1`).
     pub(crate) fn scripted() -> (GmailClient, Server, Server) {
         let api = Server::new(vec![Vec::new()]);
         let batch = Server::new(vec![Vec::new()]);
+        let routes = Server::routed([
+            ("gmail.googleapis.com", api.clone()),
+            ("www.googleapis.com", batch.clone()),
+        ]);
         let client = GmailClient {
-            inner: session("gmail", &api),
-            batch: Some(session("gmail batch", &batch)),
-            token: SecretString::from(String::from("token")),
-            tls: Tls::default(),
-            proxy: Proxy::None,
+            host: host(routes),
             labels: HashMap::from([
                 (String::from("INBOX"), String::from("INBOX")),
                 (String::from("Work"), String::from("Label_1")),
@@ -1952,22 +1903,6 @@ pub(crate) mod scripted {
         };
         (client, api, batch)
     }
-
-    /// A Gmail session named `name` over the connections `server` opens.
-    pub(crate) fn session(name: &'static str, server: &Server) -> GoogleSession<GmailClientStd> {
-        let options = GmailClientStdConnectOptions {
-            tls: Tls::default(),
-            proxy: Proxy::None,
-            user_id: String::from("me"),
-        };
-        let client = GmailClientStd::new(server.open().unwrap(), "token", options);
-        let opener = server.clone();
-        let reopen: Reopen<GmailClientStd> = Box::new(move |gmail| {
-            gmail.set_stream(opener.open()?);
-            Ok(())
-        });
-        GoogleSession::new(name, client, reopen)
-    }
 }
 
 #[cfg(test)]
@@ -1980,7 +1915,7 @@ mod tests {
     use crate::{
         error::Failure,
         kind::mail::vectors::VECTORS,
-        scripted::{Server, json, ok},
+        scripted::{Server, Step, json, ok},
     };
 
     #[test]
@@ -2166,22 +2101,21 @@ mod tests {
 
     #[test]
     fn only_a_404_counts_as_not_found() {
-        let expired = GmailClientStdError::Send(GmailSendError::Api(GmailApiError {
+        let expired = GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
             status: 404,
             message: "Requested entity was not found.".into(),
             ..Default::default()
-        }));
+        })));
         assert!(is_not_found(&expired));
 
-        let denied = GmailClientStdError::Send(GmailSendError::Api(GmailApiError {
+        let denied = GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
             status: 403,
             message: "no".into(),
             ..Default::default()
-        }));
+        })));
         assert!(!is_not_found(&denied));
-        assert!(!is_not_found(&GmailClientStdError::Io(
-            std::io::Error::other("reset")
-        )));
+        let reset = std::io::Error::other("reset");
+        assert!(!is_not_found(&GmailClientError::Transport(Box::new(reset))));
     }
 
     #[test]
@@ -2271,11 +2205,11 @@ mod tests {
     #[test]
     fn only_a_400_counts_as_a_refused_page_token() {
         let api = |status| {
-            GmailClientStdError::Send(GmailSendError::Api(GmailApiError {
+            GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
                 status,
                 message: String::from("Invalid pageToken"),
                 ..Default::default()
-            }))
+            })))
         };
         assert!(is_bad_request(&api(400)));
         assert!(!is_bad_request(&api(404)));
@@ -2527,11 +2461,20 @@ mod tests {
     fn a_send_posts_the_raw_message_over_a_fresh_stream() {
         let raw = b"To: b@y.org\r\nBcc: c@y.org\r\nSubject: hi\r\n\r\nhello";
         let (mut client, _, _) = scripted();
-        let api = Server::new(vec![Vec::new(), Vec::new()]);
-        client.inner = session("gmail", &api);
+        let api = Server::new(vec![
+            vec![Step::Reply(json(
+                "200 OK",
+                r#"{"id":"m8","threadId":"t8"}"#,
+            ))],
+            vec![Step::Reply(json(
+                "200 OK",
+                r#"{"id":"m9","threadId":"t9"}"#,
+            ))],
+        ]);
+        client.host = scripted::host(api.clone());
 
+        client.send_raw(raw).unwrap();
         client.fresh_stream().unwrap();
-        api.answer(json("200 OK", r#"{"id":"m9","threadId":"t9"}"#));
         client.send_raw(raw).unwrap();
 
         assert_eq!(api.requests().len(), 2, "a second connection");
@@ -2543,9 +2486,20 @@ mod tests {
         api.answer(json("400 Bad Request", invalid));
         let err = client.send_raw(raw).unwrap_err();
         assert!(
-            matches!(&err, GmailClientStdError::Send(GmailSendError::Api(api)) if api.status == 400),
+            matches!(&err, GmailClientError::Send(GmailSendError::Api(api)) if api.status == 400),
             "{err:#}"
         );
+    }
+
+    /// A fresh stream reaches the API's own origin, never another.
+    #[test]
+    fn a_fresh_stream_reaches_the_api_origin() {
+        let (mut client, _, _) = scripted();
+        client.fresh_stream().unwrap();
+
+        let elsewhere = Server::routed([("www.googleapis.com", Server::new(Vec::new()))]);
+        client.host = scripted::host(elsewhere);
+        client.fresh_stream().unwrap_err();
     }
 
     /// An expired history restarts a round, for that label only.

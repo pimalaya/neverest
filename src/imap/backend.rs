@@ -24,7 +24,7 @@ use io_imap::{
         store::ImapMessageStoreOptions,
     },
     rfc6851::r#move::ImapMessageMoveOptions,
-    send::ImapOutput,
+    send::ImapCommandOutput,
     types::{
         core::{AString, Atom, QuotedChar, Vec1},
         datetime::NaiveDate as ImapDate,
@@ -1170,7 +1170,7 @@ struct Meta {
 
 /// The result of `command`, warning of the server's alerts and of the
 /// response lines skipped, or decoded in part, for not decoding.
-fn data_of<T>(command: &str, output: ImapOutput<T>) -> T {
+fn data_of<T>(command: &str, output: ImapCommandOutput<T>) -> T {
     for alert in &output.alerts {
         warn!("server sent an alert: {alert}");
     }
@@ -1187,7 +1187,7 @@ fn data_of<T>(command: &str, output: ImapOutput<T>) -> T {
 ///
 /// Refused when a response line was skipped or decoded in part: read short, it
 /// would state removals.
-fn rows_of<T>(command: &str, output: ImapOutput<T>) -> Result<T> {
+fn rows_of<T>(command: &str, output: ImapCommandOutput<T>) -> Result<T> {
     for alert in &output.alerts {
         warn!("server sent an alert: {alert}");
     }

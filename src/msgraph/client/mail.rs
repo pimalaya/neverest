@@ -38,21 +38,20 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta};
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdError},
+    client::{MsgraphClient as _, MsgraphClientError},
     rest::batch::MSGRAPH_BATCH_MAX_REQUESTS,
     rest::users::messages::{
         MsgraphFlagStatus, MsgraphMessage,
-        delta::{MsgraphMessagesDeltaParams, MsgraphMessagesDeltaResponse},
-        list::{MsgraphMessagesListParams, MsgraphMessagesListResponse},
+        delta::{MsgraphMessageDeltaParams, MsgraphMessageDeltaResponse},
+        list::{MsgraphMessageListParams, MsgraphMessageListResponse},
     },
-    send::{MsgraphSend, user_path},
+    send::user_path,
 };
 use io_pimdir::{
     collection::PimdirScope,
     remote::{PimdirEnumerate, PimdirHead, PimdirListing},
 };
 use log::{debug, trace, warn};
-use url::Url;
 
 use super::{
     GraphClient, SIZE_EXPAND, batch_url, is_expired_link, message_date, message_flags,
@@ -98,25 +97,25 @@ pub(super) trait MailWire {
         &mut self,
         mailbox: &str,
         band: &PimdirScope,
-    ) -> Result<MsgraphMessagesListResponse>;
+    ) -> Result<MsgraphMessageListResponse>;
 
     /// The first page of what `mailbox` received from `from` on, newest first.
     ///
     /// Each with its summary: a band head, and what a round's last page lists
     /// again of it.
-    fn received_first(&mut self, mailbox: &str, from: &str) -> Result<MsgraphMessagesListResponse>;
+    fn received_first(&mut self, mailbox: &str, from: &str) -> Result<MsgraphMessageListResponse>;
 
     /// The page a band listing's or a listing by arrival's next link
     /// answers, `None` when Graph no longer serves it.
-    fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesListResponse>>;
+    fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessageListResponse>>;
 
     /// The first page of a fresh delta of `mailbox` over the whole folder,
     /// with `select`.
-    fn delta_first(&mut self, mailbox: &str, select: &str) -> Result<MsgraphMessagesDeltaResponse>;
+    fn delta_first(&mut self, mailbox: &str, select: &str) -> Result<MsgraphMessageDeltaResponse>;
 
     /// The page a delta's next or delta link answers, `None` when it expired
     /// (HTTP 410).
-    fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesDeltaResponse>>;
+    fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessageDeltaResponse>>;
 
     /// The summaries of `ids`, a message gone since it was listed left out.
     fn metas(&mut self, ids: &[&str]) -> Result<Vec<MsgraphMessage>>;
@@ -981,10 +980,10 @@ impl MailWire for GraphClient {
         &mut self,
         mailbox: &str,
         band: &PimdirScope,
-    ) -> Result<MsgraphMessagesListResponse> {
+    ) -> Result<MsgraphMessageListResponse> {
         let folder = self.folder_id(mailbox)?;
         let filter = band_filter(band);
-        let params = MsgraphMessagesListParams {
+        let params = MsgraphMessageListParams {
             top: Some(PAGE_SIZE),
             select: Some(SUMMARY_SELECT),
             filter: filter.as_deref(),
@@ -992,7 +991,7 @@ impl MailWire for GraphClient {
             expand: Some(SIZE_EXPAND),
             ..Default::default()
         };
-        self.op(|client| client.messages_list(Some(&folder), &params))
+        self.op(|client| client.message_list(Some(&folder), &params))
             .with_context(|| format!("List {mailbox} by date error"))
     }
 
@@ -1000,10 +999,10 @@ impl MailWire for GraphClient {
     ///
     /// The size `$expand`, refused once (400), is asked no more by the
     /// session, the sizes then read before the bodies.
-    fn received_first(&mut self, mailbox: &str, from: &str) -> Result<MsgraphMessagesListResponse> {
+    fn received_first(&mut self, mailbox: &str, from: &str) -> Result<MsgraphMessageListResponse> {
         let folder = self.folder_id(mailbox)?;
         let filter = format!("receivedDateTime ge {from}");
-        let params = |expand: bool| MsgraphMessagesListParams {
+        let params = |expand: bool| MsgraphMessageListParams {
             top: Some(HEAD_PAGE_SIZE),
             select: Some(SUMMARY_SELECT),
             filter: Some(filter.as_str()),
@@ -1013,27 +1012,22 @@ impl MailWire for GraphClient {
         };
 
         let expands = self.received_expands;
-        let first = self.op(|client| client.messages_list(Some(&folder), &params(expands)));
+        let first = self.op(|client| client.message_list(Some(&folder), &params(expands)));
         let first = match first {
-            Err(MsgraphClientStdError::Send(err)) if expands && err.status() == Some(400) => {
+            Err(MsgraphClientError::Send(err)) if expands && err.status() == Some(400) => {
                 warn!(
                     "graph refused the size $expand on the arrivals of {mailbox} ({err}), asking without it"
                 );
                 self.received_expands = false;
-                self.op(|client| client.messages_list(Some(&folder), &params(false)))
+                self.op(|client| client.message_list(Some(&folder), &params(false)))
             }
             first => first,
         };
         first.with_context(|| format!("List {mailbox} by arrival error"))
     }
 
-    fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesListResponse>> {
-        let url = Url::parse(link).context("Cannot parse the listing's next link")?;
-        let page = self.op(|client: &mut MsgraphClientStd| {
-            let coroutine =
-                MsgraphSend::<MsgraphMessagesListResponse>::get(&client.auth, url.clone());
-            client.run(coroutine)
-        });
+    fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessageListResponse>> {
+        let page = self.op(|client| client.page_get(link, None));
         match page {
             Ok(page) => Ok(Some(page)),
             Err(err) if is_expired_link(&err) => Ok(None),
@@ -1047,10 +1041,10 @@ impl MailWire for GraphClient {
     ///
     /// Graph documents it for message delta; refused once (400), the session
     /// asks without it from then on, the sizes then read before the bodies.
-    fn delta_first(&mut self, mailbox: &str, select: &str) -> Result<MsgraphMessagesDeltaResponse> {
+    fn delta_first(&mut self, mailbox: &str, select: &str) -> Result<MsgraphMessageDeltaResponse> {
         let folder = self.folder_id(mailbox)?;
         let expands = select == SUMMARY_SELECT && self.delta_expands;
-        let params = |expand: bool| MsgraphMessagesDeltaParams {
+        let params = |expand: bool| MsgraphMessageDeltaParams {
             select: Some(select),
             filter: None,
             expand: expand.then_some(SIZE_EXPAND),
@@ -1058,23 +1052,22 @@ impl MailWire for GraphClient {
         };
 
         let first =
-            self.op(|client| client.messages_delta_with_params(Some(&folder), &params(expands)));
+            self.op(|client| client.message_delta_with_params(Some(&folder), &params(expands)));
         let first = match first {
-            Err(MsgraphClientStdError::Send(err)) if expands && err.status() == Some(400) => {
+            Err(MsgraphClientError::Send(err)) if expands && err.status() == Some(400) => {
                 warn!(
                     "graph refused the size $expand on the delta of {mailbox} ({err}), asking without it"
                 );
                 self.delta_expands = false;
-                self.op(|client| client.messages_delta_with_params(Some(&folder), &params(false)))
+                self.op(|client| client.message_delta_with_params(Some(&folder), &params(false)))
             }
             first => first,
         };
         first.with_context(|| format!("Start delta of {mailbox} error"))
     }
 
-    fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesDeltaResponse>> {
-        match self
-            .op(|client| client.messages_delta_from_link_with_page_size(link, Some(PAGE_SIZE)))
+    fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessageDeltaResponse>> {
+        match self.op(|client| client.message_delta_from_link_with_page_size(link, Some(PAGE_SIZE)))
         {
             Ok(page) => Ok(Some(page)),
             Err(err) if is_expired_link(&err) => Ok(None),
@@ -1083,7 +1076,7 @@ impl MailWire for GraphClient {
     }
 
     fn metas(&mut self, ids: &[&str]) -> Result<Vec<MsgraphMessage>> {
-        let user = user_path(&self.inner.user_id)?;
+        let user = user_path(&self.host.context.user_id)?;
         let mut metas = Vec::with_capacity(ids.len());
 
         for chunk in ids.chunks(MSGRAPH_BATCH_MAX_REQUESTS) {
@@ -1390,7 +1383,7 @@ mod tests {
             ids.into_iter().rev().map(|(_, id)| id.clone()).collect()
         }
 
-        fn band_page(&mut self, band: PimdirScope, offset: usize) -> MsgraphMessagesListResponse {
+        fn band_page(&mut self, band: PimdirScope, offset: usize) -> MsgraphMessageListResponse {
             self.counts.band_pages += 1;
             let ids = self.band(&band);
             let end = (offset + self.page).min(ids.len());
@@ -1406,7 +1399,7 @@ mod tests {
                     band.until.unwrap_or_default()
                 )
             });
-            MsgraphMessagesListResponse {
+            MsgraphMessageListResponse {
                 value,
                 next_link,
                 ..Default::default()
@@ -1417,7 +1410,7 @@ mod tests {
         ///
         /// From `offset`, as Graph's `$filter` and `$orderby` on
         /// `receivedDateTime` answer them.
-        fn received_page(&mut self, from: &str, offset: usize) -> MsgraphMessagesListResponse {
+        fn received_page(&mut self, from: &str, offset: usize) -> MsgraphMessageListResponse {
             let mut ids: Vec<(&String, &String)> = self
                 .messages
                 .iter()
@@ -1433,7 +1426,7 @@ mod tests {
                 .collect();
             self.counts.received_rows += value.len();
             let next_link = (end < ids.len()).then(|| format!("received|{from}|{end}"));
-            MsgraphMessagesListResponse {
+            MsgraphMessageListResponse {
                 value,
                 next_link,
                 ..Default::default()
@@ -1448,7 +1441,7 @@ mod tests {
             offset: usize,
             summary: bool,
             next: impl Fn(usize) -> String,
-        ) -> MsgraphMessagesDeltaResponse {
+        ) -> MsgraphMessageDeltaResponse {
             let end = (offset + self.page).min(ids.len());
             let value: Vec<MsgraphMessageDelta> = ids[offset..end]
                 .iter()
@@ -1460,7 +1453,7 @@ mod tests {
                 true => (Some(next(end)), None),
                 false => (None, Some(format!("delta|{select}|{}", self.log.len()))),
             };
-            MsgraphMessagesDeltaResponse {
+            MsgraphMessageDeltaResponse {
                 value,
                 next_link,
                 delta_link,
@@ -1490,7 +1483,7 @@ mod tests {
             &mut self,
             _mailbox: &str,
             band: &PimdirScope,
-        ) -> Result<MsgraphMessagesListResponse> {
+        ) -> Result<MsgraphMessageListResponse> {
             self.counts.bands += 1;
             Ok(self.band_page(band.clone(), 0))
         }
@@ -1499,12 +1492,12 @@ mod tests {
             &mut self,
             _mailbox: &str,
             from: &str,
-        ) -> Result<MsgraphMessagesListResponse> {
+        ) -> Result<MsgraphMessageListResponse> {
             self.counts.received.push(from.to_owned());
             Ok(self.received_page(from, 0))
         }
 
-        fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesListResponse>> {
+        fn band_next(&mut self, link: &str) -> Result<Option<MsgraphMessageListResponse>> {
             let parts: Vec<&str> = link.split('|').collect();
             if parts[0] == "received" {
                 return Ok(Some(self.received_page(parts[1], parts[2].parse()?)));
@@ -1521,14 +1514,14 @@ mod tests {
             &mut self,
             _mailbox: &str,
             select: &str,
-        ) -> Result<MsgraphMessagesDeltaResponse> {
+        ) -> Result<MsgraphMessageDeltaResponse> {
             self.counts.passes.push(select.to_owned());
             let summary = select == SUMMARY_SELECT;
             let ids = self.passed();
             Ok(self.delta_page(&ids, 0, summary, |end| format!("pass|{summary}|{end}")))
         }
 
-        fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessagesDeltaResponse>> {
+        fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessageDeltaResponse>> {
             self.counts.delta_pages += 1;
             let parts: Vec<&str> = link.split('|').collect();
             match parts[0] {

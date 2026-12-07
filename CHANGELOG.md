@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed every network backend to wait one minute at most for the connect, the TLS handshake and each write, each socket operation its own budget, where none was bounded. A read keeps its deadline: one minute on IMAP, SMTP, CardDAV and CalDAV, 30 seconds on Gmail, Google Calendar, Google People and Microsoft Graph.
+- Changed CardDAV, CalDAV, Gmail, Google Calendar and Google People to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `MOVE`, `MKCOL`, `MKCALENDAR`, `PROPPATCH`, `POST`, `PATCH`) is never sent twice: it fails with the network error and is reported rejected, the next run settling it after listing, where CardDAV and CalDAV sent it again.
+- Changed the HTTP backends to check a reused connection before writing on it, so a request never goes out on a connection the server closed while it idled.
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, an unconfirmed send's row keeping the library's message after its `unconfirmed: ` prefix (`SMTP DATA body sent, reply failed: ...`). Codes and exit statuses are unchanged.
+- Changed each IMAP and SMTP connection authenticating with `scram-sha-256` to draw its own client nonce.
+- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable pimalaya-stream's alone, the io-* crates declaring no TLS feature any more.
+
+### Fixed
+
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Neverest speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
+
 ## [1.0.0] - 2026-11-26
 
 Neverest 1 is rebuilt around the pimdir store: every account syncs into one shared store, which the Pimalaya frontends read, search and queue their writes into. It syncs mail, contacts and calendars over IMAP, Gmail, Microsoft Graph, Google Calendar, Google People, CalDAV and CardDAV. The wizard is gone, unknown keys are refused, and `--json` follows the Pimalaya output contract.

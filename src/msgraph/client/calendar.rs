@@ -29,16 +29,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use io_msgraph::v1::{
+    client::MsgraphClient as _,
     field::MsgraphField,
     rest::users::{
-        calendars::list::{MsgraphCalendarsListParams, MsgraphCalendarsListResponse},
+        calendars::list::MsgraphCalendarListParams,
         events::{
             MsgraphAttendee, MsgraphEvent, MsgraphEventType,
             ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
-            list::MsgraphEventsListParams,
+            list::MsgraphEventListParams,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, user_path},
+    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphRequest, user_path},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use log::{debug, trace, warn};
@@ -86,12 +87,12 @@ impl GraphClient {
     fn calendars(&mut self) -> Result<(Vec<Collection>, Option<String>)> {
         debug!("begin graph calendar listing");
 
-        let params = MsgraphCalendarsListParams {
+        let params = MsgraphCalendarListParams {
             top: Some(100),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.calendars_list(&params))
+            .op(|graph| graph.calendar_list(&params))
             .context("List calendars error")?;
 
         let mut collections = Vec::new();
@@ -123,13 +124,8 @@ impl GraphClient {
             let Some(next) = page.next_link else {
                 break;
             };
-            let url = Url::parse(&next).context("Cannot parse the calendar paging link")?;
             page = self
-                .op(|graph| {
-                    let coroutine =
-                        MsgraphSend::<MsgraphCalendarsListResponse>::get(&graph.auth, url.clone());
-                    graph.run(coroutine)
-                })
+                .op(|graph| graph.page_get(&next, None))
                 .context("Follow calendar paging link error")?;
         }
 
@@ -143,13 +139,13 @@ impl GraphClient {
         debug!("begin graph events listing");
         trace!("calendar: {calendar}");
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(LIST_SELECT),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.events_list(Some(calendar), &params))
+            .op(|graph| graph.event_list(Some(calendar), &params))
             .with_context(|| format!("List events of {calendar} error"))?;
 
         let mut events = Vec::new();
@@ -160,7 +156,7 @@ impl GraphClient {
                 break;
             };
             page = self
-                .op(|graph| graph.events_list_from_link(&next))
+                .op(|graph| graph.event_list_from_link(&next))
                 .with_context(|| format!("Page events of {calendar} error"))?;
         }
 
@@ -209,7 +205,7 @@ impl GraphClient {
             .filter(|_| clipped)
             .map(|(from, _)| from.clone());
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
@@ -218,7 +214,7 @@ impl GraphClient {
         let mut exceptions = Vec::new();
         for (start, end) in windows {
             let mut page = self
-                .op(|graph| graph.event_instances(id, &start, &end, &params))
+                .op(|graph| graph.event_instance_list(id, &start, &end, &params))
                 .with_context(|| format!("List instances of {id} error"))?;
 
             loop {
@@ -232,7 +228,7 @@ impl GraphClient {
                     break;
                 };
                 page = self
-                    .op(|graph| graph.events_list_from_link(&next))
+                    .op(|graph| graph.event_list_from_link(&next))
                     .with_context(|| format!("Page instances of {id} error"))?;
             }
         }
@@ -528,13 +524,13 @@ impl GraphClient {
             return Ok(None);
         };
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.event_instances(id, &start, &end, &params))
+            .op(|graph| graph.event_instance_list(id, &start, &end, &params))
             .with_context(|| format!("List instances of {id} error"))?;
 
         loop {
@@ -555,7 +551,7 @@ impl GraphClient {
                 return Ok(None);
             };
             page = self
-                .op(|graph| graph.events_list_from_link(&next))
+                .op(|graph| graph.event_list_from_link(&next))
                 .with_context(|| format!("Page instances of {id} error"))?;
         }
     }
@@ -597,16 +593,15 @@ impl GraphClient {
 
     /// Posts one of an event's actions, which answer 202 with no body.
     fn event_action(&mut self, id: &str, verb: &str, body: &serde_json::Value) -> Result<()> {
-        let user = user_path(&self.inner.user_id)?;
+        let user = user_path(&self.host.context.user_id)?;
         let path = format!("{user}/events/{id}/{verb}");
         let url = Url::parse(MSGRAPH_API_BASE)
             .and_then(|base| base.join(&path))
             .context("Cannot build the event action URL")?;
 
         self.create(|graph| {
-            let coroutine =
-                MsgraphSend::<MsgraphNoResponse>::post_json(&graph.auth, url.clone(), body)?;
-            graph.run(coroutine)
+            let request = MsgraphRequest::post_json(graph.http_auth(), url.clone(), body)?;
+            graph.raw::<MsgraphNoResponse>(request)
         })?;
         Ok(())
     }

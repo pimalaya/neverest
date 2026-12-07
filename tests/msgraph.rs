@@ -28,13 +28,13 @@ use std::{
 };
 
 use io_msgraph::v1::{
-    client::{MsgraphClientStd, MsgraphClientStdConnectOptions},
+    client::{MsgraphClient, MsgraphClientStd, MsgraphClientStdOptions},
     field::MsgraphField,
     rest::users::{
         calendars::MsgraphCalendar,
         contact_folders::MsgraphContactFolder,
         mail_folders::MsgraphMailFolder,
-        messages::{MsgraphMessage, list::MsgraphMessagesListParams},
+        messages::{MsgraphMessage, list::MsgraphMessageListParams},
     },
 };
 use io_pimdir::{
@@ -67,13 +67,13 @@ const GRAPH_SENT_ONLY: &str =
 /// while a sync runs, and the next request then breaks its pipe.
 fn messages(token: &str, folder: &str, tag: &str) -> Vec<MsgraphMessage> {
     let filter = format!("internetMessageId eq '<{tag}@pimalaya.org>'");
-    let params = MsgraphMessagesListParams {
+    let params = MsgraphMessageListParams {
         filter: Some(&filter),
         select: Some("id,isRead,isDraft,internetMessageId"),
         ..Default::default()
     };
     connect(token)
-        .messages_list(Some(folder), &params)
+        .message_list(Some(folder), &params)
         .expect("list the folder")
         .response
         .value
@@ -109,11 +109,11 @@ fn delete_tagged(token: &str, folders: &[&str], tag: &str) {
 
 /// Opens a Graph client on the test mailbox.
 fn connect(token: &str) -> MsgraphClientStd {
-    let options = MsgraphClientStdConnectOptions {
+    let options = MsgraphClientStdOptions {
         user_id: msgraph_user(),
         ..Default::default()
     };
-    MsgraphClientStd::connect(token, options).expect("connect to Graph")
+    MsgraphClientStd::new(format!("Bearer {token}").into(), options)
 }
 
 /// The configuration line pointing the `msgraph` table at the test
@@ -827,7 +827,7 @@ fn graph(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> serde_json::Value {
-    use io_msgraph::v1::send::{MSGRAPH_API_BASE, MsgraphSend, user_path};
+    use io_msgraph::v1::send::{MSGRAPH_API_BASE, MsgraphRequest, user_path};
     use url::Url;
 
     let mut client = connect(token);
@@ -839,14 +839,12 @@ fn graph(
         .map(|body| body.to_string().into_bytes())
         .unwrap_or_default();
     let content = (!body.is_empty()).then_some("application/json");
-    let send = MsgraphSend::<serde_json::Value>::with_method(
-        &client.auth.clone(),
-        method,
-        url,
-        content,
-        body,
-    );
-    client.run(send).expect("run the Graph request").response
+    let auth = client.http_auth().clone();
+    let request = MsgraphRequest::with_method(&auth, method, url, content, body);
+    client
+        .raw::<serde_json::Value>(request)
+        .expect("run the Graph request")
+        .response
 }
 
 /// The events of the mailbox holding `uid`.

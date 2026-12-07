@@ -1,8 +1,8 @@
 //! # DAV client
 //!
-//! [`DavClient`] wraps the std blocking io-webdav client behind the same
-//! adapter surface as the IMAP and Graph backends, serving CardDAV (RFC 6352)
-//! and CalDAV (RFC 4791) alike.
+//! [`DavClient`] runs io-webdav's coroutines on neverest's [`HttpHost`],
+//! behind the same adapter surface as the IMAP and Graph backends, serving
+//! CardDAV (RFC 6352) and CalDAV (RFC 4791) alike.
 //!
 //! One adapter serves both, since they differ only in the home set they
 //! discover, the collection they list and a new resource's extension
@@ -25,18 +25,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
-    io::{ErrorKind, Read, Write},
+    io::{Read, Write},
+    pin::pin,
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
-use io_http::rfc9112::send::Http11SendError;
 use io_webdav::{
-    client::{WebdavClientStd, WebdavClientStdConnectOptions, WebdavClientStdError},
+    client::{IO, WebdavClient, WebdavClientError, WebdavContext},
     rfc4791::calendar::{CALDAV, CaldavCalendar, CaldavCalendarPatch},
     rfc4918::{
-        WebdavAuth, WebdavProperty, collection_id, collection_path,
-        follow_redirects::WebdavFollowRedirectsError, propfind::WebdavPropfind, resolve_href,
+        WebdavMultistatus, WebdavProperty, collection_id, collection_path,
+        follow_redirects::WebdavFollowRedirectsError, propfind::webdav_propfind, resolve_href,
         send::WebdavSendError,
     },
     rfc6352::addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
@@ -46,7 +46,7 @@ use io_webdav::{
     },
 };
 use log::{debug, warn};
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
+use secrecy::SecretString;
 use url::Url;
 
 use crate::{
@@ -55,7 +55,9 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::Flag,
+    http::HttpHost,
     kind::{Kind, LinkId},
+    net::NET_TIMEOUT,
     throttle::{Request, Throttle},
 };
 
@@ -109,15 +111,32 @@ impl fmt::Display for DavKind {
     }
 }
 
+/// neverest's HTTP host serving WebDAV, over the context io-webdav's client
+/// trait reads: the base URL, the credential and what discovery found.
+pub type DavHost = HttpHost<WebdavContext>;
+
+impl WebdavClient for DavHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, WebdavClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        WebdavClientError: From<E>,
+    {
+        Ok(self.pump(pin!(coroutine))?)
+    }
+
+    fn context(&self) -> &WebdavContext {
+        &self.context
+    }
+
+    fn context_mut(&mut self) -> &mut WebdavContext {
+        &mut self.context
+    }
+}
+
 /// A live DAV session, scoped to one home set.
 pub struct DavClient {
     kind: DavKind,
-    inner: WebdavClientStd,
-    /// The connect arguments, kept so a closed connection can be reopened.
-    server: Url,
-    tls: Tls,
-    auth: WebdavAuth,
-    proxy: Proxy,
+    inner: DavHost,
     /// The source's back-off, shared by its connections.
     throttle: Arc<Throttle>,
     /// The sync token each collection of the last listing stated (RFC 6578
@@ -140,35 +159,33 @@ impl DavClient {
         } = account;
         let kind = *kind;
         let server = endpoint.url();
-        let options = connect_options(tls, proxy);
-        let inner = WebdavClientStd::connect(server, auth.clone(), options)
+        let context = WebdavContext::new(server.clone(), auth.clone());
+        let mut inner = HttpHost::new(tls.clone(), proxy.clone(), NET_TIMEOUT, context);
+        inner
+            .reach(server)
             .with_context(|| format!("Cannot connect to the {kind} server"))?;
         let mut client = Self {
             kind,
             inner,
-            server: server.clone(),
-            tls: tls.clone(),
-            auth: auth.clone(),
-            proxy: proxy.clone(),
             throttle,
             tokens: BTreeMap::new(),
         };
 
         if let DavEndpoint::Home(home) = endpoint {
             match kind {
-                DavKind::Card => client.inner.addressbook_home_set = Some(home.clone()),
-                DavKind::Cal => client.inner.calendar_home_set = Some(home.clone()),
+                DavKind::Card => client.inner.context.addressbook_home_set = Some(home.clone()),
+                DavKind::Cal => client.inner.context.calendar_home_set = Some(home.clone()),
             }
             debug!("{kind} home set, as configured: {home}");
             return Ok(client);
         }
 
         let home = match kind {
-            DavKind::Card => client.op(WebdavClientStd::addressbook_home_set),
-            DavKind::Cal => client.op(WebdavClientStd::calendar_home_set),
+            DavKind::Card => client.op(DavHost::addressbook_home_set),
+            DavKind::Cal => client.op(DavHost::calendar_home_set),
         }
         .with_context(|| format!("Cannot discover the {kind} home set"));
-        let home = anonymous_hint(&client.auth, home)?;
+        let home = anonymous_hint(auth.as_ref(), home)?;
         debug!("{kind} home set: {home}");
 
         Ok(client)
@@ -179,15 +196,14 @@ impl DavClient {
         self.kind.media_type()
     }
 
-    /// Runs one WebDAV exchange, reopening a connection the server had closed.
+    /// Runs one WebDAV exchange; the [`Throttle`] resends on 429, 503.
     ///
-    /// io-webdav holds one stream, which an HTTP/1.0 or `Connection: close`
-    /// peer breaks after an answer: only that end-of-stream failure retries,
-    /// never an applied write. The [`Throttle`] resends on 429, 503.
+    /// The host opens a connection the server had closed, and sends a read
+    /// lost with a reused connection again once, never a write.
     fn op<T>(
         &mut self,
-        run: impl FnMut(&mut WebdavClientStd) -> Result<T, WebdavClientStdError>,
-    ) -> Result<T, WebdavClientStdError> {
+        run: impl FnMut(&mut DavHost) -> Result<T, WebdavClientError>,
+    ) -> Result<T, WebdavClientError> {
         self.send(Request::Idempotent, run)
     }
 
@@ -197,8 +213,8 @@ impl DavClient {
     /// a 503, after which the resource may exist.
     fn op_create<T>(
         &mut self,
-        run: impl FnMut(&mut WebdavClientStd) -> Result<T, WebdavClientStdError>,
-    ) -> Result<T, WebdavClientStdError> {
+        run: impl FnMut(&mut DavHost) -> Result<T, WebdavClientError>,
+    ) -> Result<T, WebdavClientError> {
         self.send(Request::Create, run)
     }
 
@@ -206,44 +222,19 @@ impl DavClient {
     fn send<T>(
         &mut self,
         request: Request,
-        mut run: impl FnMut(&mut WebdavClientStd) -> Result<T, WebdavClientStdError>,
-    ) -> Result<T, WebdavClientStdError> {
+        mut run: impl FnMut(&mut DavHost) -> Result<T, WebdavClientError>,
+    ) -> Result<T, WebdavClientError> {
         let throttle = Arc::clone(&self.throttle);
         throttle.call(
             1,
-            || match run(&mut self.inner) {
-                Err(err) if is_connection_closed(&err) => {
-                    debug!("{} connection closed by the server, reopening", self.kind);
-                    self.reconnect()?;
-                    run(&mut self.inner)
-                }
-                out => out,
-            },
+            || run(&mut self.inner),
             |err| {
                 throttle_status(err)
                     .is_some_and(|status| request.retries(status))
                     .then_some(None)
             },
-            |body| WebdavClientStdError::Send(WebdavSendError::HttpStatus { status: 429, body }),
+            |body| WebdavClientError::Send(WebdavSendError::HttpStatus { status: 429, body }),
         )
-    }
-
-    /// Reopens the connection, carrying over the discovery already paid for.
-    ///
-    /// Both home sets are copied without asking which one this session
-    /// discovered: only its own is ever populated, so the other copies an
-    /// absence.
-    fn reconnect(&mut self) -> Result<(), WebdavClientStdError> {
-        let options = connect_options(&self.tls, &self.proxy);
-        let mut inner = WebdavClientStd::connect(&self.server, self.auth.clone(), options)?;
-        inner.principal_url = self.inner.principal_url.clone();
-        inner.addressbook_home_set = self.inner.addressbook_home_set.clone();
-        inner.addressbook_reports = self.inner.addressbook_reports.clone();
-        inner.calendar_home_set = self.inner.calendar_home_set.clone();
-        inner.calendar_reports = self.inner.calendar_reports.clone();
-        self.inner = inner;
-
-        Ok(())
     }
 
     /// Lists every collection of this session's kind.
@@ -260,7 +251,7 @@ impl DavClient {
             }
         };
         let collections: Result<BTreeMap<String, Listed>> = match kind {
-            DavKind::Card => self.op(WebdavClientStd::list_addressbooks).map(|books| {
+            DavKind::Card => self.op(DavHost::addressbook_list).map(|books| {
                 books
                     .into_iter()
                     .map(|book| {
@@ -270,7 +261,7 @@ impl DavClient {
                     })
                     .collect()
             }),
-            DavKind::Cal => self.op(WebdavClientStd::list_calendars).map(|calendars| {
+            DavKind::Cal => self.op(DavHost::calendar_list).map(|calendars| {
                 calendars
                     .into_iter()
                     .map(|calendar| {
@@ -284,7 +275,8 @@ impl DavClient {
         }
         .with_context(|| format!("Cannot list the {kind} collections"));
         self.tokens = tokens;
-        let collections = anonymous_hint(&self.auth, collections)?;
+        let auth = self.inner.context.http_auth.as_ref();
+        let collections = anonymous_hint(auth, collections)?;
 
         Ok(collections
             .into_iter()
@@ -336,8 +328,8 @@ impl DavClient {
 
     /// Follows the principal's `schedule-inbox-URL` to the inbox's
     /// `schedule-default-calendar-URL`, and keys it as a listing does.
-    fn schedule_default_calendar(&mut self) -> Result<Option<String>, WebdavClientStdError> {
-        let principal = self.op(WebdavClientStd::current_user_principal)?;
+    fn schedule_default_calendar(&mut self) -> Result<Option<String>, WebdavClientError> {
+        let principal = self.op(DavHost::current_user_principal)?;
         let Some(inbox) = self.propfind_href(principal.path(), SCHEDULE_INBOX_URL)? else {
             return Ok(None);
         };
@@ -345,7 +337,7 @@ impl DavClient {
         else {
             return Ok(None);
         };
-        let Some(home) = &self.inner.calendar_home_set else {
+        let Some(home) = &self.inner.context.calendar_home_set else {
             return Ok(None);
         };
         Ok(collection_key(home.path(), calendar.path()))
@@ -356,13 +348,24 @@ impl DavClient {
         &mut self,
         path: &str,
         prop: WebdavProperty,
-    ) -> Result<Option<Url>, WebdavClientStdError> {
+    ) -> Result<Option<Url>, WebdavClientError> {
+        let props = [prop];
         let multistatus = self.op(|dav| {
-            let coroutine: WebdavPropfind =
-                WebdavPropfind::new(&dav.base_url, dav.auth(), &dav.user_agent, path, 0, &[prop]);
-            dav.run(coroutine)
+            let base_url = dav.context.base_url.clone();
+            let http_auth = dav.context.http_auth.clone();
+            let user_agent = dav.context.user_agent.clone();
+            let propfind = webdav_propfind::<WebdavMultistatus, _>(
+                IO,
+                &base_url,
+                http_auth.as_ref(),
+                &user_agent,
+                path,
+                0,
+                &props,
+            );
+            dav.run(propfind)
         })?;
-        let base = self.inner.base_url.clone();
+        let base = self.inner.context.base_url.clone();
         Ok(multistatus
             .responses
             .iter()
@@ -388,7 +391,7 @@ impl DavClient {
                     display_name: name,
                     ..Default::default()
                 };
-                self.op_create(|dav| dav.create_addressbook(&book))
+                self.op_create(|dav| dav.addressbook_create(&book))
             }
             DavKind::Cal => {
                 let calendar = CaldavCalendar {
@@ -396,7 +399,7 @@ impl DavClient {
                     display_name: name,
                     ..Default::default()
                 };
-                self.op_create(|dav| dav.create_calendar(&calendar))
+                self.op_create(|dav| dav.calendar_create(&calendar))
             }
         }
         .with_context(|| format!("Cannot create the {kind} collection {collection}"))
@@ -416,7 +419,7 @@ impl DavClient {
                     description: None,
                     color: None,
                 };
-                self.op(|dav| dav.update_addressbook(&patch))
+                self.op(|dav| dav.addressbook_update(&patch))
             }
             DavKind::Cal => {
                 let patch = CaldavCalendarPatch {
@@ -426,7 +429,7 @@ impl DavClient {
                     color: None,
                     tz: None,
                 };
-                self.op(|dav| dav.update_calendar(&patch))
+                self.op(|dav| dav.calendar_update(&patch))
             }
         }
         .with_context(|| format!("Cannot rename the {kind} collection {collection}"))
@@ -437,8 +440,8 @@ impl DavClient {
         let kind = self.kind;
 
         match kind {
-            DavKind::Card => self.op(|dav| dav.delete_addressbook(collection)),
-            DavKind::Cal => self.op(|dav| dav.delete_calendar(collection)),
+            DavKind::Card => self.op(|dav| dav.addressbook_delete(collection)),
+            DavKind::Cal => self.op(|dav| dav.calendar_delete(collection)),
         }
         .with_context(|| format!("Cannot delete the {kind} collection {collection}"))
     }
@@ -495,8 +498,8 @@ impl DavClient {
     fn reports(&self, collection: &str) -> Option<&BTreeSet<String>> {
         let id = webdav_id(collection);
         match self.kind {
-            DavKind::Card => self.inner.addressbook_reports.get(&id),
-            DavKind::Cal => self.inner.calendar_reports.get(&id),
+            DavKind::Card => self.inner.context.addressbook_reports.get(&id),
+            DavKind::Cal => self.inner.context.calendar_reports.get(&id),
         }
     }
 
@@ -507,10 +510,10 @@ impl DavClient {
         collection: &str,
         token: Option<&str>,
         opts: WebdavSyncCollectionOptions,
-    ) -> Result<WebdavSyncDelta, WebdavClientStdError> {
+    ) -> Result<WebdavSyncDelta, WebdavClientError> {
         match self.kind {
-            DavKind::Card => self.op(|dav| dav.sync_cards(collection, token, opts)),
-            DavKind::Cal => self.op(|dav| dav.sync_items(collection, token, opts)),
+            DavKind::Card => self.op(|dav| dav.card_sync(collection, token, opts)),
+            DavKind::Cal => self.op(|dav| dav.item_sync(collection, token, opts)),
         }
     }
 
@@ -519,7 +522,7 @@ impl DavClient {
     /// No token, so every run lists it whole; truncated or naming a member
     /// with an error, it is incomplete. Not the query report: its filter
     /// parses every resource, one unparsable failing all.
-    fn list(&mut self, collection: &str) -> Result<Enumeration, WebdavClientStdError> {
+    fn list(&mut self, collection: &str) -> Result<Enumeration, WebdavClientError> {
         let opts = WebdavSyncCollectionOptions { fallback: true };
         let mut delta = self.sync_collection(collection, None, opts)?;
         self.keep_members(collection, &mut delta);
@@ -548,8 +551,8 @@ impl DavClient {
     /// against it; `None` while the home set is unknown.
     fn collection_url(&self, collection: &str) -> Option<Url> {
         let home = match self.kind {
-            DavKind::Card => self.inner.addressbook_home_set.as_ref(),
-            DavKind::Cal => self.inner.calendar_home_set.as_ref(),
+            DavKind::Card => self.inner.context.addressbook_home_set.as_ref(),
+            DavKind::Cal => self.inner.context.calendar_home_set.as_ref(),
         }?;
         match collection.contains("://") {
             true => Url::parse(collection).ok(),
@@ -599,7 +602,7 @@ impl DavClient {
         &mut self,
         collection: &str,
         token: Option<&str>,
-    ) -> Result<Enumeration, WebdavClientStdError> {
+    ) -> Result<Enumeration, WebdavClientError> {
         let first = token.is_none();
         let start = token.unwrap_or_default().as_bytes().to_vec();
         let mut items = Vec::new();
@@ -670,26 +673,22 @@ impl DavClient {
 
         let kind = self.kind;
         let (objects, unreadable) = match kind {
-            DavKind::Card => self
-                .op(|dav| dav.multiget_cards(collection, ids))
-                .map(|ok| {
-                    let cards = ok
-                        .cards
-                        .into_iter()
-                        .map(|card| (href_id(&card.href), card.etag, card.data))
-                        .collect::<Vec<_>>();
-                    (cards, ok.unreadable)
-                }),
-            DavKind::Cal => self
-                .op(|dav| dav.multiget_items(collection, ids))
-                .map(|ok| {
-                    let items = ok
-                        .items
-                        .into_iter()
-                        .map(|item| (href_id(&item.href), item.etag, item.data))
-                        .collect::<Vec<_>>();
-                    (items, ok.unreadable)
-                }),
+            DavKind::Card => self.op(|dav| dav.card_multiget(collection, ids)).map(|ok| {
+                let cards = ok
+                    .cards
+                    .into_iter()
+                    .map(|card| (href_id(&card.href), card.etag, card.data))
+                    .collect::<Vec<_>>();
+                (cards, ok.unreadable)
+            }),
+            DavKind::Cal => self.op(|dav| dav.item_multiget(collection, ids)).map(|ok| {
+                let items = ok
+                    .items
+                    .into_iter()
+                    .map(|item| (href_id(&item.href), item.etag, item.data))
+                    .collect::<Vec<_>>();
+                (items, ok.unreadable)
+            }),
         }
         .with_context(|| format!("Cannot fetch {kind} bodies from {collection}"))?;
 
@@ -777,10 +776,10 @@ impl DavClient {
 
         let updated = match self.kind {
             DavKind::Card => self
-                .op(|dav| dav.update_card(collection, id, body.clone(), if_match))
+                .op(|dav| dav.card_update(collection, id, body.clone(), if_match))
                 .map(|updated| updated.etag),
             DavKind::Cal => self
-                .op(|dav| dav.update_item(collection, id, body.clone(), if_match))
+                .op(|dav| dav.item_update(collection, id, body.clone(), if_match))
                 .map(|updated| updated.etag),
         };
 
@@ -849,7 +848,7 @@ impl DavClient {
             return Ok(None);
         }
 
-        match self.op_create(|dav| dav.move_item(from, id, to, if_match)) {
+        match self.op_create(|dav| dav.item_move(from, id, to, if_match)) {
             Ok(moved) => Ok(Some(WrittenItem {
                 id: served_segment(&moved.href).to_owned(),
                 revision: moved.etag,
@@ -879,13 +878,13 @@ impl DavClient {
         &mut self,
         collection: &str,
         id: &str,
-    ) -> Result<(Vec<u8>, Option<String>), WebdavClientStdError> {
+    ) -> Result<(Vec<u8>, Option<String>), WebdavClientError> {
         match self.kind {
             DavKind::Card => self
-                .op(|dav| dav.read_card(collection, id))
+                .op(|dav| dav.card_read(collection, id))
                 .map(|card| (card.data, card.etag)),
             DavKind::Cal => self
-                .op(|dav| dav.read_item(collection, id))
+                .op(|dav| dav.item_read(collection, id))
                 .map(|item| (item.data, item.etag)),
         }
     }
@@ -897,16 +896,16 @@ impl DavClient {
         collection: &str,
         id: &str,
         body: Vec<u8>,
-    ) -> Result<WrittenItem, WebdavClientStdError> {
+    ) -> Result<WrittenItem, WebdavClientError> {
         match self.kind {
             DavKind::Card => self
-                .op_create(|dav| dav.create_card(collection, id, body.clone()))
+                .op_create(|dav| dav.card_create(collection, id, body.clone()))
                 .map(|created| WrittenItem {
                     id: served_segment(&created.href).to_owned(),
                     revision: created.etag,
                 }),
             DavKind::Cal => self
-                .op_create(|dav| dav.create_item(collection, id, body.clone()))
+                .op_create(|dav| dav.item_create(collection, id, body.clone()))
                 .map(|created| WrittenItem {
                     id: served_segment(&created.href).to_owned(),
                     revision: created.etag,
@@ -920,10 +919,10 @@ impl DavClient {
         collection: &str,
         id: &str,
         if_match: Option<&str>,
-    ) -> Result<(), WebdavClientStdError> {
+    ) -> Result<(), WebdavClientError> {
         match self.kind {
-            DavKind::Card => self.op(|dav| dav.delete_card(collection, id, if_match)),
-            DavKind::Cal => self.op(|dav| dav.delete_item(collection, id, if_match)),
+            DavKind::Card => self.op(|dav| dav.card_delete(collection, id, if_match)),
+            DavKind::Cal => self.op(|dav| dav.item_delete(collection, id, if_match)),
         }
     }
 }
@@ -983,14 +982,6 @@ fn served_segment(href: &str) -> &str {
         .rsplit('/')
         .next()
         .unwrap_or_default()
-}
-
-/// The connect options of a session: the configured TLS and proxy.
-fn connect_options(tls: &Tls, proxy: &Proxy) -> WebdavClientStdConnectOptions {
-    WebdavClientStdConnectOptions {
-        tls: tls.clone(),
-        proxy: proxy.clone(),
-    }
 }
 
 /// One changed member of a `sync-collection` delta as an enumeration entry.
@@ -1145,46 +1136,24 @@ fn sanitize(uid: &str) -> String {
         .collect()
 }
 
-/// Whether the exchange died on an already-closed connection, the one failure
-/// [`DavClient::op`] repairs.
-///
-/// An end of stream says the request was never answered, a broken pipe or
-/// reset that it was never written: neither leaves a half-applied write.
-fn is_connection_closed(err: &WebdavClientStdError) -> bool {
-    match err {
-        WebdavClientStdError::Send(WebdavSendError::Send(Http11SendError::Eof))
-        | WebdavClientStdError::WebdavFollowRedirects(WebdavFollowRedirectsError::Send(
-            Http11SendError::Eof,
-        ))
-        | WebdavClientStdError::WebdavSyncCollection(WebdavSyncCollectionError::Send(
-            WebdavSendError::Send(Http11SendError::Eof),
-        )) => true,
-        WebdavClientStdError::Io(err) => matches!(
-            err.kind(),
-            ErrorKind::BrokenPipe | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset
-        ),
-        _ => false,
-    }
-}
-
 /// The HTTP status an exchange failed with, wherever it surfaces.
 ///
 /// [`Request::retries`] reads 429, or 503 for an idempotent exchange (RFC 9110
 /// §15.6.4), as a throttle; io-webdav keeps no `Retry-After`, so the wait is
 /// neverest's back-off.
-fn throttle_status(err: &WebdavClientStdError) -> Option<u16> {
+fn throttle_status(err: &WebdavClientError) -> Option<u16> {
     refused(err).map(|(status, _)| status)
 }
 
 /// The status and body of an answer that refused an exchange, wherever
 /// io-webdav surfaces it.
-fn refused(err: &WebdavClientStdError) -> Option<(u16, &str)> {
+fn refused(err: &WebdavClientError) -> Option<(u16, &str)> {
     match err {
-        WebdavClientStdError::Send(WebdavSendError::HttpStatus { status, body })
-        | WebdavClientStdError::WebdavSyncCollection(WebdavSyncCollectionError::Send(
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status, body })
+        | WebdavClientError::WebdavSyncCollection(WebdavSyncCollectionError::Send(
             WebdavSendError::HttpStatus { status, body },
         ))
-        | WebdavClientStdError::WebdavFollowRedirects(WebdavFollowRedirectsError::HttpStatus {
+        | WebdavClientError::WebdavFollowRedirects(WebdavFollowRedirectsError::HttpStatus {
             status,
             body,
         }) => Some((*status, body)),
@@ -1198,7 +1167,7 @@ fn refused(err: &WebdavClientStdError) -> Option<(u16, &str)> {
 /// the waits `rate-limited`, a 403 naming `need-privileges` (RFC 3744 §7.1.1)
 /// or nothing `permission-denied`, any other a failed precondition.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let (status, body) = refused(cause.downcast_ref::<WebdavClientStdError>()?)?;
+    let (status, body) = refused(cause.downcast_ref::<WebdavClientError>()?)?;
 
     match status {
         _ if body.contains("quota-not-exceeded") => Some(ErrorCode::QuotaExceeded),
@@ -1218,7 +1187,7 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 /// is caught before, with its own report entry.
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
     cause
-        .downcast_ref::<WebdavClientStdError>()
+        .downcast_ref::<WebdavClientError>()
         .and_then(refused)
         .is_some_and(|(status, _)| names_the_request(status))
 }
@@ -1234,9 +1203,9 @@ type Listed = (Option<String>, Option<bool>);
 
 /// `result`, a 401 answered to a session with no `auth` saying so: the
 /// server asks for credentials the account never configured.
-fn anonymous_hint<T>(auth: &WebdavAuth, result: Result<T>) -> Result<T> {
+fn anonymous_hint<T>(auth: Option<&SecretString>, result: Result<T>) -> Result<T> {
     match result {
-        Err(err) if matches!(auth, WebdavAuth::None) && answered_401(&err) => {
+        Err(err) if auth.is_none() && answered_401(&err) => {
             Err(err
                 .context("The server asks for credentials, and the account configures no `auth`"))
         }
@@ -1247,15 +1216,15 @@ fn anonymous_hint<T>(auth: &WebdavAuth, result: Result<T>) -> Result<T> {
 /// Whether a request in an error chain was answered 401.
 fn answered_401(err: &anyhow::Error) -> bool {
     err.chain()
-        .filter_map(|cause| cause.downcast_ref::<WebdavClientStdError>())
+        .filter_map(|cause| cause.downcast_ref::<WebdavClientError>())
         .any(|err| http_status(err) == Some(401))
 }
 
 /// The status a plain request failed with, as io-webdav surfaces a non-2xx
 /// answer to anything but a report.
-fn http_status(err: &WebdavClientStdError) -> Option<u16> {
+fn http_status(err: &WebdavClientError) -> Option<u16> {
     match err {
-        WebdavClientStdError::Send(WebdavSendError::HttpStatus { status, .. }) => Some(*status),
+        WebdavClientError::Send(WebdavSendError::HttpStatus { status, .. }) => Some(*status),
         _ => None,
     }
 }
@@ -1264,12 +1233,12 @@ fn http_status(err: &WebdavClientStdError) -> Option<u16> {
 ///
 /// Not allowed (405), not implemented (501), or not found (404), Google's
 /// answer for a member it holds; a duplicate `UID` is never one of these.
-fn is_unsupported_move(err: &WebdavClientStdError) -> bool {
+fn is_unsupported_move(err: &WebdavClientError) -> bool {
     matches!(http_status(err), Some(405 | 501 | 404))
 }
 
 /// Whether a request found its resource gone (404, 410).
-fn is_gone(err: &WebdavClientStdError) -> bool {
+fn is_gone(err: &WebdavClientError) -> bool {
     matches!(http_status(err), Some(404 | 410))
 }
 
@@ -1281,8 +1250,8 @@ fn is_gone(err: &WebdavClientStdError) -> bool {
 pub fn is_duplicate_uid(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
-            .downcast_ref::<WebdavClientStdError>()
-            .is_some_and(WebdavClientStdError::is_duplicate_uid)
+            .downcast_ref::<WebdavClientError>()
+            .is_some_and(WebdavClientError::is_duplicate_uid)
     })
 }
 
@@ -1314,10 +1283,10 @@ fn has_sync_collection(reports: Option<&BTreeSet<String>>) -> bool {
 
 /// Whether the server rejected the sync token, the one enumeration failure
 /// that is recoverable by falling back to a full report.
-fn is_invalid_sync_token(err: &WebdavClientStdError) -> bool {
+fn is_invalid_sync_token(err: &WebdavClientError) -> bool {
     matches!(
         err,
-        WebdavClientStdError::WebdavSyncCollection(WebdavSyncCollectionError::InvalidSyncToken)
+        WebdavClientError::WebdavSyncCollection(WebdavSyncCollectionError::InvalidSyncToken)
     )
 }
 
@@ -1325,8 +1294,8 @@ fn is_invalid_sync_token(err: &WebdavClientStdError) -> bool {
 impl DavClient {
     /// A session of `kind` over a scripted server answering `replies` in order.
     ///
-    /// Its home set `home` is already discovered; the server URL is a port
-    /// nothing listens on, should a script run dry and the session reconnect.
+    /// Its home set `home` is already discovered; once the script runs dry,
+    /// the server closes the connection and refuses any other.
     pub(crate) fn scripted(
         kind: DavKind,
         home: &str,
@@ -1334,21 +1303,15 @@ impl DavClient {
     ) -> (Self, crate::scripted::Server) {
         let base = Url::parse("https://dav.example.org/").unwrap();
         let wire = crate::scripted::Server::replying(replies);
-        let auth = WebdavAuth::None;
-        let stream = wire.open().unwrap();
-        let mut inner = WebdavClientStd::new(stream, auth.clone(), base.clone());
+        let mut context = WebdavContext::new(base.clone(), None);
         let home = Some(base.join(home).unwrap());
         match kind {
-            DavKind::Card => inner.addressbook_home_set = home,
-            DavKind::Cal => inner.calendar_home_set = home,
+            DavKind::Card => context.addressbook_home_set = home,
+            DavKind::Cal => context.calendar_home_set = home,
         }
         let client = Self {
             kind,
-            inner,
-            server: Url::parse("http://127.0.0.1:1/").unwrap(),
-            tls: Tls::default(),
-            auth,
-            proxy: Proxy::None,
+            inner: HttpHost::scripted(wire.clone(), context),
             throttle: Arc::new(Throttle::new("dav")),
             tokens: BTreeMap::new(),
         };
@@ -1358,6 +1321,8 @@ impl DavClient {
 
 #[cfg(test)]
 mod tests {
+    use pimalaya_stream::{proxy::Proxy, tls::Tls};
+
     use super::*;
     use crate::error::Failure;
 
@@ -1412,14 +1377,48 @@ mod tests {
             kind: DavKind::Card,
             endpoint: DavEndpoint::Home(home.clone()),
             tls: Tls::default(),
-            auth: WebdavAuth::None,
+            auth: None,
             proxy: Proxy::None,
         };
 
         let client = DavClient::connect(&account, Arc::new(Throttle::new("carddav"))).unwrap();
 
-        assert_eq!(client.inner.addressbook_home_set, Some(home));
-        assert_eq!(client.inner.principal_url, None);
+        assert_eq!(client.inner.context.addressbook_home_set, Some(home));
+        assert_eq!(client.inner.context.principal_url, None);
+    }
+
+    /// A `Depth: 0` PROPFIND answer stating `prop` as `href`.
+    fn stating(prop: &str, href: &str) -> String {
+        let xml = format!(
+            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
+             <d:response><d:href>/x/</d:href><d:propstat><d:prop>\
+             <c:{prop}><d:href>{href}</d:href></c:{prop}></d:prop>\
+             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
+        );
+        crate::scripted::answer("207 Multi-Status", &[], &xml)
+    }
+
+    /// The URLs a server states on another origin are asked by their path on
+    /// the configured one: its credential never leaves it.
+    #[test]
+    fn a_default_calendar_stated_on_another_origin_is_asked_on_the_server() {
+        let replies = vec![
+            stating("schedule-inbox-URL", "https://other.example/dav/inbox/"),
+            stating(
+                "schedule-default-calendar-URL",
+                "https://other.example/dav/cal/work/",
+            ),
+        ];
+        let (mut dav, wire) = DavClient::scripted(DavKind::Cal, "/dav/cal/", replies);
+        let principal = Url::parse("https://dav.example.org/principals/u/").unwrap();
+        dav.inner.context.principal_url = Some(principal);
+
+        assert_eq!(dav.default_collection().unwrap().as_deref(), Some("work"));
+        assert_eq!(
+            wire.lines(),
+            ["PROPFIND /principals/u/", "PROPFIND /dav/inbox/"]
+        );
+        assert_eq!(wire.origins(), ["dav.example.org:443"]);
     }
 
     /// io-webdav decodes an escaped segment; the key stays the segment served.
@@ -2102,21 +2101,12 @@ mod tests {
     /// A CardDAV session over `answers`, its discovery already made.
     fn replayed(answers: Vec<Vec<u8>>) -> DavClient {
         let server = Url::parse("https://dav.example.org/").unwrap();
-        let inner = WebdavClientStd::from_parts(
-            Server::replying(answers).open().unwrap(),
-            WebdavAuth::None,
-            server.clone(),
-            None,
-            None,
-            Some(Url::parse("https://dav.example.org/dav/books/").unwrap()),
-        );
+        let mut context = WebdavContext::new(server, None);
+        context.addressbook_home_set =
+            Some(Url::parse("https://dav.example.org/dav/books/").unwrap());
         DavClient {
             kind: DavKind::Card,
-            inner,
-            server,
-            tls: Tls::default(),
-            auth: WebdavAuth::None,
-            proxy: Proxy::None,
+            inner: HttpHost::scripted(Server::replying(answers), context),
             throttle: Arc::new(Throttle::new("carddav")),
             tokens: BTreeMap::new(),
         }

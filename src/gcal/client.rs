@@ -30,30 +30,33 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     io::{Read, Write},
     mem,
+    pin::pin,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use anyhow::{Context, Result, bail};
 use io_gcal::v3::{
-    client::{GcalClientStd, GcalClientStdError},
+    client::{GcalClient as GcalClientMethods, GcalClientError},
     rest::{
-        calendar_list::list::GcalCalendarListListParams,
+        calendar_list::list::GcalCalendarListEntryListParams,
         events::{
             GcalEvent, GcalEventAttendee, GcalEventAttendeeResponseStatus, GcalEventStatus,
             GcalSendUpdates, import::GcalEventImportParams, insert::GcalEventInsertParams,
-            instances::GcalEventInstancesParams, list::GcalEventsListParams,
+            instances::GcalEventInstanceListParams, list::GcalEventListParams,
             patch::GcalEventPatchParams, update::GcalEventUpdateParams,
         },
     },
-    send::{GCAL_API_BASE, GcalApiError, GcalSendError, GcalSendOutput},
+    send::{GCAL_API_BASE, GcalApiError, GcalSendError},
 };
 use io_pimdir::summary::calendar;
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
 use log::{debug, trace, warn};
 use pimalaya_cli::error::CodedError;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
+use url::Url;
 
 use crate::{
     account::GoogleAccount,
@@ -62,12 +65,9 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::Flag,
-    http::open_tls,
+    http::{HttpHost, READ_TIMEOUT},
     sync::invitation::{Partstat, Refusal, occurrence_window},
-    throttle::{
-        GoogleAnswer, GoogleError, GoogleSession, Pick, Reopen, Request, Throttle, google_code,
-        google_send,
-    },
+    throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send},
     zone::{self, UTC},
 };
 
@@ -94,10 +94,34 @@ fn asks_meeting(event: &GcalEvent) -> bool {
         .is_some_and(|conference| conference.create_request.is_some())
 }
 
+/// neverest's HTTP host serving Google Calendar.
+pub type GcalHost = HttpHost<GcalContext>;
+
+/// What io-gcal's client trait reads off the host.
+pub struct GcalContext {
+    /// The `Authorization` value every request carries.
+    http_auth: SecretString,
+}
+
+impl GcalClientMethods for GcalHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GcalClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GcalClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+}
+
 /// The live Google Calendar session of one side.
 pub struct GcalClient {
-    /// The Calendar session, reopening its stream as it dies.
-    session: GoogleSession<GcalClientStd>,
+    /// The Calendar connections, opened again as the server closes them.
+    host: GcalHost,
     /// The source's back-off, shared by its connections.
     throttle: Arc<Throttle>,
     /// The account's own address, its primary calendar's id, read once
@@ -112,9 +136,10 @@ pub struct GcalClient {
 }
 
 impl GcalClient {
-    /// Opens the TLS connection to the Calendar API with a bearer token.
+    /// Reaches the Calendar API, which then takes a bearer token.
     ///
-    /// The stream is opened here, io-gcal's own connect taking no proxy.
+    /// A connection is opened and closed here, so a server out of reach
+    /// fails before the sync starts.
     pub fn connect(account: &GoogleAccount, throttle: Arc<Throttle>) -> Result<Self> {
         let GoogleAccount {
             token,
@@ -122,17 +147,16 @@ impl GcalClient {
             proxy,
             listed,
         } = account;
-        let stream =
-            open_tls(GCAL_API_BASE, tls, proxy).context("Cannot connect to Google Calendar")?;
-        let inner = GcalClientStd::new(stream, token.expose_secret());
-        let (tls, proxy) = (tls.clone(), proxy.clone());
-        let reopen: Reopen<GcalClientStd> = Box::new(move |gcal| {
-            gcal.set_stream(open_tls(GCAL_API_BASE, &tls, &proxy)?);
-            Ok(())
-        });
+        let context = GcalContext {
+            http_auth: format!("Bearer {}", token.expose_secret()).into(),
+        };
+        let mut host = HttpHost::new(tls.clone(), proxy.clone(), READ_TIMEOUT, context);
+        let base = Url::parse(GCAL_API_BASE).context("Cannot parse the Calendar API base")?;
+        host.reach(&base)
+            .context("Cannot connect to Google Calendar")?;
 
         Ok(Self {
-            session: GoogleSession::new("calendar", inner, reopen),
+            host,
             throttle,
             owner: None,
             floating_zone: zone::floating_zone(),
@@ -146,16 +170,16 @@ impl GcalClient {
         self.listed.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Runs one Calendar operation, reopening the stream first when the
-    /// server closed it, and records the new keep-alive hint.
+    /// Runs one Calendar operation over the host, which opens a connection
+    /// again once the server closed it.
     ///
     /// The source's [`Throttle`] sends it again while Google throttles it
     /// (429, a 502 to 504, or a 403 rate limit). A request creating an event
     /// goes through [`create`](Self::create) instead.
     fn op<T>(
         &mut self,
-        run: impl FnMut(&mut GcalClientStd) -> Result<GcalSendOutput<T>, GcalClientStdError>,
-    ) -> Result<T, GcalClientStdError> {
+        run: impl FnMut(&mut GcalHost) -> Result<T, GcalClientError>,
+    ) -> Result<T, GcalClientError> {
         self.send(Request::Idempotent, run)
     }
 
@@ -166,8 +190,8 @@ impl GcalClient {
     /// rate limit), never on a 5xx.
     fn create<T>(
         &mut self,
-        run: impl FnMut(&mut GcalClientStd) -> Result<GcalSendOutput<T>, GcalClientStdError>,
-    ) -> Result<T, GcalClientStdError> {
+        run: impl FnMut(&mut GcalHost) -> Result<T, GcalClientError>,
+    ) -> Result<T, GcalClientError> {
         self.send(Request::Create, run)
     }
 
@@ -175,13 +199,10 @@ impl GcalClient {
     fn send<T>(
         &mut self,
         request: Request,
-        mut run: impl FnMut(&mut GcalClientStd) -> Result<GcalSendOutput<T>, GcalClientStdError>,
-    ) -> Result<T, GcalClientStdError> {
+        run: impl FnMut(&mut GcalHost) -> Result<T, GcalClientError>,
+    ) -> Result<T, GcalClientError> {
         let throttle = Arc::clone(&self.throttle);
-        let pick: Pick<Self, GcalClientStd, GcalClientStdError> = |client| Ok(&mut client.session);
-        google_send(self, pick, &throttle, request, 1, |client| {
-            run(client).map(|out| (out.response, out.keep_alive))
-        })
+        google_send(&mut self.host, &throttle, request, 1, run)
     }
 
     /// Lists the calendars of the user's calendar list, keyed by id and
@@ -206,13 +227,13 @@ impl GcalClient {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalCalendarListListParams {
+            let params = GcalCalendarListEntryListParams {
                 page_token: page_token.as_deref(),
                 show_hidden: true,
                 ..Default::default()
             };
             let page = self
-                .op(|gcal| gcal.calendar_list_list(&params))
+                .op(|gcal| gcal.calendar_list_entry_list(&params))
                 .context("List Google calendars error")?;
 
             for entry in page.items {
@@ -320,7 +341,7 @@ impl GcalClient {
         let mut events = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 max_results: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 show_deleted: true,
@@ -328,7 +349,7 @@ impl GcalClient {
                 ..Default::default()
             };
             let page = self
-                .op(|gcal| gcal.events_list(calendar, &params))
+                .op(|gcal| gcal.event_list(calendar, &params))
                 .map_err(anyhow::Error::new)
                 .with_context(|| format!("List events of {calendar} error"))?;
 
@@ -366,14 +387,14 @@ impl GcalClient {
 
         let mut page_token: Option<String> = None;
         loop {
-            let params = GcalEventsListParams {
+            let params = GcalEventListParams {
                 ical_uid: Some(&uid),
                 page_token: page_token.as_deref(),
                 show_deleted: true,
                 ..Default::default()
             };
             let page = self
-                .op(|gcal| gcal.events_list(calendar, &params))
+                .op(|gcal| gcal.event_list(calendar, &params))
                 .with_context(|| format!("List instances of {id} error"))?;
 
             events.extend(
@@ -804,14 +825,14 @@ impl GcalClient {
 
         let mut page_token: Option<String> = None;
         loop {
-            let params = GcalEventInstancesParams {
+            let params = GcalEventInstanceListParams {
                 time_min: Some(&start),
                 time_max: Some(&end),
                 page_token: page_token.as_deref(),
                 ..Default::default()
             };
             let page = self
-                .op(|gcal| gcal.event_instances(calendar, id, &params))
+                .op(|gcal| gcal.event_instance_list(calendar, id, &params))
                 .with_context(|| format!("List instances of {id} error"))?;
 
             let found = page
@@ -999,8 +1020,8 @@ fn check_revision(id: &str, events: &[GcalEvent], if_match: Option<&str>) -> Res
 fn is_expired(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GcalClientStdError>(),
-            Some(GcalClientStdError::Send(send)) if send.status() == Some(410)
+            cause.downcast_ref::<GcalClientError>(),
+            Some(GcalClientError::Send(send)) if send.status() == Some(410)
         )
     })
 }
@@ -1009,8 +1030,8 @@ fn is_expired(err: &anyhow::Error) -> bool {
 fn is_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GcalClientStdError>(),
-            Some(GcalClientStdError::Send(send)) if matches!(send.status(), Some(404 | 410))
+            cause.downcast_ref::<GcalClientError>(),
+            Some(GcalClientError::Send(send)) if matches!(send.status(), Some(404 | 410))
         )
     })
 }
@@ -1020,16 +1041,16 @@ fn is_missing(err: &anyhow::Error) -> bool {
 ///
 /// A rate limit is told apart by [`crate::error::refusal`].
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    match cause.downcast_ref::<GcalClientStdError>() {
-        Some(GcalClientStdError::Send(GcalSendError::Api(err))) => names_the_request(err.status),
+    match cause.downcast_ref::<GcalClientError>() {
+        Some(GcalClientError::Send(GcalSendError::Api(err))) => names_the_request(err.status),
         _ => false,
     }
 }
 
 /// The code of a Calendar refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GcalClientStdError>()? {
-        GcalClientStdError::Send(GcalSendError::Api(err)) => google_code(&google_answer(err)),
+    match cause.downcast_ref::<GcalClientError>()? {
+        GcalClientError::Send(GcalSendError::Api(err)) => google_code(&google_answer(err)),
         _ => None,
     }
 }
@@ -1092,11 +1113,7 @@ fn names_occurrence(instance: &GcalEvent, recurrence_id: &OccurrenceId) -> bool 
     instant.is_some_and(|instant| recurrence_id.starts_at(instant, zone))
 }
 
-impl GoogleError for GcalClientStdError {
-    fn broke(&self) -> bool {
-        matches!(self, Self::Io(_))
-    }
-
+impl GoogleError for GcalClientError {
     fn answer(&self) -> Option<GoogleAnswer<'_>> {
         match self {
             Self::Send(GcalSendError::Api(err)) => Some(google_answer(err)),
@@ -1105,11 +1122,11 @@ impl GoogleError for GcalClientStdError {
     }
 
     fn throttled(message: String) -> Self {
-        Self::Send(GcalSendError::Api(GcalApiError {
+        Self::Send(GcalSendError::Api(Box::new(GcalApiError {
             status: 429,
             message,
             ..Default::default()
-        }))
+        })))
     }
 }
 
@@ -1268,14 +1285,11 @@ mod tests {
     /// A session over the connections `server` opens, backing off by
     /// `throttle`.
     fn over(server: &Server, throttle: Throttle) -> GcalClient {
-        let opener = server.clone();
-        let reopen: Reopen<GcalClientStd> = Box::new(move |gcal| {
-            gcal.set_stream(opener.open()?);
-            Ok(())
-        });
-        let inner = GcalClientStd::new(server.open().unwrap(), "token");
+        let context = GcalContext {
+            http_auth: SecretString::from("Bearer token"),
+        };
         GcalClient {
-            session: GoogleSession::new("calendar", inner, reopen),
+            host: HttpHost::scripted(server.clone(), context),
             throttle: Arc::new(throttle),
             owner: None,
             floating_zone: UTC,
@@ -1322,6 +1336,47 @@ mod tests {
             if let Some(reason) = reason {
                 assert!(reason.contains("Missing time zone definition"), "{reason}");
             }
+        }
+    }
+
+    /// A refusal read off the host carries the code 1.0.0 gave it: rights
+    /// refused, a rate limit, none for a request it names.
+    #[test]
+    fn a_refusal_carries_its_code_through_the_host() {
+        const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
+                             UID:e1\r\nDTSTAMP:20261101T000000Z\r\n\
+                             DTSTART:20261124T130000Z\r\nDTEND:20261124T140000Z\r\n\
+                             SUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let denied = r#"{"error":{"code":403,"message":"Insufficient Permission","errors":[{"reason":"insufficientPermissions"}]}}"#;
+        let limited = r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"reason":"rateLimitExceeded"}]}}"#;
+        let many = r#"{"error":{"code":429,"message":"Too Many Requests","errors":[{"reason":"rateLimitExceeded"}]}}"#;
+        let invalid =
+            r#"{"error":{"code":400,"message":"Invalid value","errors":[{"reason":"invalid"}]}}"#;
+        let cases = [
+            ("403 Forbidden", denied, Some(ErrorCode::PermissionDenied)),
+            ("403 Forbidden", limited, Some(ErrorCode::RateLimited)),
+            ("429 Too Many Requests", many, Some(ErrorCode::RateLimited)),
+            ("400 Bad Request", invalid, None),
+        ];
+
+        for (status, body, code) in cases {
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client = over(
+                &Server::replying([answer]),
+                Throttle::new("gcal").waiting(Duration::ZERO),
+            );
+
+            let err = client
+                .add_item_stream("c1", EVENT.as_bytes())
+                .expect_err("refused");
+
+            assert_eq!(crate::error::code(&err), code, "{status} {body}: {err:#}");
+            let parks = !status.starts_with("429");
+            let failure = crate::sync::invitation::Failure::classify(err);
+            assert_eq!(failure.parks(), parks, "{status} {body}");
         }
     }
 

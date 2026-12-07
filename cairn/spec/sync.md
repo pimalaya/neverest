@@ -289,7 +289,7 @@ Backends read from one table SHALL share its feature: `msgraph` covers Graph mai
 
 All of them SHALL ship in the default feature set, `msgraph` included again: it was held out under `msgraph-waits-for-its-domains` because a Graph account meant mail and nothing said so, and declaring the domain is what lifts that.
 
-A missing backend SHALL surface at runtime, never at build time: every feature combination compiles, the configuration surface stays whole (every source config still parses), and an unavailable backend fails when the source is *opened*, coded `backend-not-built` and naming the cargo feature that builds it; a JMAP source, which no feature opens yet, fails saying so. A build with neither `smtp` nor `msgraph` has no send channel and SHALL warn rather than perform a submit intent. Each optional backend crate SHALL take its TLS provider from neverest's own `native-tls` / `rustls-aws` / `rustls-ring` / `vendored` features rather than pinning one.
+A missing backend SHALL surface at runtime, never at build time: every feature combination compiles, the configuration surface stays whole (every source config still parses), and an unavailable backend fails when the source is *opened*, coded `backend-not-built` and naming the cargo feature that builds it; a JMAP source, which no feature opens yet, fails saying so. A build with neither `smtp` nor `msgraph` has no send channel and SHALL warn rather than perform a submit intent. Neverest's `native-tls`, `rustls-aws`, `rustls-ring` and `vendored` features SHALL forward to pimalaya-stream alone (and `vendored` to io-pimdir and pimalaya-config), the backend crates declaring no TLS feature.
 
 #### Scenario: A CalDAV source in a CardDAV-only build
 - **GIVEN** a build with `carddav` and without `caldav`, and an account with a `caldav` table
@@ -1200,7 +1200,17 @@ A listing the server truncates SHALL be reported as a delta rather than as a com
 - THEN the run reports the refusal rather than retrying it as a listing
 
 ### Requirement: A DAV connection survives a server that closes it
-A DAV source SHALL reopen its connection and run the exchange again when the server closed it between requests (an HTTP/1.0 answer, a `Connection: close`), carrying the discovery it already paid for over to the new connection. Only an end-of-stream or reset failure SHALL be retried, being the shape of a request the server never read, so a create or a delete is never replayed against a server that acted on it.
+A DAV source's connection is the HTTP host's: one per origin, checked before it is reused and opened again when the server closed it between requests (an HTTP/1.0 answer, a `Connection: close`), the discovery already paid for kept. A request that only reads (`PROPFIND`, `REPORT`, `GET`) lost on a reused connection before any octet of its answer SHALL be sent again once on a new connection. A request that writes (`PUT`, `DELETE`, `MOVE`, `MKCOL`, `MKCALENDAR`, `PROPPATCH`) lost that way SHALL NOT be sent again: it fails with its network error, the write is reported rejected and kept in the store, and the next run settles it after listing.
+
+#### Scenario: A server answering HTTP/1.0
+- GIVEN a CardDAV server closing the connection after each answer
+- WHEN a source syncs
+- THEN every request goes out on a connection the host opened for it, and the run reports as it would on a server keeping the connection
+
+#### Scenario: A create lost as it left
+- GIVEN a server closing the connection as a `PUT` arrives
+- WHEN the run pushes that create
+- THEN the `PUT` is written once, the run exits 3 with the create reported rejected, and the next run finds the member and writes nothing
 
 ### Requirement: A backend without flags reports them known-empty
 A backend with no flag concept (CardDAV, CalDAV) SHALL report an item's flags as *known-empty*, never as *unknown*. The distinction is normative (pimdir STORAGE §13): reporting unknown makes the engine treat the flag set as unfetched and re-probe the item on every run.
@@ -1843,6 +1853,8 @@ A sent copy neverest files (pimdir STORAGE Annex B.2) is in the store when the r
 ### Requirement: A send that may have been delivered is never sent again
 A `submit` that fails after the whole message was handed over and before a verdict came back SHALL be unconfirmed: over SMTP once the data's final `.` was written and flushed and no reply read, the `RSET` following a refused `DATA` command being no data; over Graph `sendMail` once the request was written whole and flushed and no answer read whole (none, one cut short, one that does not parse), or when 500, 502, 503 or 504 answered; over Gmail `messages.send` on any failure with no status but a request it could not build, a 2xx that does not parse included, or when 500, 502, 503 or 504 answered. A `sendMail` or a `messages.send` SHALL never be sent again on a dead connection; only a 429, which Graph and Gmail answer before acting (Gmail's rate-limit 403 waited on as one), SHALL send it again. An unconfirmed `submit` SHALL be parked as an intent whose outcome is unknown (pimdir STORAGE §13, §15.2, io-pimdir `unconfirm_action`), its error beginning with the reserved prefix `unconfirmed: `, which the store's `unconfirm_action` statement alone writes, so its producer reads it unconfirmed rather than refused; it SHALL be reported in `submitted` with `unconfirmed: true` and an `error` beginning `unconfirmed: `, SHALL make the run that parked it exit 3, and SHALL never be sent again by any run.
 
+Over SMTP, the final `.` written with no reply read SHALL be read from io-smtp's `SmtpDataError::Unconfirmed`, the host answering a write only once its octets went out. Over Graph and Gmail, what the request did on its connection SHALL be read from the HTTP host's exchange record, which each run of the host starts empty, so a request refused before any octet left is never read as written. The text an unconfirmed row keeps after its prefix is the library's message, no contract (io-smtp's `SMTP DATA body sent, reply failed: ...`).
+
 Before the first byte of a message leaves, the run SHALL count the attempt in the store and SHALL write the intent's id to `submitting` under the store's local/, durably, clearing it once the outcome is recorded; a run finding the mark with that intent still pending SHALL park it as unconfirmed before sending anything, whichever account it belongs to. A store created SHALL start with no mark; a reset of one account SHALL leave it, the mark naming a row of the store.
 
 A run that cannot record an outcome SHALL keep the mark and send nothing more.
@@ -1999,7 +2011,7 @@ The report SHALL list under `downloaded` the octets of bodies and listed meta ea
 A request creating something (an uploaded or copied message, an event, a contact, a label, an imported message, a send, an invitation reply or cancel, a DAV create) SHALL be sent again on a 429 or a Google rate limit only, which a provider answers before acting, never on a 503 or another 5xx, after which it may have landed. A Graph body batch answered 500, 502 or 504 SHALL be sent again without making the source give up as throttled.
 
 ### Requirement: A Google stream that failed is reopened
-A Gmail, Google Calendar or Google People request whose stream failed mid-exchange (an I/O error, a reset, an early EOF) SHALL mark the stream dead, so the next request opens a new one instead of writing to the broken one. The three share one request loop (src/throttle.rs `google_send`) carrying this rule with the throttling ones.
+A Gmail, Google Calendar or Google People request whose connection failed mid-exchange SHALL leave that connection closed, the next request opening a new one. The rule is the HTTP host's, shared by every HTTP connector; src/throttle.rs `google_send` keeps the pacing and the waits and reopens no stream. A request that only reads, lost on a reused connection before any octet of its answer, SHALL be sent again once on a new connection.
 
 #### Scenario: A reset between two requests
 - GIVEN a Google Calendar or Google People session whose connection is reset during a request
@@ -2015,7 +2027,7 @@ A `gpeople` source SHALL read the persons a page or a hydration asks for through
 - **THEN** their bodies are read in 3 requests
 
 ### Requirement: A Graph connection is reused only after a whole answer
-A Graph session SHALL send its next request on the same connection only after an exchange that read a whole answer on a connection the server neither ended nor asked to close, and SHALL reopen a connection idle for more than 60 seconds, below the two minutes after which Graph closes one. Any other failure (a read that timed out, a reset, an answer cut short) SHALL drop the connection, so a late answer is never read as the next request's. A request that only reads (a `GET`, a `$batch` of gets) that met a reused connection already dead before any octet of its answer (reset, aborted, broken pipe, end of stream) SHALL be sent again once, on a new connection (RFC 9112 §9.3.1); a read that timed out SHALL NOT be sent again, nor SHALL a request that creates, sends or moves.
+The connection is the HTTP host's, kept and reopened by io-http's layer, which probes a reused connection before writing on it, so one the server closed while it idled receives no request. A Graph session SHALL send its next request on the same connection only after an exchange that read a whole answer on a connection the server neither ended nor asked to close, and SHALL close the connections idle for more than 60 seconds before the next request, below the two minutes after which Graph closes one. What an exchange did on its connection (opened it, wrote the request whole, began an answer, met the end of the stream) SHALL be read from the network requests the host answers. Any other failure (a read that timed out, a reset, an answer cut short) SHALL drop the connection, so a late answer is never read as the next request's. A request that only reads (a `GET`, a `$batch` of gets) that met a reused connection already dead before any octet of its answer (reset, aborted, broken pipe, end of stream) SHALL be sent again once, on a new connection (RFC 9112 §9.3.1); a read that timed out SHALL NOT be sent again, nor SHALL a request that creates, sends or moves.
 
 #### Scenario: A connection closed while it idled
 - **GIVEN** a Graph session whose connection the server closed after its last answer
@@ -2698,10 +2710,17 @@ An `imap` table SHALL take `sasl-ir`, forcing the RFC 4959 initial response on o
 ### Requirement: A connection goes through the configured proxy
 An account SHALL take `proxy.url`, `proxy.username` and `proxy.password` (a secret), and so SHALL every backend table and every `smtp` table, as the sibling CLIs do: `url` a `socks5://`, `socks5h://` or `http://` proxy URL, `password` requiring `username`. Every connection a source opens, its send channel's included, SHALL go through the proxy its own table names, else the account's, else the one the `all_proxy` and `https_proxy` environment variables name when the connection opens, else none.
 
+A `proxy.url` or a proxy variable naming `https://` SHALL be refused, TLS to the proxy not being spoken. Of `all_proxy` and `https_proxy`, the first one set SHALL be the only one read, and a value that is no proxy URL SHALL fail the connection, never fall through to the next variable or to a direct connection. The username and password of a proxy URL SHALL be percent-decoded; credentials that could never authenticate (a SOCKS5 username without a password, an HTTP username holding a colon) SHALL be refused; an error about a proxy URL SHALL show its scheme, host and port only.
+
 #### Scenario: One source through a SOCKS proxy
 - GIVEN an account naming `proxy.url = "http://proxy.example.org:3128"` and one source naming `proxy.url = "socks5h://127.0.0.1:1080"`
 - WHEN a sync opens the account's sources
 - THEN that source connects through the SOCKS proxy and every other through the HTTP one
+
+#### Scenario: A typo in the environment
+- GIVEN `all_proxy=htp://proxy.corp:3128` and an account naming no proxy
+- WHEN a source is opened
+- THEN it fails naming `all_proxy`, and nothing is connected, directly or otherwise
 
 ### Requirement: A conflict's id prints as a string
 `conflict list`, `conflict show` and `conflict resolve` SHALL print the item's public id (the store's `seq`) under `id` as a string, as every Pimalaya binary prints a store id, and the item's handle on the source under `remoteId` (`handle` is the queue row's key, pimalaya-cli cairn/spec/output.md), `source` and `remoteId` `null` for the item's own conflict (pimdir SYNC §9), two endpoints disagreeing, which is no one source's and is addressed by its `id` alone; `conflict show` and `conflict resolve` SHALL take the `id` on the command line as `conflict list` prints it. A sync report's conflict row SHALL print the same `id`, `null` while the store names the item by none, the same `collection` as `conflict list` spells it, the store's `<account>/<namespace>/<name>`, the `side` and the handle as `remoteId`, so a script resolves the conflict a run reported. An id no conflict of the account has SHALL fail coded `conflict-not-found`, exiting 1.
@@ -2763,3 +2782,46 @@ A `conflict show` or `conflict resolve` naming an id no conflict of the account 
 - GIVEN a configured account no `init` ran over
 - WHEN `neverest --json sync --queue-only` runs
 - THEN its row reads `code: "account-uninitialized"` and the run exits 4
+
+### Requirement: Neverest is an io-free host
+Every coroutine of io-imap, io-smtp, io-webdav, io-msgraph, io-gmail, io-gcal and io-gpeople SHALL run on a host of neverest's own, built on pimalaya-stream's `NetHost` and, for HTTP, on io-http's `HttpLayer`, each host implementing the blocking client trait of its library (`ImapClient`, `SmtpClient`, `WebdavClient`, `MsgraphClient`, `GmailClient`, `GcalClient`, `GpeopleClient`). No std client of a family crate SHALL be used in src/; the live suites keep io-oauth's and the vendor crates' std clients. A connection SHALL have its own host, owned by its client and never shared between threads. io-pimdir's verbs keep their own coroutine model: neverest's drive loop (src/sync/mod.rs `run_verb_paged`) SHALL answer each remote yield by one blocking call of the connector, inside which the connector runs its io-free coroutines to completion.
+
+#### Scenario: A build with one backend
+- GIVEN a build with `--no-default-features --features rustls-ring,imap`
+- WHEN it is compiled
+- THEN its graph holds one version of each family crate, and no HTTP connector is built
+
+#### Scenario: Four connections of one source
+- GIVEN an IMAP source with `connections = 4`
+- WHEN a run downloads bodies
+- THEN each worker thread drives its own host, and the four share only the source's throttle
+
+### Requirement: Network deadlines
+A read asking no deadline SHALL wait 60 seconds at most on IMAP, SMTP, CardDAV and CalDAV, and 30 seconds at most on Gmail, Google Calendar, Google People and Microsoft Graph. The connect, the TLS handshake and each write SHALL wait 60 seconds at most on every host. A socket operation a signal interrupted SHALL run again, and a socket not ready before its deadline SHALL be asked again for the time left.
+
+#### Scenario: A silent server
+- GIVEN an IMAP server that accepts the connection and never greets
+- WHEN a source is opened
+- THEN the open fails once 60 seconds have passed, and the source is reported unreached
+
+### Requirement: A lost connection ends an IMAP or SMTP session
+Once a command failed with an error its library reads as a lost connection (a network failure, a deadline passed, a response cut short or too long), the host SHALL refuse every later command on that session unwritten, until the connector opens a new one, so the late bytes of one command never answer the next.
+
+#### Scenario: A late answer
+- GIVEN an IMAP command whose read timed out, the server answering it afterwards
+- WHEN the connector runs its next command without reconnecting
+- THEN the command is refused unwritten
+
+### Requirement: The HTTP host follows no redirect
+The HTTP host SHALL hand a 3xx answer back to the coroutine that asked, and SHALL decide a redirect a coroutine proposes as that coroutine proposes it, having no policy of its own. A DAV discovery answered by a redirect SHALL fail, and no credential SHALL follow a redirect. A URL a server states on another origin SHALL be asked by its path on the configured one.
+
+### Requirement: The SCRAM nonce is drawn for each connection
+A connection authenticating with `scram-sha-256` SHALL carry a client nonce of its own, at least 18 octets of printable ASCII without a comma, drawn from a cryptographically secure generator the operating system seeds (rand's thread generator) where the connection is opened: the account is resolved once a run and opens several connections, which SHALL NOT share a nonce. An empty nonce SHALL never reach a server.
+
+#### Scenario: Two connections of one source
+- GIVEN an IMAP source authenticating with `scram-sha-256` and opening two connections
+- WHEN both authenticate
+- THEN each sends a nonce of its own
+
+### Requirement: Minimum Rust version
+neverest SHALL build on Rust 1.92, the family's single MSRV, and its Cargo.toml SHALL declare it.

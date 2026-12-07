@@ -1,10 +1,11 @@
 //! # IMAP backend
 //!
-//! A thin wrapper around io-imap's high-level session, plus the adapter that
-//! maps its wire types onto the shared [`crate::collection`] and
+//! The connection over neverest's own io-free host, plus the adapter that
+//! maps io-imap's wire types onto the shared [`crate::collection`] and
 //! [`crate::flag`] domain types.
 
 pub mod backend;
 pub mod client;
 #[cfg(test)]
 pub mod fake;
+pub mod host;

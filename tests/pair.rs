@@ -663,3 +663,30 @@ fn a_delta_naming_another_book_s_members_leaves_this_book_as_it_is() {
         assert_eq!(store_names(home.path()), ["a", "b"], "{report}");
     }
 }
+
+/// A create the server applied and never answered, its connection closed, is
+/// written once and reported rejected; the next run settles it.
+#[test]
+fn a_create_lost_as_it_left_is_written_once() {
+    let home = tempfile::tempdir().unwrap();
+    let (src, dst, config) = synced_pair(&home, "");
+
+    src.put("b.vcf", &card("b"));
+    dst.set_faults(Faults {
+        lose_put_answer: true,
+        ..Faults::default()
+    });
+    let (code, report) = sync(home.path(), &config, &[]);
+    assert_eq!(code, 3, "{report}");
+    assert_eq!(
+        dst.requests("PUT"),
+        ["PUT /dav/book/a.vcf", "PUT /dav/book/b.vcf"]
+    );
+    assert_eq!(report["errors"][0]["kind"], "rejected", "{report}");
+
+    dst.set_faults(Faults::default());
+    let (code, report) = sync(home.path(), &config, &[]);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(dst.names(), ["a.vcf", "b.vcf"]);
+    assert_eq!(dst.requests("PUT").len(), 2, "{report}");
+}

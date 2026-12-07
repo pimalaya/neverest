@@ -17,7 +17,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use crossbeam_queue::SegQueue;
-use io_msgraph::v1::client::MsgraphStream;
+
 use io_pimdir::{client::PimdirStore, placement::PimdirHandle};
 
 use super::{HydrateBatch, connection_budget, hydrate_pool};
@@ -136,7 +136,7 @@ impl Graph {
     }
 
     /// Opens a connection to the fake.
-    fn connect(self: &Arc<Self>) -> anyhow::Result<Box<dyn MsgraphStream>> {
+    fn connect(self: &Arc<Self>) -> anyhow::Result<Box<dyn crate::http::Duplex>> {
         let index = self.connections.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Wire {
             graph: Arc::clone(self),

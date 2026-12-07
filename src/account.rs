@@ -46,6 +46,8 @@ use pimalaya_config::secret::SecretResolver;
 ))]
 use pimalaya_stream::{proxy::Proxy, tls::Tls};
 #[cfg(any(
+    feature = "carddav",
+    feature = "caldav",
     feature = "msgraph",
     feature = "gpeople",
     feature = "gcal",
@@ -482,8 +484,9 @@ pub struct DavAccount {
     pub endpoint: DavEndpoint,
     /// The TLS handle, ALPN folded in.
     pub tls: Tls,
-    /// The credential every request carries.
-    pub auth: io_webdav::rfc4918::WebdavAuth,
+    /// The whole `Authorization` value every request carries, `None`
+    /// sending none.
+    pub auth: Option<SecretString>,
     /// How the connections reach the server.
     pub proxy: Proxy,
 }
@@ -614,15 +617,15 @@ impl SmtpAccount {
         let alpn = config
             .alpn
             .clone()
-            .unwrap_or_else(io_smtp::client::SmtpClientStd::default_alpn);
+            .unwrap_or_else(io_smtp::client::default_alpn);
         let sasl = config
             .sasl
             .clone()
             .map(|sasl| {
                 let host = server.host_str().unwrap_or_default();
-                let port = server.port().unwrap_or_else(|| {
-                    io_smtp::client::SmtpClientStd::default_port(server.scheme())
-                });
+                let port = server
+                    .port()
+                    .unwrap_or_else(|| io_smtp::client::default_port(server.scheme()));
                 sasl.try_into_sasl(host, port, resolver)
             })
             .transpose()?;

@@ -1,7 +1,7 @@
 //! # IMAP client
 //!
-//! Wrapper around [`io_imap::client::ImapClientStd`], opened once by the sync
-//! engine and reached from the sibling `backend` adapter through the
+//! Wrapper around neverest's [`ImapHost`], opened once per connection by the
+//! sync engine and reached from the sibling `backend` adapter through the
 //! [`Deref`]/[`DerefMut`] passthrough. Construction takes the already-resolved
 //! connect arguments, so this module stays config-agnostic.
 
@@ -12,9 +12,9 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use io_imap::{
-    client::{ImapClient as _, ImapClientStd as Inner, ImapClientStdConnectOptions},
+    client::ImapClient as _,
     rfc3501::select::ImapMailboxSelectData,
-    send::ImapOutput,
+    send::ImapCommandOutput,
     session::ImapSessionOpenOptions,
     types::{
         IntoStatic,
@@ -32,15 +32,15 @@ use pimalaya_stream::{proxy::Proxy, tls::Tls};
 #[cfg(test)]
 use url::Url;
 
-use crate::{account::ImapAccount, config::imap::ImapIdConfig};
+use crate::{account::ImapAccount, config::imap::ImapIdConfig, imap::host::ImapHost};
 
-/// Live IMAP client wrapping the io-imap session.
+/// Live IMAP client wrapping the io-imap session on its own host.
 ///
 /// It keeps the server capabilities so the sync can pick QRESYNC/CONDSTORE
 /// enumeration, and ENABLEs QRESYNC on connect: RFC 7162 requires ENABLE
 /// before the QRESYNC SELECT parameter.
 pub struct ImapClient {
-    inner: Inner,
+    inner: ImapHost,
     capabilities: Vec<Capability<'static>>,
     /// The mailbox currently SELECTed on this connection.
     ///
@@ -97,18 +97,19 @@ impl ImapClient {
     /// `NEVEREST_IMAP_NO_QRESYNC`, for band-head tests.
     pub fn open(account: &ImapAccount) -> Result<Self> {
         let opening = account.clone();
-        let opts = ImapClientStdConnectOptions {
-            tls: account.tls.clone(),
-            proxy: account.proxy.clone(),
-            sasl: account.sasl.clone(),
-            session: ImapSessionOpenOptions {
-                starttls: account.starttls,
-                auto_id: account.auto_id.clone(),
-                sasl_ir: account.sasl_ir,
-                ..Default::default()
-            },
+        let session = ImapSessionOpenOptions {
+            starttls: account.starttls,
+            auto_id: account.auto_id.clone(),
+            sasl_ir: account.sasl_ir,
+            ..Default::default()
         };
-        let (inner, mut capabilities) = Inner::connect(&account.server, opts)?;
+        let (inner, mut capabilities) = ImapHost::connect(
+            &account.server,
+            account.tls.clone(),
+            account.proxy.clone(),
+            account.sasl.clone(),
+            session,
+        )?;
         if cfg!(debug_assertions) && std::env::var_os("NEVEREST_IMAP_NO_QRESYNC").is_some() {
             capabilities.retain(|capability| *capability != Capability::QResync);
         }
@@ -176,7 +177,7 @@ impl ImapClient {
         mailbox: Mailbox<'static>,
         uid_validity: NonZeroU32,
         highest_mod_seq: u64,
-    ) -> Result<ImapOutput<ImapMailboxSelectData>> {
+    ) -> Result<ImapCommandOutput<ImapMailboxSelectData>> {
         Ok(self
             .inner
             .select_qresync(mailbox, uid_validity, highest_mod_seq, &self.capabilities)?)
@@ -223,7 +224,7 @@ fn supports_move(capabilities: &[Capability<'_>]) -> bool {
 }
 
 impl Deref for ImapClient {
-    type Target = Inner;
+    type Target = ImapHost;
 
     fn deref(&self) -> &Self::Target {
         &self.inner

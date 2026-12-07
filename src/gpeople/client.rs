@@ -14,23 +14,25 @@
 //! The `etag` is the revision, People enforcing it on update via the body.
 
 use std::{
+    future::Future,
     io::{Read, Write},
+    pin::pin,
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
 use io_gpeople::v1::{
-    client::{GpeopleClientStd, GpeopleClientStdConnectOptions, GpeopleClientStdError},
+    client::{GpeopleClient as GpeopleClientMethods, GpeopleClientError},
     rest::people::{
         GpeoplePerson, GpeoplePersonField,
-        connections::list::GpeopleConnectionsListParams,
-        get_batch_get::GpeoplePersonsBatchGet,
+        connections::list::GpeopleConnectionListParams,
         vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
     },
-    send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError, GpeopleSendOutput},
+    send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError},
 };
 use log::{debug, trace, warn};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
+use url::Url;
 
 use crate::{
     account::GoogleAccount,
@@ -38,11 +40,8 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::Flag,
-    http::open_tls,
-    throttle::{
-        GoogleAnswer, GoogleError, GoogleSession, Pick, Reopen, Request, Throttle, google_code,
-        google_send,
-    },
+    http::{HttpHost, READ_TIMEOUT},
+    throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send},
 };
 
 /// The one collection a People account syncs: every connection.
@@ -58,49 +57,68 @@ const PAGE_SIZE: u32 = 1000;
 /// The most persons one `people:batchGet` reads.
 const BATCH_GET_SIZE: usize = 200;
 
+/// neverest's HTTP host serving Google People.
+pub type GpeopleHost = HttpHost<GpeopleContext>;
+
+/// What io-gpeople's client trait reads off the host.
+pub struct GpeopleContext {
+    /// The `Authorization` value every request carries.
+    http_auth: SecretString,
+}
+
+impl GpeopleClientMethods for GpeopleHost {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        GpeopleClientError: From<E>,
+    {
+        let coroutine = pin!(coroutine);
+        Ok(self.pump(coroutine)?)
+    }
+
+    fn http_auth(&self) -> &SecretString {
+        &self.context.http_auth
+    }
+}
+
 /// The live People session of one side.
 pub struct GpeopleClient {
-    /// The People session, reopening its stream as it dies.
-    session: GoogleSession<GpeopleClientStd>,
+    /// The People connections, opened again as the server closes them.
+    host: GpeopleHost,
     /// The source's back-off, shared by its connections.
     throttle: Arc<Throttle>,
 }
 
 impl GpeopleClient {
-    /// Opens the TLS connection to the People API with a bearer token.
+    /// Reaches the People API, which then takes a bearer token.
+    ///
+    /// A connection is opened and closed here, so a server out of reach
+    /// fails before the sync starts.
     pub fn connect(account: &GoogleAccount, throttle: Arc<Throttle>) -> Result<Self> {
         let GoogleAccount {
             token, tls, proxy, ..
         } = account;
-        let options = GpeopleClientStdConnectOptions {
-            tls: tls.clone(),
-            proxy: proxy.clone(),
+        let context = GpeopleContext {
+            http_auth: format!("Bearer {}", token.expose_secret()).into(),
         };
-        let inner = GpeopleClientStd::connect(token.expose_secret(), options)
+        let mut host = HttpHost::new(tls.clone(), proxy.clone(), READ_TIMEOUT, context);
+        let base = Url::parse(GPEOPLE_API_BASE).context("Cannot parse the People API base")?;
+        host.reach(&base)
             .context("Cannot connect to Google People")?;
 
-        let (tls, proxy) = (tls.clone(), proxy.clone());
-        let reopen: Reopen<GpeopleClientStd> = Box::new(move |gpeople| {
-            gpeople.set_stream(open_tls(GPEOPLE_API_BASE, &tls, &proxy)?);
-            Ok(())
-        });
-
-        Ok(Self {
-            session: GoogleSession::new("people", inner, reopen),
-            throttle,
-        })
+        Ok(Self { host, throttle })
     }
 
-    /// Runs one People operation, reopening the stream first when the
-    /// server closed it, and records the new keep-alive hint.
+    /// Runs one People operation over the host, which opens a connection
+    /// again once the server closed it.
     ///
     /// The source's [`Throttle`] sends it again while Google throttles it
     /// (429, a 502 to 504, or a 403 rate limit). A request creating a contact
     /// goes through [`create`](Self::create) instead.
     fn op<T>(
         &mut self,
-        run: impl FnMut(&mut GpeopleClientStd) -> Result<GpeopleSendOutput<T>, GpeopleClientStdError>,
-    ) -> Result<T, GpeopleClientStdError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
+    ) -> Result<T, GpeopleClientError> {
         self.send(Request::Idempotent, run)
     }
 
@@ -110,8 +128,8 @@ impl GpeopleClient {
     /// rate limit), never on a 503, after which the contact may exist.
     fn create<T>(
         &mut self,
-        run: impl FnMut(&mut GpeopleClientStd) -> Result<GpeopleSendOutput<T>, GpeopleClientStdError>,
-    ) -> Result<T, GpeopleClientStdError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
+    ) -> Result<T, GpeopleClientError> {
         self.send(Request::Create, run)
     }
 
@@ -119,16 +137,10 @@ impl GpeopleClient {
     fn send<T>(
         &mut self,
         request: Request,
-        mut run: impl FnMut(
-            &mut GpeopleClientStd,
-        ) -> Result<GpeopleSendOutput<T>, GpeopleClientStdError>,
-    ) -> Result<T, GpeopleClientStdError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
+    ) -> Result<T, GpeopleClientError> {
         let throttle = Arc::clone(&self.throttle);
-        let pick: Pick<Self, GpeopleClientStd, GpeopleClientStdError> =
-            |client| Ok(&mut client.session);
-        google_send(self, pick, &throttle, request, 1, |client| {
-            run(client).map(|out| (out.response, out.keep_alive))
-        })
+        google_send(&mut self.host, &throttle, request, 1, run)
     }
 
     /// Lists the one address book a People account has.
@@ -209,7 +221,7 @@ impl GpeopleClient {
         let mut persons = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let params = GpeopleConnectionsListParams {
+            let params = GpeopleConnectionListParams {
                 page_size: Some(PAGE_SIZE),
                 page_token: page_token.as_deref(),
                 request_sync_token: true,
@@ -217,7 +229,7 @@ impl GpeopleClient {
                 ..Default::default()
             };
             let page = self
-                .op(|people| people.connections_list(ENUMERATION_FIELDS, &params))
+                .op(|people| people.connection_list(ENUMERATION_FIELDS, &params))
                 .map_err(anyhow::Error::new)
                 .context("List People connections error")?;
 
@@ -262,15 +274,7 @@ impl GpeopleClient {
         for chunk in ids.chunks(BATCH_GET_SIZE) {
             let names: Vec<String> = chunk.iter().map(|id| format!("people/{id}")).collect();
             let answered = self
-                .op(|people| {
-                    let coroutine = GpeoplePersonsBatchGet::new(
-                        &people.auth,
-                        &names,
-                        GPEOPLE_PERSON_VCARD_FIELDS,
-                        &[],
-                    )?;
-                    people.run(coroutine)
-                })
+                .op(|people| people.person_batch_get(&names, GPEOPLE_PERSON_VCARD_FIELDS, &[]))
                 .with_context(|| format!("Get a batch of {} persons error", names.len()))?;
 
             for response in answered.responses {
@@ -455,23 +459,22 @@ fn ensure_contacts(collection: &str) -> Result<()> {
 /// HTTP 410, or the 400 People answers as often, naming the expired token
 /// (`FAILED_PRECONDITION`, `EXPIRED_SYNC_TOKEN`).
 fn is_expired(err: &anyhow::Error) -> bool {
-    err.chain().any(
-        |cause| match cause.downcast_ref::<GpeopleClientStdError>() {
-            Some(GpeopleClientStdError::Send(send)) => {
+    err.chain()
+        .any(|cause| match cause.downcast_ref::<GpeopleClientError>() {
+            Some(GpeopleClientError::Send(send)) => {
                 send.status() == Some(410)
                     || (send.status() == Some(400) && names_expired_token(&cause.to_string()))
             }
             _ => false,
-        },
-    )
+        })
 }
 
 /// Whether a read failed on a person People no longer holds (HTTP 404, 410).
 fn is_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GpeopleClientStdError>(),
-            Some(GpeopleClientStdError::Send(send)) if matches!(send.status(), Some(404 | 410))
+            cause.downcast_ref::<GpeopleClientError>(),
+            Some(GpeopleClientError::Send(send)) if matches!(send.status(), Some(404 | 410))
         )
     })
 }
@@ -486,18 +489,16 @@ fn names_expired_token(text: &str) -> bool {
 ///
 /// A rate limit is told apart by [`crate::error::refusal`].
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    match cause.downcast_ref::<GpeopleClientStdError>() {
-        Some(GpeopleClientStdError::Send(GpeopleSendError::Api(err))) => {
-            names_the_request(err.status)
-        }
+    match cause.downcast_ref::<GpeopleClientError>() {
+        Some(GpeopleClientError::Send(GpeopleSendError::Api(err))) => names_the_request(err.status),
         _ => false,
     }
 }
 
 /// The code of a People refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GpeopleClientStdError>()? {
-        GpeopleClientStdError::Send(GpeopleSendError::Api(err)) => google_code(&google_answer(err)),
+    match cause.downcast_ref::<GpeopleClientError>()? {
+        GpeopleClientError::Send(GpeopleSendError::Api(err)) => google_code(&google_answer(err)),
         _ => None,
     }
 }
@@ -513,11 +514,7 @@ fn google_answer(err: &GpeopleApiError) -> GoogleAnswer<'_> {
     }
 }
 
-impl GoogleError for GpeopleClientStdError {
-    fn broke(&self) -> bool {
-        matches!(self, Self::Io(_))
-    }
-
+impl GoogleError for GpeopleClientError {
     fn answer(&self) -> Option<GoogleAnswer<'_>> {
         match self {
             Self::Send(GpeopleSendError::Api(err)) => Some(google_answer(err)),
@@ -526,11 +523,11 @@ impl GoogleError for GpeopleClientStdError {
     }
 
     fn throttled(message: String) -> Self {
-        Self::Send(GpeopleSendError::Api(GpeopleApiError {
+        Self::Send(GpeopleSendError::Api(Box::new(GpeopleApiError {
             status: 429,
             message,
             ..Default::default()
-        }))
+        })))
     }
 }
 
@@ -571,14 +568,11 @@ mod tests {
 
     /// A session over the connections `server` opens.
     fn over(server: &Server) -> GpeopleClient {
-        let opener = server.clone();
-        let reopen: Reopen<GpeopleClientStd> = Box::new(move |gpeople| {
-            gpeople.set_stream(opener.open()?);
-            Ok(())
-        });
-        let inner = GpeopleClientStd::new(server.open().unwrap(), "token");
+        let context = GpeopleContext {
+            http_auth: SecretString::from("Bearer token"),
+        };
         GpeopleClient {
-            session: GoogleSession::new("people", inner, reopen),
+            host: HttpHost::scripted(server.clone(), context),
             throttle: Arc::new(Throttle::new("gpeople")),
         }
     }
@@ -671,6 +665,38 @@ mod tests {
 
             let reason = crate::error::refusal(&err);
             assert_eq!(reason.is_some(), refused, "{status}: {err:#}");
+        }
+    }
+
+    /// A refusal read off the host carries the code 1.0.0 gave it: rights
+    /// refused, none for a request it names.
+    ///
+    /// A rate limit is the throttle's to wait out before any code.
+    #[test]
+    fn a_refusal_carries_its_code_through_the_host() {
+        let cases = [
+            (
+                "403 Forbidden",
+                403,
+                "PERMISSION_DENIED",
+                Some(ErrorCode::PermissionDenied),
+            ),
+            ("400 Bad Request", 400, "INVALID_ARGUMENT", None),
+        ];
+
+        for (status, number, google, code) in cases {
+            let body = format!(
+                r#"{{"error":{{"code":{number},"message":"Refused","status":"{google}"}}}}"#
+            );
+            let answer = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut client = over(&Server::replying([answer]));
+
+            let err = client.delete_item("c1", None).expect_err("refused");
+
+            assert_eq!(crate::error::code(&err), code, "{status}: {err:#}");
         }
     }
 

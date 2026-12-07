@@ -122,6 +122,8 @@ mod gmail;
 #[cfg(feature = "gpeople")]
 mod gpeople;
 #[cfg(any(
+    feature = "carddav",
+    feature = "caldav",
     feature = "gcal",
     feature = "gpeople",
     feature = "gmail",
@@ -134,6 +136,17 @@ mod json_schema;
 mod kind;
 #[cfg(feature = "msgraph")]
 mod msgraph;
+#[cfg(any(
+    feature = "imap",
+    feature = "smtp",
+    feature = "carddav",
+    feature = "caldav",
+    feature = "msgraph",
+    feature = "gpeople",
+    feature = "gcal",
+    feature = "gmail"
+))]
+mod net;
 mod notice;
 #[cfg(any(
     feature = "imap",
@@ -161,6 +174,8 @@ mod sasl;
 ))]
 mod scripted;
 mod server;
+#[cfg(feature = "smtp")]
+mod smtp;
 mod sync;
 mod terminal;
 mod throttle;

@@ -19,7 +19,7 @@ Neverest is an application: it writes no protocol and no storage logic of its ow
 - protocol wire semantics belong in [io-imap](https://github.com/pimalaya/io-imap), [io-msgraph](https://github.com/pimalaya/io-msgraph), [io-webdav](https://github.com/pimalaya/io-webdav) and [io-smtp](https://github.com/pimalaya/io-smtp);
 - configuration shape, the per-kind merge, the sync orchestration and the report live here.
 
-The shared clap, printer and spinner primitives come from [pimalaya/cli](https://github.com/pimalaya/cli), the TOML loader and secret resolution from [pimalaya/config](https://github.com/pimalaya/config), and the TCP and TLS plumbing from [pimalaya/stream](https://github.com/pimalaya/stream).
+The shared clap, printer and spinner primitives come from [pimalaya/cli](https://github.com/pimalaya/cli), the TOML loader and secret resolution from [pimalaya/config](https://github.com/pimalaya/config), and the TCP and TLS plumbing from [pimalaya/stream](https://github.com/pimalaya/stream), whose `NetHost` answers the network requests of the io-* coroutines on neverest's own hosts (src/imap/host.rs, src/smtp.rs, src/http.rs). The io-* crates take no TLS feature: `rustls-ring`, `rustls-aws` and `native-tls` enable pimalaya-stream's alone. The minimum Rust version is 1.92.
 
 To build against a local checkout of a Pimalaya crate, add a `<crate>.path = "../<repo>"` entry to `[patch.crates-io]`.
 

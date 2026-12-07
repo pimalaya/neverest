@@ -19,12 +19,15 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use io_msgraph::v1::rest::users::{
-    contact_folders::{MsgraphContactFolder, list::MsgraphContactFoldersListParams},
-    contacts::{
-        MsgraphContact,
-        delta::{MsgraphContactDelta, MsgraphContactsDeltaResponse},
-        vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+use io_msgraph::v1::{
+    client::MsgraphClient as _,
+    rest::users::{
+        contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
+        contacts::{
+            MsgraphContact,
+            delta::{MsgraphContactDelta, MsgraphContactDeltaResponse},
+            vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+        },
     },
 };
 use log::{debug, trace, warn};
@@ -71,17 +74,17 @@ impl GraphClient {
         while let Some(parent) = parents.pop_front() {
             let mut skip = 0;
             loop {
-                let params = MsgraphContactFoldersListParams {
+                let params = MsgraphContactFolderListParams {
                     top: Some(FOLDER_PAGE_SIZE),
                     skip: (skip > 0).then_some(skip),
                     ..Default::default()
                 };
                 let page = match &parent {
                     None => self
-                        .op(|client| client.contact_folders_list(&params))
+                        .op(|client| client.contact_folder_list(&params))
                         .context("List contact folders error")?,
                     Some(id) => self
-                        .op(|client| client.contact_child_folders_list(id, &params))
+                        .op(|client| client.contact_child_folder_list(id, &params))
                         .with_context(|| format!("List child folders of {id} error"))?,
                 };
 
@@ -153,7 +156,7 @@ impl GraphClient {
         let fresh_round = |client: &mut Self| {
             client
                 .op(|graph| {
-                    graph.contacts_delta_with_page_size(
+                    graph.contact_delta_with_page_size(
                         folder.as_deref(),
                         Some(DELTA_SELECT),
                         Some(CONTACTS_PAGE_SIZE),
@@ -166,7 +169,7 @@ impl GraphClient {
         let mut page = match link {
             None => fresh_round(self)?,
             Some(link) => match self.op(|graph| {
-                graph.contacts_delta_from_link_with_page_size(&link, Some(CONTACTS_PAGE_SIZE))
+                graph.contact_delta_from_link_with_page_size(&link, Some(CONTACTS_PAGE_SIZE))
             }) {
                 Ok(page) => page,
                 Err(err) if is_expired_link(&err) => {
@@ -183,7 +186,7 @@ impl GraphClient {
 
         let mut rows = Vec::new();
         loop {
-            let MsgraphContactsDeltaResponse {
+            let MsgraphContactDeltaResponse {
                 value,
                 next_link,
                 delta_link,
@@ -201,7 +204,7 @@ impl GraphClient {
             })?;
             page = self
                 .op(|graph| {
-                    graph.contacts_delta_from_link_with_page_size(&next, Some(CONTACTS_PAGE_SIZE))
+                    graph.contact_delta_from_link_with_page_size(&next, Some(CONTACTS_PAGE_SIZE))
                 })
                 .with_context(|| format!("Page contacts delta of {collection} error"))?;
         }

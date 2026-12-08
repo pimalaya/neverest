@@ -86,7 +86,7 @@ url = { version = "2.2", features = ["serde"] }
 vcard-rs = { version = "0.6.1", optional = true }
 
 [patch.crates-io]
-io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "master" }
 io-gcal = { git = "https://github.com/pimalaya/io-gcal", branch = "coroutine-v2" }
 io-gmail = { git = "https://github.com/pimalaya/io-gmail", branch = "coroutine-v2" }
 io-gpeople = { git = "https://github.com/pimalaya/io-gpeople", branch = "coroutine-v2" }

@@ -5,27 +5,26 @@
 
 use anyhow::Result;
 use io_http::{rfc6750::bearer::HttpAuthBearer, rfc7617::basic::HttpAuthBasic};
-use pimalaya_config::secret::SecretResolver;
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::config::dav::DavAuthConfig;
+use crate::{account::Secrets, config::dav::DavAuthConfig};
 
 impl DavAuthConfig {
     /// Resolves the configured secret into the whole `Authorization` value,
     /// `None` for a source sending none.
     ///
-    /// The resolver keeps an account's CardDAV and CalDAV sides, which
+    /// The secrets keep an account's CardDAV and CalDAV sides, which
     /// usually name one password entry, from unlocking it twice. It runs
     /// where the account is built ([`crate::account`]), never per connection.
-    pub fn try_into_dav_auth(self, resolver: &mut SecretResolver) -> Result<Option<SecretString>> {
+    pub fn try_into_dav_auth(self, secrets: &mut Secrets) -> Result<Option<SecretString>> {
         let value = match self {
             Self::None => return Ok(None),
             Self::Basic { username, password } => {
-                let password = resolver.resolve(password)?;
-                HttpAuthBasic::new(username, password.expose_secret()).to_authorization()
+                let password = secrets.resolve(&password)?;
+                HttpAuthBasic::new(username, password)?.to_authorization()
             }
             Self::Bearer { token } => {
-                let token = resolver.resolve(token)?;
+                let token = secrets.resolve(&token)?;
                 HttpAuthBearer::new(token.expose_secret()).to_authorization()
             }
         };

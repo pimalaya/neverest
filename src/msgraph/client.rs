@@ -35,9 +35,7 @@ mod wire;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    future::Future,
     io::{Read, Write},
-    pin::pin,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime},
 };
@@ -48,8 +46,11 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat};
+use io_free::run::Run;
+use io_free_hosts::net::view::NetView;
 use io_msgraph::v1::{
-    client::{MsgraphClient as MsgraphClientMethods, MsgraphClientError},
+    client::{MsgraphRun, MsgraphSession},
+    page::{MsgraphPage, msgraph_page_get},
     rest::batch::{MSGRAPH_BATCH_MAX_REQUESTS, MsgraphBatchRequest, MsgraphBatchResponses},
     rest::users::{
         mail_folders::{
@@ -63,7 +64,7 @@ use io_msgraph::v1::{
     },
     send::{
         MSGRAPH_API_BASE, MsgraphApiError, MsgraphRequest, MsgraphSendError, MsgraphSendOutput,
-        user_path,
+        msgraph_send, user_path,
     },
 };
 use io_pimdir::{
@@ -75,8 +76,8 @@ use io_pimdir::{
 };
 use log::{debug, trace, warn};
 use pimalaya_cli::error::CodedError;
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
+use serde::de::DeserializeOwned;
 use url::Url;
 
 use crate::{
@@ -84,7 +85,7 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::{Flag, IanaFlag},
-    http::{HttpHost, READ_TIMEOUT},
+    http::HttpHost,
     throttle::{self, Request, Throttle},
     zone,
 };
@@ -126,32 +127,31 @@ impl GraphKind {
 }
 
 /// neverest's HTTP host serving Microsoft Graph.
-pub type MsgraphHost = HttpHost<MsgraphContext>;
+pub type MsgraphHost = HttpHost<MsgraphSession>;
 
-/// What io-msgraph's client trait reads off the host.
-pub struct MsgraphContext {
-    /// The `Authorization` value every request carries.
-    http_auth: SecretString,
-    /// The owner of the mailbox, `me` or a user id.
-    user_id: String,
-}
-
-impl MsgraphClientMethods for MsgraphHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, MsgraphClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        MsgraphClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
+impl MsgraphHost {
+    /// Gets the page `link` names ([`msgraph_page_get`]).
+    fn page_get<T: DeserializeOwned>(
+        &mut self,
+        link: &str,
+        max_page_size: Option<u32>,
+    ) -> Result<MsgraphSendOutput<MsgraphPage<T>>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| {
+            session.run(io, async |http, auth, _| {
+                msgraph_page_get(http, auth, link, max_page_size).await
+            })
+        })
     }
 
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.context.user_id
+    /// Sends `request` as it is and parses its JSON response
+    /// ([`msgraph_send`]).
+    fn raw<T: DeserializeOwned>(
+        &mut self,
+        request: MsgraphRequest,
+    ) -> Result<MsgraphSendOutput<T>, MsgraphSendError> {
+        let Self { app, session } = self;
+        app.run(|io| session.run(io, async |http, _, _| msgraph_send(http, request).await))
     }
 }
 
@@ -201,12 +201,12 @@ impl GraphClient {
         kind: GraphKind,
         token: &SecretString,
         user: &str,
-        tls: Tls,
-        proxy: Proxy,
+        net: &'static NetView,
+        alpn: Vec<String>,
         sizes: SizeHints,
         throttle: Arc<Throttle>,
     ) -> Result<Self> {
-        let mut host = HttpHost::new(tls, proxy, READ_TIMEOUT, context(token, user));
+        let mut host = HttpHost::new(net, alpn, session(token, user));
         let base = Url::parse(MSGRAPH_API_BASE).context("Cannot parse the Graph API base")?;
         host.reach(&base)
             .context("Cannot connect to Microsoft Graph")?;
@@ -240,8 +240,8 @@ impl GraphClient {
     /// batch's answers. Creations go through [`create`](Self::create).
     fn op<T>(
         &mut self,
-        run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphClientError>,
-    ) -> Result<T, MsgraphClientError> {
+        run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
+    ) -> Result<T, MsgraphSendError> {
         self.send(Request::Idempotent, false, run)
     }
 
@@ -251,8 +251,8 @@ impl GraphClient {
     /// never on a 503, after which the message, copy or event may exist.
     fn create<T>(
         &mut self,
-        run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphClientError>,
-    ) -> Result<T, MsgraphClientError> {
+        run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
+    ) -> Result<T, MsgraphSendError> {
         self.send(Request::Create, false, run)
     }
 
@@ -264,27 +264,23 @@ impl GraphClient {
         &mut self,
         request: Request,
         reads: bool,
-        mut run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphClientError>,
-    ) -> Result<T, MsgraphClientError> {
+        mut run: impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
+    ) -> Result<T, MsgraphSendError> {
         let throttle = Arc::clone(&self.throttle);
         throttle.call(
             1,
             || self.exchange(reads, &mut run),
             |err| match err {
-                MsgraphClientError::Send(send)
-                    if send.status().is_some_and(|status| request.retries(status)) =>
-                {
-                    Some(None)
-                }
+                send if send.status().is_some_and(|status| request.retries(status)) => Some(None),
                 _ => None,
             },
             |message| {
-                MsgraphClientError::Send(MsgraphSendError::Api(Box::new(MsgraphApiError {
+                MsgraphSendError::Api(Box::new(MsgraphApiError {
                     status: 429,
                     code: String::from("throttled"),
                     message,
                     ..Default::default()
-                })))
+                }))
             },
         )
     }
@@ -297,8 +293,8 @@ impl GraphClient {
     fn exchange<T>(
         &mut self,
         reads: bool,
-        run: &mut impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphClientError>,
-    ) -> Result<T, MsgraphClientError> {
+        run: &mut impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
+    ) -> Result<T, MsgraphSendError> {
         if let Some(used) = self.used.filter(|used| used.elapsed() > wire::IDLE) {
             debug!(
                 "graph connection idle for {}s, not reused",
@@ -328,8 +324,9 @@ impl GraphClient {
     /// Runs `run` once over the host and notes when.
     fn attempt<T>(
         &mut self,
-        run: &mut impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphClientError>,
-    ) -> Result<T, MsgraphClientError> {
+        run: &mut impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
+    ) -> Result<T, MsgraphSendError> {
+        self.host.forget();
         let out = run(&mut self.host).map(|out| out.response);
         self.used = Some(Instant::now());
         out
@@ -515,7 +512,11 @@ impl GraphClient {
         let mut stated = Vec::new();
 
         for (well_known, role) in WELL_KNOWN_FOLDERS {
-            match self.op(|client| client.mail_folder_get(well_known)) {
+            match self.op(|client| {
+                client
+                    .app
+                    .msgraph_mail_folder_get(&mut client.session, well_known)
+            }) {
                 Ok(folder) => stated.push((folder.id, role)),
                 Err(err) => debug!("no well-known {well_known} folder: {err}"),
             }
@@ -537,7 +538,11 @@ impl GraphClient {
         let mut parents = VecDeque::new();
 
         let mut page = self
-            .op(|client| client.mail_folder_list(&params))
+            .op(|client| {
+                client
+                    .app
+                    .msgraph_mail_folder_list(&mut client.session, &params)
+            })
             .context("List mail folders error")?;
         loop {
             parents.extend(fold_folder_page(&mut entries, None, &page.value));
@@ -549,7 +554,13 @@ impl GraphClient {
 
         while let Some((parent_name, parent_id)) = parents.pop_front() {
             let mut page = self
-                .op(|client| client.mail_child_folder_list(&parent_id, &params))
+                .op(|client| {
+                    client.app.msgraph_mail_child_folder_list(
+                        &mut client.session,
+                        &parent_id,
+                        &params,
+                    )
+                })
                 .with_context(|| format!("List child folders of {parent_name} error"))?;
             loop {
                 let nested = fold_folder_page(&mut entries, Some(&parent_name), &page.value);
@@ -597,7 +608,14 @@ impl GraphClient {
         for id in ids {
             let select = Some(mail::SUMMARY_SELECT);
             let message = self
-                .op(|client| client.message_get(id, select, Some(SIZE_EXPAND)))
+                .op(|client| {
+                    client.app.msgraph_message_get(
+                        &mut client.session,
+                        id,
+                        select,
+                        Some(SIZE_EXPAND),
+                    )
+                })
                 .with_context(|| format!("Get message {id} error"))?;
             metas.push((id.to_string(), message_meta(&message)));
         }
@@ -617,7 +635,7 @@ impl GraphClient {
         mut open: impl FnMut(&str) -> std::io::Result<S>,
         mut done: impl FnMut(&str, Option<&str>, S) -> std::io::Result<()>,
     ) -> Result<Vec<String>> {
-        let user = user_path(&self.host.context.user_id)?;
+        let user = user_path(&self.host.session.user_id)?;
 
         let mut sizes: HashMap<&str, u64> = ids
             .iter()
@@ -780,14 +798,14 @@ impl GraphClient {
             let asked: Vec<&'a str> = due.iter().map(|p| p.id).collect();
 
             let requests = get_requests(&asked, &url);
-            let answered = match self
-                .send(Request::Idempotent, true, |client| client.batch(&requests))
-            {
+            let answered = match self.send(Request::Idempotent, true, |client| {
+                client.app.msgraph_batch(&mut client.session, &requests)
+            }) {
                 Ok(responses) => read_responses(&asked, responses, &decode, &mut deliver)?,
                 Err(err) if is_throttled(&err) => {
                     let throttled = matches!(
                         &err,
-                        MsgraphClientError::Send(send) if matches!(send.status(), Some(429 | 503))
+                        send if matches!(send.status(), Some(429 | 503))
                     );
                     Answered::retry_all(&asked, throttled)
                 }
@@ -829,7 +847,7 @@ impl GraphClient {
 
     /// Fetches the raw RFC 5322 MIME content of one message.
     fn message_raw(&mut self, id: &str) -> Result<Vec<u8>> {
-        self.op(|client| client.message_get_raw(id))
+        self.op(|client| client.app.msgraph_message_get_raw(&mut client.session, id))
             .with_context(|| format!("Get raw message {id} error"))
     }
 
@@ -851,7 +869,11 @@ impl GraphClient {
             return Ok(());
         };
         for id in ids {
-            match self.op(|client| client.message_update(id, &patch)) {
+            match self.op(|client| {
+                client
+                    .app
+                    .msgraph_message_update(&mut client.session, id, &patch)
+            }) {
                 Err(err) if is_not_found(&err) => {
                     debug!("message {id} gone from the server, its flags count as set");
                 }
@@ -887,7 +909,11 @@ impl GraphClient {
             .read_to_end(&mut raw)
             .context("Read message to append error")?;
         let id = self
-            .create(|client| client.message_create_mime(Some(&folder), &raw))
+            .create(|client| {
+                client
+                    .app
+                    .msgraph_message_create_mime(&mut client.session, Some(&folder), &raw)
+            })
             .with_context(|| format!("Create message in {mailbox} error"))?
             .id;
         if id.is_empty() {
@@ -895,7 +921,11 @@ impl GraphClient {
         }
 
         let patch = flags_patch(flags);
-        if let Err(err) = self.op(|client| client.message_update(&id, &patch)) {
+        if let Err(err) = self.op(|client| {
+            client
+                .app
+                .msgraph_message_update(&mut client.session, &id, &patch)
+        }) {
             warn!("cannot set the flags of the message created in {mailbox}: {err}");
         }
 
@@ -909,7 +939,11 @@ impl GraphClient {
         }
 
         let id = self
-            .op(|client| client.mail_folder_get("drafts"))
+            .op(|client| {
+                client
+                    .app
+                    .msgraph_mail_folder_get(&mut client.session, "drafts")
+            })
             .context("Get the Drafts folder error")?
             .id;
         self.drafts = Some(id.clone());
@@ -932,7 +966,11 @@ impl GraphClient {
         let folder = self.folder_id(to)?;
         let mut moved = Vec::with_capacity(ids.len());
         for id in ids {
-            match self.op(|client| client.message_move(id, &folder)) {
+            match self.op(|client| {
+                client
+                    .app
+                    .msgraph_message_move(&mut client.session, id, &folder)
+            }) {
                 Ok(message) => {
                     debug!("moved message {id} to {to}, now {}", message.id);
                     moved.push((id.to_string(), message.id));
@@ -951,14 +989,14 @@ impl GraphClient {
     /// Whether Graph answers that message `id` is gone (404), read by its
     /// id alone.
     fn message_gone(&mut self, id: &str) -> Result<bool> {
-        let user = user_path(&self.host.context.user_id)?;
+        let user = user_path(&self.host.session.user_id)?;
         let mut url = Url::parse(MSGRAPH_API_BASE)
             .and_then(|base| base.join(&format!("{user}/messages/{id}")))
             .with_context(|| format!("Cannot build the URL of message {id}"))?;
         url.query_pairs_mut().append_pair("$select", "id");
 
         match self.op(|client| {
-            let request = MsgraphRequest::get(client.http_auth(), url.clone());
+            let request = MsgraphRequest::get(&client.session.http_auth, url.clone());
             client.raw::<MsgraphMessage>(request)
         }) {
             Ok(_) => Ok(false),
@@ -978,7 +1016,11 @@ impl GraphClient {
 
         let folder = self.folder_id(to)?;
         let copy = self
-            .create(|client| client.message_copy(id, &folder))
+            .create(|client| {
+                client
+                    .app
+                    .msgraph_message_copy(&mut client.session, id, &folder)
+            })
             .with_context(|| format!("Copy message {id} to {to} error"))?;
         if copy.id.is_empty() {
             bail!("Graph copied message {id} to {to} but named no id");
@@ -1003,7 +1045,11 @@ impl GraphClient {
             ..Default::default()
         };
         let page = self
-            .op(|client| client.message_list(Some(&folder), &params))
+            .op(|client| {
+                client
+                    .app
+                    .msgraph_message_list(&mut client.session, Some(&folder), &params)
+            })
             .with_context(|| format!("Search {to} for message {message_id} error"))?;
 
         Ok(page.value.into_iter().next().map(|message| WrittenItem {
@@ -1015,7 +1061,7 @@ impl GraphClient {
     /// Deletes one message by id; one gone from the server already counts
     /// as deleted.
     fn delete_message(&mut self, id: &str) -> Result<()> {
-        match self.op(|client| client.message_delete(id)) {
+        match self.op(|client| client.app.msgraph_message_delete(&mut client.session, id)) {
             Err(err) if is_not_found(&err) => {
                 debug!("message {id} gone from the server already, its delete counts as done");
                 Ok(())
@@ -1032,34 +1078,34 @@ impl GraphClient {
     /// client error comes back unwrapped, its status readable. sendMail takes
     /// the recipients from the MIME headers: other envelope ones are lost.
     pub fn send_mime(&mut self, raw: &[u8]) -> Result<(), SendMimeFailure> {
-        let error = match self.create(|client| client.mail_send_mime(raw)) {
+        let error = match self
+            .create(|client| client.app.msgraph_mail_send_mime(&mut client.session, raw))
+        {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
         let verdict = matches!(
             &error,
-            MsgraphClientError::Send(
-                MsgraphSendError::Api(_) | MsgraphSendError::UnexpectedRedirect(_)
-            )
+            MsgraphSendError::Api(_) | MsgraphSendError::UnexpectedRedirect(_)
         );
         let unanswered = !verdict && self.host.exchange().written;
         Err(SendMimeFailure { error, unanswered })
     }
 }
 
-/// What io-msgraph's client trait reads, for `user` with the bearer `token`.
-fn context(token: &SecretString, user: &str) -> MsgraphContext {
-    MsgraphContext {
-        http_auth: format!("Bearer {}", token.expose_secret()).into(),
-        user_id: user.to_owned(),
-    }
+/// The session io-msgraph's commands run on, for `user` with the bearer
+/// `token`.
+fn session(token: &SecretString, user: &str) -> MsgraphSession {
+    let mut session = MsgraphSession::new(format!("Bearer {}", token.expose_secret()).into());
+    session.user_id = user.to_owned();
+    session
 }
 
 /// A `sendMail` that failed.
 #[derive(Debug)]
 pub struct SendMimeFailure {
     /// The client error, its status read off it.
-    pub error: MsgraphClientError,
+    pub error: MsgraphSendError,
     /// Whether the request went whole and no answer was read whole.
     ///
     /// The message may have been taken. A status or a redirect is an answer;
@@ -1089,12 +1135,12 @@ fn get_requests(ids: &[&str], url: impl Fn(&str) -> String) -> Vec<MsgraphBatchR
 #[cfg(test)]
 impl GraphClient {
     pub(crate) fn over_streams(
-        connect: impl FnMut() -> Result<Box<dyn crate::http::Duplex>> + Send + 'static,
+        connect: impl FnMut() -> Result<Box<dyn crate::app::net::Duplex>> + Send + 'static,
         sizes: SizeHints,
         throttle: Arc<Throttle>,
     ) -> Result<Self> {
         let token = SecretString::from("token");
-        let host = HttpHost::streamed(connect, context(&token, "me"));
+        let host = HttpHost::streamed(connect, session(&token, "me"));
         Ok(Self::over(GraphKind::Mail, host, sizes, throttle))
     }
 
@@ -1117,7 +1163,7 @@ impl GraphClient {
     ) -> (Self, crate::scripted::Server) {
         let server = crate::scripted::Server::new(scripts);
         let token = SecretString::from("token");
-        let host = HttpHost::scripted(server.clone(), context(&token, "me"));
+        let host = HttpHost::scripted(server.clone(), session(&token, "me"));
         let mut client = Self::over(
             kind,
             host,
@@ -1439,35 +1485,35 @@ fn decode_batch_body(encoded: &str) -> Option<Vec<u8>> {
 }
 
 /// Whether a client error is Graph throttling the whole batch call.
-fn is_throttled(err: &MsgraphClientError) -> bool {
-    matches!(err, MsgraphClientError::Send(send) if send.is_retryable())
+fn is_throttled(err: &MsgraphSendError) -> bool {
+    err.is_retryable()
 }
 
 /// Whether a client error is Graph answering that what the request names
 /// does not exist (404).
-fn is_not_found(err: &MsgraphClientError) -> bool {
-    matches!(err, MsgraphClientError::Send(send) if send.status() == Some(404))
+fn is_not_found(err: &MsgraphSendError) -> bool {
+    err.status() == Some(404)
 }
 
 /// Whether an error chain carries a Graph 404 (see [`is_not_found`]).
 fn chain_not_found(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         cause
-            .downcast_ref::<MsgraphClientError>()
+            .downcast_ref::<MsgraphSendError>()
             .is_some_and(is_not_found)
     })
 }
 
 /// Whether a client error is an expired delta link (HTTP 410), the signal to
 /// restart a full round.
-fn is_expired_link(err: &MsgraphClientError) -> bool {
-    matches!(err, MsgraphClientError::Send(send) if send.status() == Some(410))
+fn is_expired_link(err: &MsgraphSendError) -> bool {
+    err.status() == Some(410)
 }
 
 /// Whether a Graph answer in an error chain refused the change as it
 /// stands, its status naming the request ([`names_the_request`]).
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    let Some(MsgraphClientError::Send(send)) = cause.downcast_ref::<MsgraphClientError>() else {
+    let Some(send) = cause.downcast_ref::<MsgraphSendError>() else {
         return false;
     };
     send.api().is_some_and(|err| names_the_request(err.status))
@@ -1478,9 +1524,7 @@ pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
 /// `ErrorQuotaExceeded` or a 507 is `quota-exceeded`, a 429 left after the
 /// waits `rate-limited`, a 403 `permission-denied`.
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    let MsgraphClientError::Send(send) = cause.downcast_ref::<MsgraphClientError>()? else {
-        return None;
-    };
+    let send = cause.downcast_ref::<MsgraphSendError>()?;
     let err = send.api()?;
 
     match (err.status, err.code.as_str()) {
@@ -1700,6 +1744,8 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use io_free::net::NetError;
+    use io_http::coroutine::HttpSendError;
     use io_msgraph::v1::send::MsgraphSendError;
     use io_pimdir::{collection::PimdirScope, summary::PimdirSummary};
 
@@ -1995,11 +2041,11 @@ mod tests {
     #[test]
     fn only_a_410_counts_as_an_expired_link() {
         let api = |status, code: &str| {
-            MsgraphClientError::Send(MsgraphSendError::Api(Box::new(MsgraphApiError {
+            MsgraphSendError::Api(Box::new(MsgraphApiError {
                 status,
                 code: code.into(),
                 ..Default::default()
-            })))
+            }))
         };
 
         let expired = api(410, "syncStateNotFound");
@@ -2007,7 +2053,8 @@ mod tests {
 
         let denied = api(403, "accessDenied");
         assert!(!is_expired_link(&denied));
-        let io = MsgraphClientError::Transport(Box::new(std::io::Error::other("reset")));
+        let reset = NetError::failed(std::io::Error::other("reset"));
+        let io = MsgraphSendError::Send(HttpSendError::Net(reset));
         assert!(!is_expired_link(&io));
     }
 
@@ -2161,11 +2208,11 @@ mod tests {
     #[test]
     fn a_batch_throttled_as_a_whole_is_sent_again() {
         let api = |status, code: &str| {
-            MsgraphClientError::Send(MsgraphSendError::Api(Box::new(MsgraphApiError {
+            MsgraphSendError::Api(Box::new(MsgraphApiError {
                 status,
                 code: code.into(),
                 ..Default::default()
-            })))
+            }))
         };
         let throttled = api(429, "TooManyRequests");
         let refused = api(403, "ErrorAccessDenied");
@@ -2302,8 +2349,12 @@ mod tests {
         Step::ok(serde_json::json!({ "id": "id-inbox", "displayName": "Inbox" }))
     }
 
-    fn get_inbox(client: &mut GraphClient) -> Result<MsgraphMailFolder, MsgraphClientError> {
-        client.op(|client| client.mail_folder_get("inbox"))
+    fn get_inbox(client: &mut GraphClient) -> Result<MsgraphMailFolder, MsgraphSendError> {
+        client.op(|client| {
+            client
+                .app
+                .msgraph_mail_folder_get(&mut client.session, "inbox")
+        })
     }
 
     /// The request lines of every connection, methods and paths only.
@@ -2423,7 +2474,9 @@ mod tests {
         let (mut client, server) = session(vec![vec![Step::ResetUnseen], vec![Step::ok(answer)]]);
         let requests = get_requests(&["m0"], |id| format!("/me/messages/{id}/$value"));
 
-        let batch = client.send(Request::Idempotent, true, |graph| graph.batch(&requests));
+        let batch = client.send(Request::Idempotent, true, |graph| {
+            graph.app.msgraph_batch(&mut graph.session, &requests)
+        });
 
         assert!(batch.is_err());
         assert_eq!(
@@ -2444,7 +2497,9 @@ mod tests {
         let requests = get_requests(&["m0"], |id| format!("/me/messages/{id}/$value"));
 
         get_inbox(&mut client).unwrap();
-        let batch = client.send(Request::Idempotent, true, |graph| graph.batch(&requests));
+        let batch = client.send(Request::Idempotent, true, |graph| {
+            graph.app.msgraph_batch(&mut graph.session, &requests)
+        });
 
         assert!(batch.is_err());
         assert_eq!(
@@ -3266,9 +3321,7 @@ mod tests {
 
         let (mut client, server) = session(vec![vec![Step::error(503, "ServiceUnavailable")]]);
         let failure = send_mail(&mut client).unwrap_err();
-        let MsgraphClientError::Send(err) = &failure.error else {
-            panic!("a 503 is an API error: {failure:?}");
-        };
+        let err = &failure.error;
         assert_eq!(err.status(), Some(503));
         assert!(!failure.unanswered, "a status answers the request");
         assert_eq!(lines(&server), [vec![SEND_MAIL]], "a 503 is not sent again");
@@ -3309,7 +3362,7 @@ mod tests {
         let (mut client, server) = session(vec![vec![inbox(), accepted()]]);
 
         get_inbox(&mut client).unwrap();
-        client.host.context.user_id = String::from("..");
+        client.host.session.user_id = String::from("..");
         let failure = send_mail(&mut client).unwrap_err();
 
         assert!(!failure.unanswered, "{failure:?}");

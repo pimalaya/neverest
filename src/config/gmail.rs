@@ -2,10 +2,10 @@
 //!
 //! The `gmail` table of a source, over the Gmail REST API.
 
-use pimalaya_config::secret::Secret;
+use pimalaya_config::{net::TlsConfig, secret::Secret};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{default_http_alpn, is_default_http_alpn, tls::TlsConfig};
+use crate::config::{default_http_alpn, is_default_http_alpn};
 
 source_config! {
     /// A Gmail REST API source, its labels exposed as mailboxes.

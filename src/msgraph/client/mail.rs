@@ -38,7 +38,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeDelta};
 use io_msgraph::v1::{
-    client::{MsgraphClient as _, MsgraphClientError},
+    client::MsgraphRun,
     rest::batch::MSGRAPH_BATCH_MAX_REQUESTS,
     rest::users::messages::{
         MsgraphFlagStatus, MsgraphMessage,
@@ -991,8 +991,12 @@ impl MailWire for GraphClient {
             expand: Some(SIZE_EXPAND),
             ..Default::default()
         };
-        self.op(|client| client.message_list(Some(&folder), &params))
-            .with_context(|| format!("List {mailbox} by date error"))
+        self.op(|client| {
+            client
+                .app
+                .msgraph_message_list(&mut client.session, Some(&folder), &params)
+        })
+        .with_context(|| format!("List {mailbox} by date error"))
     }
 
     /// Graph orders by `receivedDateTime` only when the `$filter` names it.
@@ -1012,14 +1016,24 @@ impl MailWire for GraphClient {
         };
 
         let expands = self.received_expands;
-        let first = self.op(|client| client.message_list(Some(&folder), &params(expands)));
+        let first = self.op(|client| {
+            client
+                .app
+                .msgraph_message_list(&mut client.session, Some(&folder), &params(expands))
+        });
         let first = match first {
-            Err(MsgraphClientError::Send(err)) if expands && err.status() == Some(400) => {
+            Err(err) if expands && err.status() == Some(400) => {
                 warn!(
                     "graph refused the size $expand on the arrivals of {mailbox} ({err}), asking without it"
                 );
                 self.received_expands = false;
-                self.op(|client| client.message_list(Some(&folder), &params(false)))
+                self.op(|client| {
+                    client.app.msgraph_message_list(
+                        &mut client.session,
+                        Some(&folder),
+                        &params(false),
+                    )
+                })
             }
             first => first,
         };
@@ -1051,15 +1065,26 @@ impl MailWire for GraphClient {
             max_page_size: Some(PAGE_SIZE),
         };
 
-        let first =
-            self.op(|client| client.message_delta_with_params(Some(&folder), &params(expands)));
+        let first = self.op(|client| {
+            client.app.msgraph_message_delta_with_params(
+                &mut client.session,
+                Some(&folder),
+                &params(expands),
+            )
+        });
         let first = match first {
-            Err(MsgraphClientError::Send(err)) if expands && err.status() == Some(400) => {
+            Err(err) if expands && err.status() == Some(400) => {
                 warn!(
                     "graph refused the size $expand on the delta of {mailbox} ({err}), asking without it"
                 );
                 self.delta_expands = false;
-                self.op(|client| client.message_delta_with_params(Some(&folder), &params(false)))
+                self.op(|client| {
+                    client.app.msgraph_message_delta_with_params(
+                        &mut client.session,
+                        Some(&folder),
+                        &params(false),
+                    )
+                })
             }
             first => first,
         };
@@ -1067,8 +1092,13 @@ impl MailWire for GraphClient {
     }
 
     fn delta_next(&mut self, link: &str) -> Result<Option<MsgraphMessageDeltaResponse>> {
-        match self.op(|client| client.message_delta_from_link_with_page_size(link, Some(PAGE_SIZE)))
-        {
+        match self.op(|client| {
+            client.app.msgraph_message_delta_from_link_with_page_size(
+                &mut client.session,
+                link,
+                Some(PAGE_SIZE),
+            )
+        }) {
             Ok(page) => Ok(Some(page)),
             Err(err) if is_expired_link(&err) => Ok(None),
             Err(err) => Err(anyhow::Error::new(err).context("Follow delta link error")),
@@ -1076,7 +1106,7 @@ impl MailWire for GraphClient {
     }
 
     fn metas(&mut self, ids: &[&str]) -> Result<Vec<MsgraphMessage>> {
-        let user = user_path(&self.host.context.user_id)?;
+        let user = user_path(&self.host.session.user_id)?;
         let mut metas = Vec::with_capacity(ids.len());
 
         for chunk in ids.chunks(MSGRAPH_BATCH_MAX_REQUESTS) {

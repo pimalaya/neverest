@@ -27,8 +27,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+use io_free_hosts::net::proxy::NetProxy;
 use io_msgraph::v1::{
-    client::{MsgraphClient, MsgraphClientStd, MsgraphClientStdOptions},
+    client::{MsgraphRun, MsgraphSession},
     field::MsgraphField,
     rest::users::{
         calendars::MsgraphCalendar,
@@ -73,7 +74,7 @@ fn messages(token: &str, folder: &str, tag: &str) -> Vec<MsgraphMessage> {
         ..Default::default()
     };
     connect(token)
-        .message_list(Some(folder), &params)
+        .call(|app, session| app.msgraph_message_list(session, Some(folder), &params))
         .expect("list the folder")
         .response
         .value
@@ -100,20 +101,21 @@ fn delete_tagged(token: &str, folders: &[&str], tag: &str) {
     let mut client = connect(token);
     for folder in folders {
         for message in messages(token, folder, tag) {
-            if let Err(err) = client.message_delete(&message.id) {
+            if let Err(err) = client
+                .app
+                .msgraph_message_delete(&mut client.session, &message.id)
+            {
                 eprintln!("WARNING: leftover message {tag} in {folder}: {err:?}");
             }
         }
     }
 }
 
-/// Opens a Graph client on the test mailbox.
-fn connect(token: &str) -> MsgraphClientStd {
-    let options = MsgraphClientStdOptions {
-        user_id: msgraph_user(),
-        ..Default::default()
-    };
-    MsgraphClientStd::new(format!("Bearer {token}").into(), options)
+/// Opens a Graph session on the test mailbox.
+fn connect(token: &str) -> Live<MsgraphSession> {
+    let mut session = MsgraphSession::new(format!("Bearer {token}").into());
+    session.user_id = msgraph_user();
+    Live::new(session, NetProxy::System)
 }
 
 /// The configuration line pointing the `msgraph` table at the test
@@ -131,15 +133,21 @@ fn a_graph_mail_folder_syncs_both_ways() {
     let folder = tag();
     let mut client = connect(&token);
     let folder_id = client
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: folder.clone(),
-            ..Default::default()
-        })
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: folder.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
     client
-        .message_create_mime(
+        .app
+        .msgraph_message_create_mime(
+            &mut client.session,
             Some(&folder_id),
             message(&folder, &msgraph_user()).as_bytes(),
         )
@@ -191,7 +199,9 @@ fn a_graph_mail_folder_syncs_both_ways() {
             });
         },
         || {
-            if let Err(err) = connect(&token).mail_folder_permanent_delete(&folder_id) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_mail_folder_permanent_delete(session, &folder_id))
+            {
                 eprintln!("WARNING: leftover folder {folder}: {err:?}");
             }
         },
@@ -210,10 +220,14 @@ fn a_graph_scope_widens_by_its_band() {
     let folder = tag();
     let mut client = connect(&token);
     let folder_id = client
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: folder.clone(),
-            ..Default::default()
-        })
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: folder.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
@@ -225,7 +239,8 @@ fn a_graph_scope_widens_by_its_band() {
             &format!("Date: Fri, 01 Mar {year} 10:00:00 +0000"),
         );
         client
-            .message_create_mime(Some(&folder_id), raw.as_bytes())
+            .app
+            .msgraph_message_create_mime(&mut client.session, Some(&folder_id), raw.as_bytes())
             .expect("seed a dated message");
     }
 
@@ -254,7 +269,9 @@ fn a_graph_scope_widens_by_its_band() {
                 .expect("the oldest message")
                 .id;
             client
-                .message_update(
+                .app
+                .msgraph_message_update(
+                    &mut client.session,
                     &id,
                     &MsgraphMessage {
                         is_read: Some(true),
@@ -270,7 +287,9 @@ fn a_graph_scope_widens_by_its_band() {
             });
         },
         || {
-            if let Err(err) = connect(&token).mail_folder_permanent_delete(&folder_id) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_mail_folder_permanent_delete(session, &folder_id))
+            {
                 eprintln!("WARNING: leftover folder {folder}: {err:?}");
             }
         },
@@ -289,15 +308,24 @@ fn a_graph_move_is_delivered_once() {
     let folder = tag();
     let mut client = connect(&token);
     let folder_id = client
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: folder.clone(),
-            ..Default::default()
-        })
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: folder.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
     client
-        .message_create_mime(Some("inbox"), message(&folder, &msgraph_user()).as_bytes())
+        .app
+        .msgraph_message_create_mime(
+            &mut client.session,
+            Some("inbox"),
+            message(&folder, &msgraph_user()).as_bytes(),
+        )
         .expect("seed the message");
 
     with_cleanup(
@@ -362,7 +390,9 @@ fn a_graph_move_is_delivered_once() {
         },
         || {
             delete_tagged(&token, &["inbox", "deleteditems"], &folder);
-            if let Err(err) = connect(&token).mail_folder_permanent_delete(&folder_id) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_mail_folder_permanent_delete(session, &folder_id))
+            {
                 eprintln!("WARNING: leftover folder {folder}: {err:?}");
             }
         },
@@ -381,10 +411,14 @@ fn a_graph_add_lands_in_drafts_only() {
     let elsewhere = format!("{draft}-elsewhere");
     let mut client = connect(&token);
     let folder_id = client
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: draft.clone(),
-            ..Default::default()
-        })
+        .app
+        .msgraph_mail_folder_create(
+            &mut client.session,
+            &MsgraphMailFolder {
+                display_name: draft.clone(),
+                ..Default::default()
+            },
+        )
         .expect("create the folder")
         .response
         .id;
@@ -446,7 +480,9 @@ fn a_graph_add_lands_in_drafts_only() {
         },
         || {
             delete_tagged(&token, &["drafts"], &draft);
-            if let Err(err) = connect(&token).mail_folder_permanent_delete(&folder_id) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_mail_folder_permanent_delete(session, &folder_id))
+            {
                 eprintln!("WARNING: leftover folder {draft}: {err:?}");
             }
         },
@@ -465,9 +501,14 @@ fn a_graph_send_copied_outside_sent_items_is_refused_at_enqueue() {
     let token = msgraph_token();
     let folder = tag();
     let folder_id = connect(&token)
-        .mail_folder_create(&MsgraphMailFolder {
-            display_name: folder.clone(),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_mail_folder_create(
+                session,
+                &MsgraphMailFolder {
+                    display_name: folder.clone(),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the folder")
         .response
@@ -494,7 +535,9 @@ fn a_graph_send_copied_outside_sent_items_is_refused_at_enqueue() {
             assert_eq!(a.queue(), (0, Vec::new()), "nothing is queued");
         },
         || {
-            if let Err(err) = connect(&token).mail_folder_permanent_delete(&folder_id) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_mail_folder_permanent_delete(session, &folder_id))
+            {
                 eprintln!("WARNING: leftover folder {folder}: {err:?}");
             }
         },
@@ -507,9 +550,14 @@ fn a_graph_send_copied_outside_sent_items_is_refused_at_enqueue() {
 fn a_graph_contact_folder_syncs_both_ways() {
     let token = msgraph_token();
     let folder = connect(&token)
-        .contact_folder_create(&MsgraphContactFolder {
-            display_name: tag(),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_contact_folder_create(
+                session,
+                &MsgraphContactFolder {
+                    display_name: tag(),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the contact folder")
         .response
@@ -521,7 +569,9 @@ fn a_graph_contact_folder_syncs_both_ways() {
             round_trip("msgraph-contact", &extra, &token, &folder, card);
         },
         || {
-            if let Err(err) = connect(&token).contact_folder_permanent_delete(&folder) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_contact_folder_permanent_delete(session, &folder))
+            {
                 eprintln!("WARNING: leftover contact folder {folder}: {err:?}");
             }
         },
@@ -534,9 +584,14 @@ fn a_graph_contact_folder_syncs_both_ways() {
 fn a_graph_calendar_syncs_both_ways() {
     let token = msgraph_token();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -548,7 +603,9 @@ fn a_graph_calendar_syncs_both_ways() {
             round_trip("msgraph-calendar", &extra, &token, &calendar, event);
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
         },
@@ -566,9 +623,14 @@ fn a_graph_series_deleted_right_after_its_create_is_deleted() {
     let token = msgraph_token();
     let uid = tag();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -599,7 +661,9 @@ fn a_graph_series_deleted_right_after_its_create_is_deleted() {
             assert!(a.item(&calendar, &uid).is_none(), "the store keeps it");
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
         },
@@ -640,7 +704,8 @@ fn a_graph_check_names_the_well_known_folders() {
         ("deleteditems", "trash"),
     ] {
         let name = client
-            .mail_folder_get(well_known)
+            .app
+            .msgraph_mail_folder_get(&mut client.session, well_known)
             .expect("get the well-known folder")
             .response
             .display_name;
@@ -662,9 +727,14 @@ fn a_graph_check_names_the_well_known_folders() {
 fn a_graph_teams_meeting_carries_its_join_link() {
     let token = msgraph_token();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -701,7 +771,9 @@ fn a_graph_teams_meeting_carries_its_join_link() {
             );
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
         },
@@ -719,9 +791,14 @@ fn a_graph_online_meeting_is_created_with_its_event() {
     let token = msgraph_token();
     let uid = tag();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -782,7 +859,9 @@ fn a_graph_online_meeting_is_created_with_its_event() {
             );
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
             delete_messages_about(&token, &uid);
@@ -827,7 +906,8 @@ fn graph(
     path: &str,
     body: Option<serde_json::Value>,
 ) -> serde_json::Value {
-    use io_msgraph::v1::send::{MSGRAPH_API_BASE, MsgraphRequest, user_path};
+    use io_free::run::Run;
+    use io_msgraph::v1::send::{MSGRAPH_API_BASE, MsgraphRequest, msgraph_send, user_path};
     use url::Url;
 
     let mut client = connect(token);
@@ -839,12 +919,15 @@ fn graph(
         .map(|body| body.to_string().into_bytes())
         .unwrap_or_default();
     let content = (!body.is_empty()).then_some("application/json");
-    let auth = client.http_auth().clone();
+    let auth = client.session.http_auth.clone();
     let request = MsgraphRequest::with_method(&auth, method, url, content, body);
-    client
-        .raw::<serde_json::Value>(request)
-        .expect("run the Graph request")
-        .response
+    let Live { app, session } = &mut client;
+    let sent = app.run(|io| {
+        session.run(io, async |http, _, _| {
+            msgraph_send::<_, serde_json::Value>(http, request).await
+        })
+    });
+    sent.expect("run the Graph request").response
 }
 
 /// The events of the mailbox holding `uid`.
@@ -866,9 +949,14 @@ fn a_graph_meeting_is_cancelled() {
     let token = msgraph_token();
     let uid = tag();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -923,7 +1011,9 @@ fn a_graph_meeting_is_cancelled() {
             });
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
             delete_messages_about(&token, &uid);
@@ -942,9 +1032,14 @@ fn a_graph_meeting_edited_right_after_creation_is_pushed_then_cancelled() {
     let token = msgraph_token();
     let uid = tag();
     let calendar = connect(&token)
-        .calendar_create(&MsgraphCalendar {
-            name: MsgraphField::Set(tag()),
-            ..Default::default()
+        .call(|app, session| {
+            app.msgraph_calendar_create(
+                session,
+                &MsgraphCalendar {
+                    name: MsgraphField::Set(tag()),
+                    ..Default::default()
+                },
+            )
         })
         .expect("create the calendar")
         .response
@@ -1023,7 +1118,9 @@ fn a_graph_meeting_edited_right_after_creation_is_pushed_then_cancelled() {
             assert!(a.item(&calendar, &uid).is_none());
         },
         || {
-            if let Err(err) = connect(&token).calendar_permanent_delete(&calendar) {
+            if let Err(err) = connect(&token)
+                .call(|app, session| app.msgraph_calendar_permanent_delete(session, &calendar))
+            {
                 eprintln!("WARNING: leftover calendar {calendar}: {err:?}");
             }
             delete_messages_about(&token, &uid);
@@ -1060,7 +1157,7 @@ fn a_graph_invitation_is_answered() {
     with_cleanup(
         || {
             connect(&token)
-                .mail_send_mime(mime.as_bytes())
+                .call(|app, session| app.msgraph_mail_send_mime(session, mime.as_bytes()))
                 .expect("send the invitation");
 
             let mut found = Vec::new();
@@ -1109,7 +1206,9 @@ fn a_graph_invitation_is_answered() {
                 let Some(id) = event["id"].as_str() else {
                     continue;
                 };
-                if let Err(err) = connect(&token).event_delete(id) {
+                if let Err(err) =
+                    connect(&token).call(|app, session| app.msgraph_event_delete(session, id))
+                {
                     eprintln!("WARNING: leftover invitation {id}: {err:?}");
                 }
             }
@@ -1137,7 +1236,9 @@ fn delete_messages_about(token: &str, uid: &str) {
             let Some(id) = message["id"].as_str() else {
                 continue;
             };
-            if let Err(err) = connect(token).message_delete(id) {
+            if let Err(err) =
+                connect(token).call(|app, session| app.msgraph_message_delete(session, id))
+            {
                 eprintln!("WARNING: leftover message {id}: {err:?}");
             }
         }

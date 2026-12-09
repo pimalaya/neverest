@@ -2,14 +2,10 @@
 //!
 //! The `smtp` table: the server a source's queued sends flush through.
 
+use pimalaya_config::net::{ProxyConfig, TlsConfig};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{
-    is_default,
-    proxy::ProxyConfig,
-    sasl::SaslConfig,
-    tls::{TlsConfig, secured},
-};
+use crate::config::{is_default, sasl::SaslConfig, tls::secured};
 
 /// The SMTP server a source's queued sends flush through.
 ///

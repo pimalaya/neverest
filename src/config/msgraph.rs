@@ -5,7 +5,10 @@
 
 use std::fmt;
 
-use pimalaya_config::secret::Secret;
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    secret::Secret,
+};
 use serde::{
     Deserialize, Deserializer, Serialize,
     de::{self, MapAccess, Visitor, value::MapAccessDeserializer},
@@ -14,9 +17,7 @@ use serde::{
 use crate::config::{
     default_http_alpn, is_default, is_default_http_alpn,
     permissions::{CollectionSourceConfig, FlagSourcePermissions, ItemSourcePermissions},
-    proxy::ProxyConfig,
     source::SourceBackendConfig,
-    tls::TlsConfig,
 };
 
 source_config! {

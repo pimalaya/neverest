@@ -3,10 +3,10 @@
 //! The `gpeople` and `gcal` tables of a source, over the People and
 //! Calendar APIs.
 
-use pimalaya_config::secret::Secret;
+use pimalaya_config::{net::TlsConfig, secret::Secret};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{default_http_alpn, is_default_http_alpn, tls::TlsConfig};
+use crate::config::{default_http_alpn, is_default_http_alpn};
 
 source_config! {
     /// A Google source, People contacts or Calendar events: the API host is

@@ -3,10 +3,10 @@
 //! The `jmap` table of a source (RFC 8620), which parses though no build
 //! opens it.
 
-use pimalaya_config::{secret::Secret, toml::shell_expanded_string};
+use pimalaya_config::{net::TlsConfig, secret::Secret, shell::expanded};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{default_http_alpn, is_default_http_alpn, tls::TlsConfig};
+use crate::config::{default_http_alpn, is_default_http_alpn};
 
 source_config! {
     /// A JMAP source (RFC 8620), each mailbox a collection.
@@ -45,7 +45,7 @@ pub enum JmapAuthConfig {
     Bearer { token: Secret },
     /// A username and a password, HTTP Basic.
     Basic {
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "expanded")]
         username: String,
         password: Secret,
     },

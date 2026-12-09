@@ -14,15 +14,13 @@
 //! The `etag` is the revision, People enforcing it on update via the body.
 
 use std::{
-    future::Future,
     io::{Read, Write},
-    pin::pin,
     sync::Arc,
 };
 
 use anyhow::{Context, Result, bail};
 use io_gpeople::v1::{
-    client::{GpeopleClient as GpeopleClientMethods, GpeopleClientError},
+    client::{GpeopleRun, GpeopleSession},
     rest::people::{
         GpeoplePerson, GpeoplePersonField,
         connections::list::GpeopleConnectionListParams,
@@ -31,7 +29,7 @@ use io_gpeople::v1::{
     send::{GPEOPLE_API_BASE, GpeopleApiError, GpeopleSendError},
 };
 use log::{debug, trace, warn};
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use url::Url;
 
 use crate::{
@@ -40,7 +38,7 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::Flag,
-    http::{HttpHost, READ_TIMEOUT},
+    http::HttpHost,
     throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send},
 };
 
@@ -58,28 +56,7 @@ const PAGE_SIZE: u32 = 1000;
 const BATCH_GET_SIZE: usize = 200;
 
 /// neverest's HTTP host serving Google People.
-pub type GpeopleHost = HttpHost<GpeopleContext>;
-
-/// What io-gpeople's client trait reads off the host.
-pub struct GpeopleContext {
-    /// The `Authorization` value every request carries.
-    http_auth: SecretString,
-}
-
-impl GpeopleClientMethods for GpeopleHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GpeopleClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GpeopleClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-}
+pub type GpeopleHost = HttpHost<GpeopleSession>;
 
 /// The live People session of one side.
 pub struct GpeopleClient {
@@ -96,12 +73,10 @@ impl GpeopleClient {
     /// fails before the sync starts.
     pub fn connect(account: &GoogleAccount, throttle: Arc<Throttle>) -> Result<Self> {
         let GoogleAccount {
-            token, tls, proxy, ..
+            token, alpn, net, ..
         } = account;
-        let context = GpeopleContext {
-            http_auth: format!("Bearer {}", token.expose_secret()).into(),
-        };
-        let mut host = HttpHost::new(tls.clone(), proxy.clone(), READ_TIMEOUT, context);
+        let http_auth = format!("Bearer {}", token.expose_secret()).into();
+        let mut host = HttpHost::new(net, alpn.clone(), GpeopleSession::new(http_auth));
         let base = Url::parse(GPEOPLE_API_BASE).context("Cannot parse the People API base")?;
         host.reach(&base)
             .context("Cannot connect to Google People")?;
@@ -117,8 +92,8 @@ impl GpeopleClient {
     /// goes through [`create`](Self::create) instead.
     fn op<T>(
         &mut self,
-        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
-    ) -> Result<T, GpeopleClientError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleSendError>,
+    ) -> Result<T, GpeopleSendError> {
         self.send(Request::Idempotent, run)
     }
 
@@ -128,8 +103,8 @@ impl GpeopleClient {
     /// rate limit), never on a 503, after which the contact may exist.
     fn create<T>(
         &mut self,
-        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
-    ) -> Result<T, GpeopleClientError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleSendError>,
+    ) -> Result<T, GpeopleSendError> {
         self.send(Request::Create, run)
     }
 
@@ -137,8 +112,8 @@ impl GpeopleClient {
     fn send<T>(
         &mut self,
         request: Request,
-        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleClientError>,
-    ) -> Result<T, GpeopleClientError> {
+        run: impl FnMut(&mut GpeopleHost) -> Result<T, GpeopleSendError>,
+    ) -> Result<T, GpeopleSendError> {
         let throttle = Arc::clone(&self.throttle);
         google_send(&mut self.host, &throttle, request, 1, run)
     }
@@ -229,7 +204,13 @@ impl GpeopleClient {
                 ..Default::default()
             };
             let page = self
-                .op(|people| people.connection_list(ENUMERATION_FIELDS, &params))
+                .op(|people| {
+                    people.app.gpeople_connection_list(
+                        &mut people.session,
+                        ENUMERATION_FIELDS,
+                        &params,
+                    )
+                })
                 .map_err(anyhow::Error::new)
                 .context("List People connections error")?;
 
@@ -252,8 +233,15 @@ impl GpeopleClient {
     /// Reads one person with every field the projection manages.
     fn person(&mut self, id: &str) -> Result<GpeoplePerson> {
         let resource_name = format!("people/{id}");
-        self.op(|people| people.person_get(&resource_name, GPEOPLE_PERSON_VCARD_FIELDS, &[]))
-            .with_context(|| format!("Get person {id} error"))
+        self.op(|people| {
+            people.app.gpeople_person_get(
+                &mut people.session,
+                &resource_name,
+                GPEOPLE_PERSON_VCARD_FIELDS,
+                &[],
+            )
+        })
+        .with_context(|| format!("Get person {id} error"))
     }
 
     /// Streams the vCards of an id set through `people:batchGet`, 200 a
@@ -274,7 +262,14 @@ impl GpeopleClient {
         for chunk in ids.chunks(BATCH_GET_SIZE) {
             let names: Vec<String> = chunk.iter().map(|id| format!("people/{id}")).collect();
             let answered = self
-                .op(|people| people.person_batch_get(&names, GPEOPLE_PERSON_VCARD_FIELDS, &[]))
+                .op(|people| {
+                    people.app.gpeople_person_batch_get(
+                        &mut people.session,
+                        &names,
+                        GPEOPLE_PERSON_VCARD_FIELDS,
+                        &[],
+                    )
+                })
                 .with_context(|| format!("Get a batch of {} persons error", names.len()))?;
 
             for response in answered.responses {
@@ -348,12 +343,23 @@ impl GpeopleClient {
         let uid = person.stashed_uid();
 
         let created = self
-            .create(|people| people.contact_create(&person, GPEOPLE_PERSON_VCARD_FIELDS, &[]))
+            .create(|people| {
+                people.app.gpeople_contact_create(
+                    &mut people.session,
+                    &person,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
+            })
             .context("Create People contact error")?;
 
         if uid.is_some() && created.stashed_uid() != uid {
             let resource_name = created.resource_name.clone();
-            if let Err(err) = self.op(|people| people.contact_delete(&resource_name)) {
+            if let Err(err) = self.op(|people| {
+                people
+                    .app
+                    .gpeople_contact_delete(&mut people.session, &resource_name)
+            }) {
                 warn!("cannot delete person {resource_name} that lost its UID: {err}");
             }
             bail!(
@@ -406,7 +412,15 @@ impl GpeopleClient {
         person.etag = if_match.map_or(current.etag, str::to_owned);
 
         let updated = self
-            .op(|people| people.contact_update(&person, &fields, GPEOPLE_PERSON_VCARD_FIELDS, &[]))
+            .op(|people| {
+                people.app.gpeople_contact_update(
+                    &mut people.session,
+                    &person,
+                    &fields,
+                    GPEOPLE_PERSON_VCARD_FIELDS,
+                    &[],
+                )
+            })
             .with_context(|| format!("Update person {id} error"))?;
 
         Ok(Some(updated.etag))
@@ -435,8 +449,12 @@ impl GpeopleClient {
         }
 
         let resource_name = format!("people/{id}");
-        self.op(|people| people.contact_delete(&resource_name))
-            .with_context(|| format!("Delete person {id} error"))?;
+        self.op(|people| {
+            people
+                .app
+                .gpeople_contact_delete(&mut people.session, &resource_name)
+        })
+        .with_context(|| format!("Delete person {id} error"))?;
         Ok(())
     }
 
@@ -460,8 +478,8 @@ fn ensure_contacts(collection: &str) -> Result<()> {
 /// (`FAILED_PRECONDITION`, `EXPIRED_SYNC_TOKEN`).
 fn is_expired(err: &anyhow::Error) -> bool {
     err.chain()
-        .any(|cause| match cause.downcast_ref::<GpeopleClientError>() {
-            Some(GpeopleClientError::Send(send)) => {
+        .any(|cause| match cause.downcast_ref::<GpeopleSendError>() {
+            Some(send) => {
                 send.status() == Some(410)
                     || (send.status() == Some(400) && names_expired_token(&cause.to_string()))
             }
@@ -473,8 +491,8 @@ fn is_expired(err: &anyhow::Error) -> bool {
 fn is_missing(err: &anyhow::Error) -> bool {
     err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<GpeopleClientError>(),
-            Some(GpeopleClientError::Send(send)) if matches!(send.status(), Some(404 | 410))
+            cause.downcast_ref::<GpeopleSendError>(),
+            Some(send) if matches!(send.status(), Some(404 | 410))
         )
     })
 }
@@ -489,16 +507,16 @@ fn names_expired_token(text: &str) -> bool {
 ///
 /// A rate limit is told apart by [`crate::error::refusal`].
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    match cause.downcast_ref::<GpeopleClientError>() {
-        Some(GpeopleClientError::Send(GpeopleSendError::Api(err))) => names_the_request(err.status),
+    match cause.downcast_ref::<GpeopleSendError>() {
+        Some(GpeopleSendError::Api(err)) => names_the_request(err.status),
         _ => false,
     }
 }
 
 /// The code of a People refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GpeopleClientError>()? {
-        GpeopleClientError::Send(GpeopleSendError::Api(err)) => google_code(&google_answer(err)),
+    match cause.downcast_ref::<GpeopleSendError>()? {
+        GpeopleSendError::Api(err) => google_code(&google_answer(err)),
         _ => None,
     }
 }
@@ -514,20 +532,20 @@ fn google_answer(err: &GpeopleApiError) -> GoogleAnswer<'_> {
     }
 }
 
-impl GoogleError for GpeopleClientError {
+impl GoogleError for GpeopleSendError {
     fn answer(&self) -> Option<GoogleAnswer<'_>> {
         match self {
-            Self::Send(GpeopleSendError::Api(err)) => Some(google_answer(err)),
+            Self::Api(err) => Some(google_answer(err)),
             _ => None,
         }
     }
 
     fn throttled(message: String) -> Self {
-        Self::Send(GpeopleSendError::Api(Box::new(GpeopleApiError {
+        Self::Api(Box::new(GpeopleApiError {
             status: 429,
             message,
             ..Default::default()
-        })))
+        }))
     }
 }
 
@@ -542,6 +560,8 @@ fn read_vcard(mut source: impl Read) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use secrecy::SecretString;
+
     use super::*;
     use crate::scripted::{Server, Step, json};
 
@@ -568,9 +588,7 @@ mod tests {
 
     /// A session over the connections `server` opens.
     fn over(server: &Server) -> GpeopleClient {
-        let context = GpeopleContext {
-            http_auth: SecretString::from("Bearer token"),
-        };
+        let context = GpeopleSession::new(SecretString::from("Bearer token"));
         GpeopleClient {
             host: HttpHost::scripted(server.clone(), context),
             throttle: Arc::new(Throttle::new("gpeople")),

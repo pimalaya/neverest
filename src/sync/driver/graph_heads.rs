@@ -21,7 +21,6 @@ use io_pimdir::{
     placement::PimdirHandle,
     remote::PimdirListing,
 };
-use pimalaya_stream::tls::Tls;
 use secrecy::SecretString;
 
 use super::{Authority, Noted, SourceCtx, open_store, projection_view, sync_side};
@@ -174,10 +173,10 @@ fn context(client: GraphClient) -> SourceCtx {
             kind: GraphKind::Mail,
             token: SecretString::from(String::from("token")),
             user_id: String::from("me"),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             sizes: SizeHints::default(),
             clips: SeriesClips::default(),
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,

@@ -1,6 +1,6 @@
 //! # Scripted server
 //!
-//! A scripted HTTP server answering the HTTP host's network requests: each
+//! A scripted HTTP server answering the net module's requests: each
 //! connection answers from its own script, in order, recording what was
 //! written to it; once a script runs dry, the server's responder answers,
 //! when one is set, else the stream ends as a server closing it.
@@ -34,8 +34,14 @@ use std::{
 
 use io_free::{
     buffer::HostBuffers,
-    net::{Handle, Net, NetEndpoint, NetError, NetOutput, NetRead, NetWrite, NetYield},
+    net::{
+        Handle, NetClose, NetError, NetIo, NetRead, NetReadParams, NetWrite, NetWriteParams,
+        NetYield,
+        connect::{NetConnect, NetEndpoint},
+        tls::NetTlsUpgrade,
+    },
     pump::Answer,
+    vocab::Yields,
 };
 
 /// The directory each test's requests are written to when set, one file
@@ -179,26 +185,30 @@ impl Server {
         Self::new(vec![script])
     }
 
-    /// Answers one network request of the HTTP host.
+    /// Answers one network request, giving how many octets a read filled.
     ///
     /// A connection opens the next script, refused when none is left; a
     /// write is recorded; a read plays the connection's next step.
-    pub fn serve<B: HostBuffers>(&self, ask: NetYield, mut answer: Answer<'_, Net, B>) {
+    pub fn serve<V: NetIo, B: HostBuffers>(
+        &self,
+        ask: NetYield,
+        mut answer: Answer<'_, V, B>,
+    ) -> Option<usize> {
         match ask {
             NetYield::Connect(to) => match self.open(to.endpoint) {
-                Some(handle) => answer.reply(NetOutput::Connect(Ok(handle))),
+                Some(handle) => answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle))),
                 None => {
                     let refused =
                         io::Error::new(ErrorKind::ConnectionRefused, "no connection left");
-                    answer.reply(NetOutput::Connect(Err(NetError::failed(refused))));
+                    answer.fail::<NetConnect>(NetError::failed(refused));
                 }
             },
-            NetYield::TlsUpgrade(_) => answer.reply(NetOutput::TlsUpgrade(Ok(()))),
+            NetYield::TlsUpgrade(_) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
             NetYield::Close(handle) => {
                 answer.buffers().remove(handle);
-                answer.reply(NetOutput::Close(Ok(())));
+                answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
-            NetYield::Write((handle, bytes)) => {
+            NetYield::Write(NetWriteParams { handle, bytes }) => {
                 let connection = self.connection(handle);
                 let mut connection = connection.lock().unwrap();
 
@@ -207,7 +217,8 @@ impl Server {
                 {
                     connection.script.pop_front();
                     let broken = io::Error::new(ErrorKind::BrokenPipe, "broken pipe");
-                    return answer.fail::<NetWrite>(NetError::failed(broken));
+                    answer.fail::<NetWrite>(NetError::failed(broken));
+                    return None;
                 }
 
                 connection.written.extend_from_slice(&bytes);
@@ -215,9 +226,9 @@ impl Server {
                     Some(request) if !begins_request(&bytes) => request.extend_from_slice(&bytes),
                     _ => connection.requests.push(bytes),
                 }
-                answer.reply(NetOutput::Write(Ok(())));
+                answer.reply(<V as Yields<NetWrite>>::reply(Ok(())));
             }
-            NetYield::Read((handle, timeout)) => {
+            NetYield::Read(NetReadParams { handle, timeout }) => {
                 let probe = timeout == Some(Duration::ZERO);
                 match self.read(handle, probe) {
                     Read::Bytes(bytes) => {
@@ -230,12 +241,19 @@ impl Server {
                             .out
                             .extend(&bytes[n..]);
                         answer.filled(handle, n);
+                        return Some(n);
                     }
-                    Read::End => answer.filled(handle, 0),
+                    Read::End => {
+                        answer.filled(handle, 0);
+                        return Some(0);
+                    }
                     Read::Fail(err) => answer.fail::<NetRead>(err),
                 }
             }
+            _ => unimplemented!("a scripted server serves streams only"),
         }
+
+        None
     }
 
     /// Reaches `endpoint` as a probe opening no script: refused when the

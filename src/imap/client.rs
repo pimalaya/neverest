@@ -12,7 +12,7 @@ use std::{
 
 use anyhow::{Result, anyhow};
 use io_imap::{
-    client::ImapClient as _,
+    client::ImapRun,
     rfc3501::select::ImapMailboxSelectData,
     send::ImapCommandOutput,
     session::ImapSessionOpenOptions,
@@ -27,8 +27,6 @@ use io_imap::{
 #[cfg(test)]
 use io_sasl::mechanism::Sasl;
 use log::{debug, warn};
-#[cfg(test)]
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
 #[cfg(test)]
 use url::Url;
 
@@ -78,13 +76,13 @@ impl ImapClient {
     /// Opens a direct IMAP connection to `server`, with no `ID` and the
     /// advertised `SASL-IR`: what a test server needs.
     #[cfg(test)]
-    pub fn connect(server: &Url, tls: &Tls, starttls: bool, sasl: Option<Sasl>) -> Result<Self> {
+    pub fn connect(server: &Url, starttls: bool, sasl: Option<Sasl>) -> Result<Self> {
         Self::open(&ImapAccount {
             server: server.clone(),
-            tls: tls.clone(),
+            alpn: Vec::new(),
             starttls,
             sasl,
-            proxy: Proxy::None,
+            net: crate::app::net::direct(),
             sasl_ir: None,
             auto_id: None,
         })
@@ -97,19 +95,15 @@ impl ImapClient {
     /// `NEVEREST_IMAP_NO_QRESYNC`, for band-head tests.
     pub fn open(account: &ImapAccount) -> Result<Self> {
         let opening = account.clone();
-        let session = ImapSessionOpenOptions {
+        let opts = ImapSessionOpenOptions {
             starttls: account.starttls,
             auto_id: account.auto_id.clone(),
             sasl_ir: account.sasl_ir,
+            alpn: account.alpn.clone(),
             ..Default::default()
         };
-        let (inner, mut capabilities) = ImapHost::connect(
-            &account.server,
-            account.tls.clone(),
-            account.proxy.clone(),
-            account.sasl.clone(),
-            session,
-        )?;
+        let (inner, mut capabilities) =
+            ImapHost::connect(&account.server, account.net, account.sasl.clone(), opts)?;
         if cfg!(debug_assertions) && std::env::var_os("NEVEREST_IMAP_NO_QRESYNC").is_some() {
             capabilities.retain(|capability| *capability != Capability::QResync);
         }
@@ -128,7 +122,10 @@ impl ImapClient {
                 Atom::try_from("QRESYNC").expect("`QRESYNC` is a valid IMAP atom"),
             );
             let caps = Vec1::try_from(vec![condstore, qresync]).expect("two is non-empty");
-            let enabled = client.inner.enable(caps)?.unwrap_or_default();
+            let enabled = client
+                .inner
+                .command(|app, session| app.imap_extension_enable(session, caps))?
+                .unwrap_or_default();
             client.qresync = enabled
                 .iter()
                 .any(|cap| cap.to_string().eq_ignore_ascii_case("QRESYNC"));
@@ -178,9 +175,18 @@ impl ImapClient {
         uid_validity: NonZeroU32,
         highest_mod_seq: u64,
     ) -> Result<ImapCommandOutput<ImapMailboxSelectData>> {
-        Ok(self
-            .inner
-            .select_qresync(mailbox, uid_validity, highest_mod_seq, &self.capabilities)?)
+        let capabilities = &self.capabilities;
+        let selected = self.inner.command(|app, session| {
+            app.imap_mailbox_select_qresync(
+                session,
+                mailbox,
+                uid_validity,
+                highest_mod_seq,
+                capabilities,
+            )
+        });
+
+        Ok(selected?)
     }
 
     /// Records `mailbox` as the connection's current selection, after every
@@ -197,7 +203,7 @@ impl ImapClient {
     /// Lightweight liveness check: issues an IMAP `NOOP` round-trip.
     #[allow(dead_code)]
     pub fn ping(&mut self) -> Result<()> {
-        self.inner.noop()?;
+        self.inner.command(|app, session| app.imap_noop(session))?;
         Ok(())
     }
 }

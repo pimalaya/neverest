@@ -2210,7 +2210,6 @@ mod push_tests {
     use std::sync::{Arc, atomic::AtomicU64};
 
     use io_pimdir::client::PimdirStore;
-    use pimalaya_stream::tls::Tls;
     use url::Url;
 
     use super::*;
@@ -2238,9 +2237,9 @@ mod push_tests {
                 endpoint: crate::account::DavEndpoint::Server(
                     Url::parse("https://dav.example.org/").unwrap(),
                 ),
-                tls: Tls::default(),
+                alpn: Vec::new(),
                 auth: None,
-                proxy: pimalaya_stream::proxy::Proxy::None,
+                net: crate::app::net::direct(),
             }),
             #[cfg(feature = "smtp")]
             smtp: None,
@@ -2657,7 +2656,6 @@ mod imap_hydrate_tests {
     use std::sync::atomic::Ordering;
 
     use io_pimdir::client::PimdirStore;
-    use pimalaya_stream::tls::Tls;
 
     use super::*;
     use crate::imap::{
@@ -2691,7 +2689,7 @@ mod imap_hydrate_tests {
     /// The bodies of the messages 1 and 2 as `server` hands them over, by
     /// handle, each named by the identity its body states.
     fn hydrated(server: &FakeImap) -> Vec<(String, String)> {
-        let client = ImapClient::connect(&server.url, &Tls::default(), false, None).unwrap();
+        let client = ImapClient::connect(&server.url, false, None).unwrap();
         let mut client = Client::Imap(Box::new(client));
         let dir = tempfile::tempdir().unwrap();
         let blobs = PimdirStore::open(dir.path()).unwrap().blob_stage();
@@ -2760,7 +2758,6 @@ mod graph_push_tests {
     use std::sync::{Arc, atomic::AtomicU64};
 
     use io_pimdir::client::PimdirStore;
-    use pimalaya_stream::tls::Tls;
     use secrecy::SecretString;
 
     use super::*;
@@ -2786,10 +2783,10 @@ mod graph_push_tests {
                 kind: GraphKind::Mail,
                 token: SecretString::from(String::from("token")),
                 user_id: String::from("me"),
-                tls: Tls::default(),
+                alpn: Vec::new(),
                 sizes: SizeHints::default(),
                 clips: SeriesClips::default(),
-                proxy: pimalaya_stream::proxy::Proxy::None,
+                net: crate::app::net::direct(),
             }),
             #[cfg(feature = "smtp")]
             smtp: None,

@@ -6,9 +6,12 @@
 //! to authenticate.
 //!
 //! Resolution happens once per run through one shared
-//! [`pimalaya_config::secret::SecretResolver`], not once per opened
-//! connection as it used to: a four-connection source paid four key
-//! unlocks, and a command named by several endpoints now runs once.
+//! [`pimalaya_config::secret::SecretResolver`] ([`Secrets`]), not once per
+//! opened connection: a command named by several endpoints runs once.
+//!
+//! Each endpoint resolves the [`NetView`] its connections open with: its
+//! TLS and proxy tables as one profile, the deadlines of its protocol. The
+//! view lives for the run, every connection's catalogue borrowing it.
 //!
 //! A failure is kept per endpoint ([`Account::get`] raises it) rather than
 //! failing the whole resolution, a stale entry for calendars being no
@@ -24,35 +27,22 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{Context, Result, bail};
+use io_free::run::Run;
+use io_free_hosts::net::view::NetView;
 #[cfg(feature = "imap")]
 use io_imap::types::core::{IString, NString};
 #[cfg(any(feature = "imap", feature = "smtp"))]
 use io_sasl::mechanism::Sasl;
+use log::debug;
 use pimalaya_cli::error::CodedError;
-use pimalaya_config::secret::SecretResolver;
-#[cfg(any(
-    feature = "imap",
-    feature = "msgraph",
-    feature = "smtp",
-    feature = "carddav",
-    feature = "caldav",
-    feature = "gpeople",
-    feature = "gcal",
-    feature = "gmail"
-))]
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
-#[cfg(any(
-    feature = "carddav",
-    feature = "caldav",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "gcal",
-    feature = "gmail"
-))]
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig, profile_view},
+    secret::{Secret, SecretResolver},
+};
 use secrecy::SecretString;
 #[cfg(any(
     feature = "imap",
@@ -64,14 +54,15 @@ use url::Url;
 
 #[cfg(feature = "smtp")]
 use crate::config::smtp::SmtpConfig;
-use crate::config::{
-    AccountConfig,
-    proxy::ProxyConfig,
-    source::{SourceBackendConfig, SourceConfig},
-};
 #[cfg(any(feature = "carddav", feature = "caldav"))]
 use crate::dav::client::DavKind;
-use crate::error::{ErrorCode, Failure};
+#[cfg(any(
+    feature = "msgraph",
+    feature = "gpeople",
+    feature = "gcal",
+    feature = "gmail"
+))]
+use crate::http::READ_TIMEOUT;
 #[cfg(feature = "msgraph")]
 use crate::msgraph::client::{GraphKind, SeriesClips, SizeHints};
 #[cfg(any(
@@ -80,8 +71,16 @@ use crate::msgraph::client::{GraphKind, SeriesClips, SizeHints};
     feature = "carddav",
     feature = "caldav"
 ))]
-use crate::server::server_url;
-use crate::throttle::Throttle;
+use crate::{app::net::NET_TIMEOUT, server::server_url};
+use crate::{
+    app::{boot, net},
+    config::{
+        AccountConfig,
+        source::{SourceBackendConfig, SourceConfig},
+    },
+    error::{ErrorCode, Failure},
+    throttle::Throttle,
+};
 
 /// An account's endpoints, resolved once for the run.
 ///
@@ -112,12 +111,12 @@ impl Account {
     pub fn resolve_waiting(config: &AccountConfig, max_wait: Duration) -> Result<Self> {
         let endpoints = config.endpoints()?;
         let proxy = config.proxy.as_ref();
-        let mut resolver = SecretResolver::new();
+        let mut secrets = Secrets::new();
         let endpoints: HashMap<_, _> = endpoints
             .into_iter()
             .map(|(name, config)| {
                 let resolved =
-                    SourceAccount::resolve_with(&name, &config, proxy, &mut resolver, max_wait)
+                    SourceAccount::resolve_with(&name, &config, proxy, &mut secrets, max_wait)
                         .map_err(|err| Failure::of(&err));
                 (name, resolved)
             })
@@ -221,17 +220,17 @@ impl SourceAccount {
         name: &str,
         config: &SourceConfig,
         proxy: Option<&ProxyConfig>,
-        resolver: &mut SecretResolver,
+        secrets: &mut Secrets,
         max_wait: Duration,
     ) -> Result<Self> {
-        let backend = SourceAccountBackend::resolve(&config.backend, proxy, resolver)
+        let backend = SourceAccountBackend::resolve(&config.backend, proxy, secrets)
             .with_context(|| format!("Resolve the credentials of {name}"))?;
 
         #[cfg(feature = "smtp")]
         let smtp = config
             .smtp
             .as_ref()
-            .map(|smtp| SmtpAccount::resolve_with(smtp, proxy, resolver))
+            .map(|smtp| SmtpAccount::resolve_with(smtp, proxy, secrets))
             .transpose()
             .with_context(|| format!("Resolve the send credentials of {name}"))?;
 
@@ -311,7 +310,7 @@ impl SourceAccountBackend {
     fn resolve(
         config: &SourceBackendConfig,
         account_proxy: Option<&ProxyConfig>,
-        resolver: &mut SecretResolver,
+        secrets: &mut Secrets,
     ) -> Result<Self> {
         #[cfg(any(
             feature = "imap",
@@ -322,8 +321,8 @@ impl SourceAccountBackend {
             feature = "gcal",
             feature = "gmail"
         ))]
-        let proxy = |resolver: &mut SecretResolver| {
-            ProxyConfig::resolve(&[config.proxy(), account_proxy], resolver)
+        let net = |tls: &TlsConfig, secrets: &mut Secrets, read_timeout| {
+            net_view(tls, config.proxy().or(account_proxy), secrets, read_timeout)
         };
 
         match config {
@@ -332,7 +331,7 @@ impl SourceAccountBackend {
                 let alpn = config
                     .alpn
                     .clone()
-                    .unwrap_or_else(io_imap::client::default_alpn);
+                    .unwrap_or_else(io_imap::session::default_alpn);
                 let server = server_url(&config.server, "imaps")?;
                 let sasl = config
                     .sasl
@@ -341,17 +340,17 @@ impl SourceAccountBackend {
                         let host = server.host_str().unwrap_or_default();
                         let port = server
                             .port()
-                            .unwrap_or_else(|| io_imap::client::default_port(server.scheme()));
-                        sasl.try_into_sasl(host, port, resolver)
+                            .unwrap_or_else(|| io_imap::session::default_port(server.scheme()));
+                        sasl.try_into_sasl(host, port, secrets)
                     })
                     .transpose()?;
 
                 Ok(Self::Imap(ImapAccount {
                     server,
-                    tls: config.tls.clone().into_tls(alpn),
+                    alpn,
                     starttls: config.starttls,
                     sasl,
-                    proxy: proxy(resolver)?,
+                    net: net(&config.tls, secrets, NET_TIMEOUT)?,
                     sasl_ir: config.sasl_ir,
                     auto_id: crate::imap::client::auto_id(&config.id)?,
                 }))
@@ -360,61 +359,61 @@ impl SourceAccountBackend {
             SourceBackendConfig::Carddav(config) => Ok(Self::Dav(DavAccount {
                 kind: DavKind::Card,
                 endpoint: DavEndpoint::of(config.server.as_deref(), config.home.as_deref())?,
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
-                auth: config.auth.clone().try_into_dav_auth(resolver)?,
-                proxy: proxy(resolver)?,
+                alpn: config.alpn.clone(),
+                auth: config.auth.clone().try_into_dav_auth(secrets)?,
+                net: net(&config.tls, secrets, NET_TIMEOUT)?,
             })),
             #[cfg(feature = "caldav")]
             SourceBackendConfig::Caldav(config) => Ok(Self::Dav(DavAccount {
                 kind: DavKind::Cal,
                 endpoint: DavEndpoint::of(config.server.as_deref(), config.home.as_deref())?,
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
-                auth: config.auth.clone().try_into_dav_auth(resolver)?,
-                proxy: proxy(resolver)?,
+                alpn: config.alpn.clone(),
+                auth: config.auth.clone().try_into_dav_auth(secrets)?,
+                net: net(&config.tls, secrets, NET_TIMEOUT)?,
             })),
             #[cfg(feature = "msgraph")]
             SourceBackendConfig::Msgraph(config) => Ok(Self::Msgraph(MsgraphAccount {
                 kind: GraphKind::Mail,
-                token: resolver.resolve(config.auth.token.clone())?,
+                token: secrets.resolve(&config.auth.token)?,
                 user_id: config.user_id.clone(),
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
+                alpn: config.alpn.clone(),
                 sizes: SizeHints::default(),
                 clips: SeriesClips::default(),
-                proxy: proxy(resolver)?,
+                net: net(&config.tls, secrets, READ_TIMEOUT)?,
             })),
             #[cfg(feature = "msgraph")]
             SourceBackendConfig::MsgraphContacts(config) => Ok(Self::Msgraph(MsgraphAccount {
                 kind: GraphKind::Contacts,
-                token: resolver.resolve(config.auth.token.clone())?,
+                token: secrets.resolve(&config.auth.token)?,
                 user_id: config.user_id.clone(),
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
+                alpn: config.alpn.clone(),
                 sizes: SizeHints::default(),
                 clips: SeriesClips::default(),
-                proxy: proxy(resolver)?,
+                net: net(&config.tls, secrets, READ_TIMEOUT)?,
             })),
             #[cfg(feature = "msgraph")]
             SourceBackendConfig::MsgraphCalendar(config) => Ok(Self::Msgraph(MsgraphAccount {
                 kind: GraphKind::Calendar,
-                token: resolver.resolve(config.auth.token.clone())?,
+                token: secrets.resolve(&config.auth.token)?,
                 user_id: config.user_id.clone(),
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
+                alpn: config.alpn.clone(),
                 sizes: SizeHints::default(),
                 clips: SeriesClips::default(),
-                proxy: proxy(resolver)?,
+                net: net(&config.tls, secrets, READ_TIMEOUT)?,
             })),
             #[cfg(feature = "gpeople")]
             SourceBackendConfig::Gpeople(config) => Ok(Self::Gpeople(GoogleAccount {
-                token: resolver.resolve(config.auth.token.clone())?,
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
-                proxy: proxy(resolver)?,
+                token: secrets.resolve(&config.auth.token)?,
+                alpn: config.alpn.clone(),
+                net: net(&config.tls, secrets, READ_TIMEOUT)?,
                 #[cfg(feature = "gcal")]
                 listed: Default::default(),
             })),
             #[cfg(feature = "gcal")]
             SourceBackendConfig::Gcal(config) => Ok(Self::Gcal(GoogleAccount {
-                token: resolver.resolve(config.auth.token.clone())?,
-                tls: config.tls.clone().into_tls(config.alpn.clone()),
-                proxy: proxy(resolver)?,
+                token: secrets.resolve(&config.auth.token)?,
+                alpn: config.alpn.clone(),
+                net: net(&config.tls, secrets, READ_TIMEOUT)?,
                 listed: Default::default(),
             })),
             #[cfg(feature = "gmail")]
@@ -425,10 +424,10 @@ impl SourceAccountBackend {
                     config.units_per_minute,
                 )?;
                 Ok(Self::Gmail(GmailAccount {
-                    token: resolver.resolve(config.auth.token.clone())?,
+                    token: secrets.resolve(&config.auth.token)?,
                     user_id: config.user_id.clone(),
-                    tls: config.tls.clone().into_tls(config.alpn.clone()),
-                    proxy: proxy(resolver)?,
+                    alpn: config.alpn.clone(),
+                    net: net(&config.tls, secrets, READ_TIMEOUT)?,
                     run: Arc::new(crate::gmail::run::GmailRun::new(settings)),
                 }))
             }
@@ -458,14 +457,14 @@ fn backend_not_built(feature: &str) -> anyhow::Error {
 pub struct ImapAccount {
     /// The server URL, a configured bare authority already read as one.
     pub server: Url,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
     /// Whether a cleartext connection is upgraded through STARTTLS.
     pub starttls: bool,
     /// The credential to authenticate with, `None` if preauthenticated.
     pub sasl: Option<Sasl>,
-    /// How the connection reaches the server.
-    pub proxy: Proxy,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
     /// Whether the SASL initial response rides the `AUTHENTICATE` command,
     /// `None` following the advertised `SASL-IR`.
     pub sasl_ir: Option<bool>,
@@ -482,13 +481,13 @@ pub struct DavAccount {
     pub kind: DavKind,
     /// Where the session starts.
     pub endpoint: DavEndpoint,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
     /// The whole `Authorization` value every request carries, `None`
     /// sending none.
     pub auth: Option<SecretString>,
-    /// How the connections reach the server.
-    pub proxy: Proxy,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
 }
 
 /// Where a DAV session starts: an entry point it discovers the home set
@@ -538,15 +537,15 @@ pub struct MsgraphAccount {
     pub token: SecretString,
     /// The mailbox owner, `me` for the authenticated user.
     pub user_id: String,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
     /// The message sizes its listings stated, shared by its connections.
     pub sizes: SizeHints,
     /// The open series its connections read from a floor later than their
     /// start, for the run's report.
     pub clips: SeriesClips,
-    /// How the connections reach the server.
-    pub proxy: Proxy,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
 }
 
 /// A resolved Google endpoint, People or Calendar.
@@ -555,10 +554,10 @@ pub struct MsgraphAccount {
 pub struct GoogleAccount {
     /// The OAuth 2.0 bearer token, as the configured command printed it.
     pub token: SecretString,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
-    /// How the connections reach the server.
-    pub proxy: Proxy,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
     /// The series the Calendar listings returned whole, shared by the
     /// connections, so their bodies are read with no request.
     #[cfg(feature = "gcal")]
@@ -573,10 +572,10 @@ pub struct GmailAccount {
     pub token: SecretString,
     /// The mailbox owner, `me` for the authenticated user.
     pub user_id: String,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
-    /// How the connections reach the server.
-    pub proxy: Proxy,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
     /// What the source's connections share for the run: its batch
     /// settings and gate, its caches, its history.
     pub run: Arc<crate::gmail::run::GmailRun>,
@@ -588,14 +587,14 @@ pub struct GmailAccount {
 pub struct SmtpAccount {
     /// The submission server URL, a configured authority read as one.
     pub server: Url,
-    /// The TLS handle, ALPN folded in.
-    pub tls: Tls,
+    /// The protocols offered through ALPN.
+    pub alpn: Vec<String>,
     /// Whether a cleartext connection is upgraded through STARTTLS.
     pub starttls: bool,
     /// The credential to authenticate with, `None` for an open relay.
     pub sasl: Option<Sasl>,
-    /// How the connection reaches the server.
-    pub proxy: Proxy,
+    /// The settings its connections open with: TLS, proxy, deadlines.
+    pub net: &'static NetView,
 }
 
 #[cfg(feature = "smtp")]
@@ -603,7 +602,7 @@ impl SmtpAccount {
     /// Resolves a send channel on its own, for the submission tests.
     #[cfg(test)]
     pub fn resolve(config: &SmtpConfig) -> Result<Self> {
-        Self::resolve_with(config, None, &mut SecretResolver::new())
+        Self::resolve_with(config, None, &mut Secrets::new())
     }
 
     /// Resolves a send channel, spawning nothing when it shares its source's
@@ -611,13 +610,13 @@ impl SmtpAccount {
     fn resolve_with(
         config: &SmtpConfig,
         proxy: Option<&ProxyConfig>,
-        resolver: &mut SecretResolver,
+        secrets: &mut Secrets,
     ) -> Result<Self> {
         let server = server_url(&config.server, "smtps")?;
         let alpn = config
             .alpn
             .clone()
-            .unwrap_or_else(io_smtp::client::default_alpn);
+            .unwrap_or_else(io_smtp::session::transport::default_alpn);
         let sasl = config
             .sasl
             .clone()
@@ -625,17 +624,22 @@ impl SmtpAccount {
                 let host = server.host_str().unwrap_or_default();
                 let port = server
                     .port()
-                    .unwrap_or_else(|| io_smtp::client::default_port(server.scheme()));
-                sasl.try_into_sasl(host, port, resolver)
+                    .unwrap_or_else(|| io_smtp::session::transport::default_port(server.scheme()));
+                sasl.try_into_sasl(host, port, secrets)
             })
             .transpose()?;
 
         Ok(Self {
             server,
-            tls: config.tls.clone().into_tls(alpn),
+            alpn,
             starttls: config.starttls,
             sasl,
-            proxy: ProxyConfig::resolve(&[config.proxy.as_ref(), proxy], resolver)?,
+            net: net_view(
+                &config.tls,
+                config.proxy.as_ref().or(proxy),
+                secrets,
+                NET_TIMEOUT,
+            )?,
         })
     }
 }
@@ -651,7 +655,10 @@ impl SmtpAccount {
 mod tests {
     use std::{env::temp_dir, fs, process};
 
-    use super::Account;
+    use io_free::net::connect::NetProfile;
+    use io_free_hosts::net::proxy::NetProxy;
+
+    use super::{Account, SourceAccountBackend};
     use crate::config::AccountConfig;
 
     /// The reason the resolver exists: four endpoints, one entry, one read.
@@ -705,6 +712,111 @@ mod tests {
             assert_eq!(account.get(source).unwrap().throttle.max_wait(), wait);
         }
     }
+
+    /// The proxy of an endpoint's connections: the backend's own, else the
+    /// account's, else the environment's, read when a connection opens.
+    #[test]
+    fn the_closest_proxy_wins_and_none_reads_the_environment() {
+        let config: AccountConfig = toml::from_str(
+            r#"
+            proxy.url = "http://proxy.example.org:3128"
+            sources.own.imap.server = "imaps://localhost"
+            sources.own.imap.proxy.url = "socks5h://127.0.0.1:1080"
+            sources.inherited.imap.server = "imaps://localhost"
+            "#,
+        )
+        .unwrap();
+        let account = Account::resolve(&config).unwrap();
+
+        let proxy = |name: &str| match account.get(name).unwrap().backend {
+            SourceAccountBackend::Imap(imap) => {
+                imap.net.profiles[&NetProfile::default()].proxy.clone()
+            }
+            _ => unreachable!("an IMAP source"),
+        };
+
+        assert!(matches!(proxy("own"), NetProxy::Socks5(server) if server.port == 1080));
+        assert!(matches!(proxy("inherited"), NetProxy::Http(server) if server.port == 3128));
+
+        let config: AccountConfig = toml::from_str(r#"imap.server = "imaps://localhost""#).unwrap();
+        let account = Account::resolve(&config).unwrap();
+        let SourceAccountBackend::Imap(imap) = account.get("imap").unwrap().backend else {
+            unreachable!("an IMAP source");
+        };
+        let profile = &imap.net.profiles[&NetProfile::default()];
+        assert!(matches!(profile.proxy, NetProxy::System));
+    }
+}
+
+/// The secrets of a run, each command run once on the bootstrap catalogue,
+/// which lends it the terminal.
+pub struct Secrets {
+    app: boot::App<'static>,
+    /// The values resolved so far.
+    pub resolver: SecretResolver,
+}
+
+impl Secrets {
+    /// No secret resolved yet.
+    pub fn new() -> Self {
+        Self {
+            app: boot::App::boot(),
+            resolver: SecretResolver::new(),
+        }
+    }
+
+    /// The value of `secret`, its command run unless an earlier secret
+    /// named it, and logged with the time it took.
+    pub fn resolve(&mut self, secret: &Secret) -> Result<SecretString> {
+        let Self { app, resolver } = self;
+
+        if let Some(value) = resolver.get(secret) {
+            return Ok(value);
+        }
+
+        let start = Instant::now();
+        let value = app.run(|io| resolver.resolve(io, secret))?;
+        debug!("secret command resolved in {:?}", start.elapsed());
+
+        Ok(value)
+    }
+}
+
+/// The view an endpoint's connections open with: its `tls` and `proxy`
+/// tables, a read waiting `read_timeout` at most.
+///
+/// No proxy table reads the environment's at each connection. A proxy
+/// password is resolved first, and only beside a username.
+#[cfg_attr(
+    not(any(
+        feature = "imap",
+        feature = "msgraph",
+        feature = "smtp",
+        feature = "carddav",
+        feature = "caldav",
+        feature = "gpeople",
+        feature = "gcal",
+        feature = "gmail"
+    )),
+    allow(dead_code)
+)]
+fn net_view(
+    tls: &TlsConfig,
+    proxy: Option<&ProxyConfig>,
+    secrets: &mut Secrets,
+    read_timeout: Duration,
+) -> Result<&'static NetView> {
+    if let Some(ProxyConfig {
+        username: Some(_),
+        password: Some(password),
+        ..
+    }) = proxy
+    {
+        secrets.resolve(password)?;
+    }
+
+    let profile = profile_view(tls, proxy, &secrets.resolver)?;
+    Ok(net::view(profile, read_timeout))
 }
 
 #[cfg(all(

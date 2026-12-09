@@ -59,7 +59,7 @@ macro_rules! source_config {
             /// Falls back to the account's, then to the `all_proxy` and
             /// `https_proxy` environment variables.
             #[serde(default, skip_serializing_if = "Option::is_none")]
-            pub proxy: Option<$crate::config::proxy::ProxyConfig>,
+            pub proxy: Option<pimalaya_config::net::ProxyConfig>,
         }
     };
 }
@@ -76,7 +76,6 @@ pub mod mail;
 pub mod mode;
 pub mod msgraph;
 pub mod permissions;
-pub mod proxy;
 pub mod sasl;
 pub mod smtp;
 pub mod source;
@@ -90,12 +89,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
+use io_free::run::Run;
 use io_pimdir::collection::PimdirScope;
 use pimalaya_cli::error::CodedError;
-use pimalaya_config::toml::TomlConfig;
+use pimalaya_config::{
+    net::{ProxyConfig, TlsConfig},
+    toml::{LoadError, TomlConfig},
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    app::boot,
     config::{
         calendar::CalendarConfig,
         contact::ContactConfig,
@@ -108,11 +112,9 @@ use crate::{
         mail::MailConfig,
         mode::AccountMode,
         msgraph::{MsgraphTable, msgraph_sugar},
-        proxy::ProxyConfig,
         smtp::SmtpConfig,
         source::{SourceBackendConfig, SourceConfig},
         store::StoreConfig,
-        tls::TlsConfig,
     },
     error::ErrorCode,
 };
@@ -186,7 +188,19 @@ impl Config {
     ///
     /// [`ConfigMissingError`]: pimalaya_config::toml::ConfigMissingError
     pub fn load(config_paths: &[PathBuf]) -> Result<Config> {
-        <Config as TomlConfig>::load(config_paths)
+        let paths: Vec<String> = config_paths
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+
+        let mut app = boot::App::boot();
+        let loaded = app.run(|io| pimalaya_config::toml::load::<Config, _>(io, &paths));
+
+        match loaded {
+            Ok(config) => Ok(config),
+            Err(LoadError::Missing(missing)) => Err(missing.into()),
+            Err(err) => Err(err.into()),
+        }
     }
 
     /// The accounts a command runs over, each with its configuration:
@@ -705,7 +719,7 @@ mod tests {
 
     use pimalaya_config::command::CommandConfig;
 
-    use crate::config::{dav::DavAuthConfig, tls::TlsConfig, *};
+    use crate::config::{dav::DavAuthConfig, *};
 
     /// Two accounts, `home` declared after `work`.
     fn two_accounts() -> Config {
@@ -1224,34 +1238,85 @@ mod tests {
         );
     }
 
-    /// Every path key expands once, at deserialize, so no call site can read
-    /// a literal `./~/…` directory.
+    /// The configuration at `text`, loaded as `neverest` loads it.
+    fn loaded(text: &str) -> Config {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, text).unwrap();
+        Config::load(&[path]).unwrap()
+    }
+
+    /// Every path key expands once, as the file is loaded, a named
+    /// source's included, so no call site reads a literal `./~/…` path.
     ///
-    /// A re-serialized document carries the expansion and reloads the same;
-    /// an absent key never reaches the deserializer, so stays absent.
+    /// A re-serialized table carries the expansion and reads the same; an
+    /// absent key never reaches the deserializer, so stays absent.
     #[test]
-    fn a_tilde_path_is_expanded_at_deserialize() {
+    fn a_tilde_path_is_expanded_at_load() {
         let home = dirs::home_dir().unwrap();
+        let config = loaded(
+            r#"
+            [accounts.a]
+            store.root = "~/store"
+            tls.cert = "~/ca.pem"
+            imap.server = "imaps://imap.example.org"
+            imap.tls.client = { cert = "~/me.pem", key = "~/me.key.pem" }
+            sources.s.carddav.server = "https://dav.example.org"
+            sources.s.carddav.tls.cert = "~/dav.pem"
+            "#,
+        );
+        let account = &config.accounts["a"];
+        assert_eq!(account.store.root, Some(home.join("store")));
 
-        let store: StoreConfig = toml::from_str(r#"root = "~/store""#).unwrap();
-        assert_eq!(store.root, Some(home.join("store")));
-
-        let tls: TlsConfig = toml::from_str(r#"cert = "~/ca.pem""#).unwrap();
+        let tls = account.tls.as_ref().unwrap();
         assert_eq!(tls.cert, Some(home.join("ca.pem")));
 
-        let reloaded: TlsConfig = toml::from_str(&toml::to_string(&tls).unwrap()).unwrap();
+        let reloaded: TlsConfig = toml::from_str(&toml::to_string(tls).unwrap()).unwrap();
         assert_eq!(reloaded.cert, tls.cert);
-
-        let tls: TlsConfig = toml::from_str("").unwrap();
-        assert_eq!(tls.cert, None);
         assert!(tls.client.is_none());
 
-        let tls: TlsConfig =
-            toml::from_str(r#"client = { cert = "~/me.pem", key = "~/me.key.pem" }"#).unwrap();
-        let client = tls.client.unwrap();
+        let imap = account.imap.as_ref().unwrap();
+        let client = imap.tls.client.as_ref().unwrap();
         assert_eq!(client.cert, home.join("me.pem"));
         assert_eq!(client.key, home.join("me.key.pem"));
         assert!(toml::from_str::<TlsConfig>(r#"client.cert = "~/me.pem""#).is_err());
+
+        let SourceBackendConfig::Carddav(dav) = &account.sources["s"].backend else {
+            panic!("a CardDAV source");
+        };
+        assert_eq!(
+            dav.tls.cert,
+            Some(home.join("dav.pem")),
+            "a named source too"
+        );
+    }
+
+    /// A path key expands environment variables too, as every other
+    /// Pimalaya path does through pimalaya-config.
+    #[test]
+    fn a_variable_in_a_path_is_expanded_at_load() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let config = loaded(
+            r#"
+            [accounts.a]
+            store.root = "$HOME/store"
+            tls.cert = "${HOME}/ca.pem"
+            "#,
+        );
+        let account = &config.accounts["a"];
+
+        assert_eq!(account.store.root, Some(home.join("store")));
+        assert_eq!(
+            account.tls.as_ref().unwrap().cert,
+            Some(home.join("ca.pem"))
+        );
+    }
+
+    /// A proxy table is spelled as the siblings spell it: a typo is refused.
+    #[test]
+    fn a_proxy_table_refuses_an_unknown_key() {
+        let err = toml::from_str::<AccountConfig>("proxy.uri = \"http://p:1\"").unwrap_err();
+        assert!(err.to_string().contains("uri"), "{err}");
     }
 
     /// The account `tls` table reaches every endpoint field by field, its
@@ -1274,13 +1339,13 @@ mod tests {
         .unwrap();
         let endpoints = account.endpoints().unwrap();
 
-        let imap = endpoints["imap"].secured().unwrap().checked();
+        let imap = tls::checked(endpoints["imap"].secured().unwrap());
         assert_eq!(imap.provider.as_deref(), Some("rustls"), "its own wins");
         assert_eq!(imap.cert.as_deref(), Some("/etc/ca.pem"), "inherited");
         assert_eq!(imap.crypto, None);
 
         let smtp = endpoints["imap"].smtp.as_ref().unwrap();
-        let smtp = smtp.secured().unwrap().checked();
+        let smtp = tls::checked(smtp.secured().unwrap());
         assert_eq!(smtp.provider.as_deref(), Some("native-tls"));
         assert_eq!(smtp.cert.as_deref(), Some("/etc/ca.pem"));
 
@@ -1288,21 +1353,8 @@ mod tests {
 
         let namespaced = account.namespaced("work").unwrap();
         let endpoints = namespaced.endpoints().unwrap();
-        let imap = endpoints["work/imap"].secured().unwrap().checked();
+        let imap = tls::checked(endpoints["work/imap"].secured().unwrap());
         assert_eq!(imap.cert.as_deref(), Some("/etc/ca.pem"));
-    }
-
-    /// A path key expands environment variables too, as every other
-    /// Pimalaya path does through pimalaya-config.
-    #[test]
-    fn a_variable_in_a_path_is_expanded_at_deserialize() {
-        let home = PathBuf::from(std::env::var("HOME").unwrap());
-
-        let store: StoreConfig = toml::from_str(r#"root = "$HOME/store""#).unwrap();
-        assert_eq!(store.root, Some(home.join("store")));
-
-        let tls: TlsConfig = toml::from_str(r#"cert = "${HOME}/ca.pem""#).unwrap();
-        assert_eq!(tls.cert, Some(home.join("ca.pem")));
     }
 
     /// The keys the sibling CLIs read and neverest did not load.

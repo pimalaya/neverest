@@ -22,7 +22,6 @@ use io_pimdir::{
     },
     summary::{PimdirSummary, mail::PimdirMailSummary},
 };
-use pimalaya_stream::tls::Tls;
 use secrecy::SecretString;
 
 use super::{
@@ -105,8 +104,8 @@ pub(super) fn connection() -> (SourceCtx, Server, Server) {
         backend: SourceAccountBackend::Gmail(GmailAccount {
             token: SecretString::from(String::from("token")),
             user_id: String::from("me"),
-            tls: Tls::default(),
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            alpn: Vec::new(),
+            net: crate::app::net::direct(),
             run: Arc::new(GmailRun::new(Default::default())),
         }),
         #[cfg(feature = "smtp")]

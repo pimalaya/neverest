@@ -5,6 +5,7 @@
 //! [`crate::flag`] domain types.
 
 pub mod backend;
+pub mod body;
 pub mod client;
 #[cfg(test)]
 pub mod fake;

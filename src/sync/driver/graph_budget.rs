@@ -136,7 +136,7 @@ impl Graph {
     }
 
     /// Opens a connection to the fake.
-    fn connect(self: &Arc<Self>) -> anyhow::Result<Box<dyn crate::http::Duplex>> {
+    fn connect(self: &Arc<Self>) -> anyhow::Result<Box<dyn crate::app::net::Duplex>> {
         let index = self.connections.fetch_add(1, Ordering::SeqCst);
         Ok(Box::new(Wire {
             graph: Arc::clone(self),

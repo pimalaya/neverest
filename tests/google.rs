@@ -24,24 +24,24 @@
 
 mod common;
 
+use io_free_hosts::net::proxy::NetProxy;
+
 #[cfg(feature = "gcal")]
 use io_gcal::v3::{
-    client::{GcalClient, GcalClientStd, GcalClientStdOptions},
+    client::{GcalRun, GcalSession},
     rest::calendars::GcalCalendar,
 };
 #[cfg(feature = "gmail")]
 use io_gmail::v1::{
-    client::{GmailClient, GmailClientStd, GmailClientStdOptions},
+    client::{GmailRun, GmailSession},
     rest::{labels::GmailLabel, messages::list::GmailMessageListParams},
 };
 #[cfg(feature = "gpeople")]
 use io_gpeople::v1::{
-    client::{GpeopleClient, GpeopleClientError, GpeopleClientStd, GpeopleClientStdOptions},
+    client::{GpeopleRun, GpeopleSession},
     rest::people::{GpeoplePersonField, GpeopleReadSourceType},
     send::GpeopleSendError,
 };
-#[cfg(feature = "gpeople")]
-use pimalaya_stream::proxy::Proxy;
 
 use crate::common::*;
 
@@ -68,9 +68,12 @@ fn a_gmail_label_syncs_both_ways() {
     let connect = || gmail(&token);
     let label = tag();
     let label_id = connect()
-        .label_create(&GmailLabel {
-            name: label.clone(),
-            ..Default::default()
+        .call(|app, session| {
+            let label = GmailLabel {
+                name: label.clone(),
+                ..Default::default()
+            };
+            app.gmail_label_create(session, &label)
         })
         .expect("create the label")
         .id;
@@ -83,7 +86,7 @@ fn a_gmail_label_syncs_both_ways() {
             ..Default::default()
         };
         connect()
-            .message_list(&params)
+            .call(|app, session| app.gmail_message_list(session, &params))
             .expect("list the run's messages")
             .messages
     };
@@ -141,11 +144,17 @@ fn a_gmail_label_syncs_both_ways() {
         || {
             let mut client = connect();
             for message in messages() {
-                if let Err(err) = client.message_delete(&message.id) {
+                if let Err(err) = client
+                    .app
+                    .gmail_message_delete(&mut client.session, &message.id)
+                {
                     eprintln!("WARNING: leftover message {}: {err:?}", message.id);
                 }
             }
-            if let Err(err) = client.label_delete(&label_id) {
+            if let Err(err) = client
+                .app
+                .gmail_label_delete(&mut client.session, &label_id)
+            {
                 eprintln!("WARNING: leftover label {label}: {err:?}");
             }
         },
@@ -203,7 +212,8 @@ fn a_message_sent_to_oneself_over_gmail_smtp_stays_unread() {
         };
         let mut client = connect();
         let found = client
-            .message_list(&params)
+            .app
+            .gmail_message_list(&mut client.session, &params)
             .expect("list the run's messages");
         found
             .messages
@@ -211,7 +221,13 @@ fn a_message_sent_to_oneself_over_gmail_smtp_stays_unread() {
             .map(|message| {
                 let headers = ["Date", "Message-ID"];
                 client
-                    .message_get(&message.id, GmailMessageFormat::Metadata, &headers)
+                    .app
+                    .gmail_message_get(
+                        &mut client.session,
+                        &message.id,
+                        GmailMessageFormat::Metadata,
+                        &headers,
+                    )
                     .expect("get the message")
             })
             .collect::<Vec<_>>()
@@ -255,7 +271,10 @@ fn a_message_sent_to_oneself_over_gmail_smtp_stays_unread() {
         || {
             let mut client = connect();
             for message in messages() {
-                if let Err(err) = client.message_delete(&message.id) {
+                if let Err(err) = client
+                    .app
+                    .gmail_message_delete(&mut client.session, &message.id)
+                {
                     eprintln!("WARNING: leftover message {}: {err:?}", message.id);
                 }
             }
@@ -280,9 +299,12 @@ fn a_gmail_send_files_its_copy_in_another_label() {
     let user = GOOGLE_SUBJECT;
     let connect = || gmail(&token);
     let label_id = connect()
-        .label_create(&GmailLabel {
-            name: label.clone(),
-            ..Default::default()
+        .call(|app, session| {
+            let label = GmailLabel {
+                name: label.clone(),
+                ..Default::default()
+            };
+            app.gmail_label_create(session, &label)
         })
         .expect("create the label")
         .id;
@@ -307,14 +329,21 @@ fn a_gmail_send_files_its_copy_in_another_label() {
         };
         let mut client = connect();
         let found = client
-            .message_list(&params)
+            .app
+            .gmail_message_list(&mut client.session, &params)
             .expect("list the run's messages");
         found
             .messages
             .iter()
             .map(|message| {
                 client
-                    .message_get(&message.id, GmailMessageFormat::Minimal, &[])
+                    .app
+                    .gmail_message_get(
+                        &mut client.session,
+                        &message.id,
+                        GmailMessageFormat::Minimal,
+                        &[],
+                    )
                     .expect("get the message")
             })
             .collect::<Vec<_>>()
@@ -354,11 +383,17 @@ fn a_gmail_send_files_its_copy_in_another_label() {
         || {
             let mut client = connect();
             for message in messages() {
-                if let Err(err) = client.message_delete(&message.id) {
+                if let Err(err) = client
+                    .app
+                    .gmail_message_delete(&mut client.session, &message.id)
+                {
                     eprintln!("WARNING: leftover message {}: {err:?}", message.id);
                 }
             }
-            if let Err(err) = client.label_delete(&label_id) {
+            if let Err(err) = client
+                .app
+                .gmail_label_delete(&mut client.session, &label_id)
+            {
                 eprintln!("WARNING: leftover label {label}: {err:?}");
             }
         },
@@ -380,7 +415,8 @@ fn google_contacts_sync_both_ways() {
         || {
             let mut client = gpeople(&token);
             let found = patiently(|| {
-                client.contact_search(
+                client.app.gpeople_contact_search(
+                    &mut client.session,
                     "neverest-live",
                     &[GpeoplePersonField::Names],
                     None,
@@ -389,7 +425,11 @@ fn google_contacts_sync_both_ways() {
             })
             .expect("search the run's cards");
             for person in found.results.into_iter().filter_map(|r| r.person) {
-                if let Err(err) = patiently(|| client.contact_delete(&person.resource_name)) {
+                if let Err(err) = patiently(|| {
+                    client
+                        .app
+                        .gpeople_contact_delete(&mut client.session, &person.resource_name)
+                }) {
                     eprintln!("WARNING: leftover card {}: {err:?}", person.resource_name);
                 }
             }
@@ -428,7 +468,8 @@ fn google_calendar(token: &str, purpose: &str) -> String {
             ..Default::default()
         };
         let list = client
-            .calendar_list_entry_list(&params)
+            .app
+            .gcal_calendar_list_entry_list(&mut client.session, &params)
             .expect("list the calendars");
         let found = list
             .items
@@ -444,10 +485,14 @@ fn google_calendar(token: &str, purpose: &str) -> String {
     }
 
     client
-        .calendar_insert(&GcalCalendar {
-            summary: Some(summary),
-            ..Default::default()
-        })
+        .app
+        .gcal_calendar_insert(
+            &mut client.session,
+            &GcalCalendar {
+                summary: Some(summary),
+                ..Default::default()
+            },
+        )
         .expect("create the calendar")
         .id
         .expect("the calendar has an id")
@@ -469,7 +514,8 @@ fn clear_google_calendar(token: &str, calendar: &str) {
             ..Default::default()
         };
         let events = client
-            .event_list(calendar, &params)
+            .app
+            .gcal_event_list(&mut client.session, calendar, &params)
             .expect("list the calendar's events");
         ids.extend(events.items.into_iter().filter_map(|event| event.id));
         match events.next_page_token {
@@ -480,7 +526,11 @@ fn clear_google_calendar(token: &str, calendar: &str) {
 
     for id in ids {
         let none = Some(GcalSendUpdates::None);
-        if let Err(err) = client.event_delete(calendar, &id, none, None) {
+        if let Err(err) =
+            client
+                .app
+                .gcal_event_delete(&mut client.session, calendar, &id, none, None)
+        {
             eprintln!("WARNING: leftover event {id} in {calendar}: {err:?}");
         }
     }
@@ -536,10 +586,19 @@ fn with_google_calendar(token: &str, purpose: &str, uid: &str, body: impl FnOnce
                 ical_uid: Some(uid),
                 ..Default::default()
             };
-            if let Ok(copies) = client.event_list("primary", &params) {
+            if let Ok(copies) = client
+                .app
+                .gcal_event_list(&mut client.session, "primary", &params)
+            {
                 for event in copies.items {
                     let Some(id) = event.id else { continue };
-                    if let Err(err) = client.event_delete("primary", &id, None, None) {
+                    if let Err(err) = client.app.gcal_event_delete(
+                        &mut client.session,
+                        "primary",
+                        &id,
+                        None,
+                        None,
+                    ) {
                         eprintln!("WARNING: leftover invitation {id}: {err:?}");
                     }
                 }
@@ -568,11 +627,14 @@ fn delete_mail_about(uid: &str) {
             include_spam_trash: true,
             ..Default::default()
         };
-        let Ok(found) = client.message_list(&params) else {
+        let Ok(found) = client.app.gmail_message_list(&mut client.session, &params) else {
             continue;
         };
         for message in found.messages {
-            if let Err(err) = client.message_delete(&message.id) {
+            if let Err(err) = client
+                .app
+                .gmail_message_delete(&mut client.session, &message.id)
+            {
                 eprintln!("WARNING: leftover notice {}: {err:?}", message.id);
             }
         }
@@ -606,7 +668,8 @@ fn a_google_meeting_is_invited_to_and_cancelled() {
             ..Default::default()
         };
         let created = client
-            .event_list(calendar, &params)
+            .app
+            .gcal_event_list(&mut client.session, calendar, &params)
             .expect("list the meeting")
             .items;
         assert_eq!(created.len(), 1, "one event holds the UID");
@@ -696,7 +759,8 @@ fn a_google_meet_is_created_with_its_event() {
                 ..Default::default()
             };
             let created = client
-                .event_list(calendar, &params)
+                .app
+                .gcal_event_list(&mut client.session, calendar, &params)
                 .expect("list the meeting")
                 .items;
             assert_eq!(created.len(), 1, "one event holds the UID {uid}");
@@ -743,7 +807,10 @@ fn a_google_invitation_is_answered() {
         let invitation = meeting(&uid, "invitation", &subject, calendar);
         let event = GcalEvent::from_ical(invitation.as_bytes()).expect("project the invitation");
         gcal(&token)
-            .event_import(calendar, &event, &GcalEventImportParams::default())
+            .call(|app, session| {
+                let params = GcalEventImportParams::default();
+                app.gcal_event_import(session, calendar, &event, &params)
+            })
             .expect("import the invitation");
 
         let a = Replica::open("gcal", "", &token);
@@ -781,14 +848,12 @@ fn a_google_invitation_is_answered() {
 /// contact reads, which the syncs may have spent, lifts within a minute.
 #[cfg(feature = "gpeople")]
 fn patiently<T>(
-    mut send: impl FnMut() -> Result<T, GpeopleClientError>,
-) -> Result<T, GpeopleClientError> {
+    mut send: impl FnMut() -> Result<T, GpeopleSendError>,
+) -> Result<T, GpeopleSendError> {
     let mut tries = 0;
     loop {
         match send() {
-            Err(GpeopleClientError::Send(GpeopleSendError::Api(err)))
-                if err.status == 429 && tries < 3 =>
-            {
+            Err(GpeopleSendError::Api(err)) if err.status == 429 && tries < 3 => {
                 tries += 1;
                 eprintln!("People throttled the cleanup, sending it again in 61s");
                 std::thread::sleep(std::time::Duration::from_secs(61));
@@ -798,26 +863,22 @@ fn patiently<T>(
     }
 }
 
-/// A Gmail client sending `token` as a bearer.
+/// A Gmail session sending `token` as a bearer.
 #[cfg(feature = "gmail")]
-fn gmail(token: &str) -> GmailClientStd {
-    GmailClientStd::new(bearer(token), GmailClientStdOptions::default())
+fn gmail(token: &str) -> Live<GmailSession> {
+    Live::new(GmailSession::new(bearer(token)), NetProxy::System)
 }
 
-/// A Calendar client sending `token` as a bearer.
+/// A Calendar session sending `token` as a bearer.
 #[cfg(feature = "gcal")]
-fn gcal(token: &str) -> GcalClientStd {
-    GcalClientStd::new(bearer(token), GcalClientStdOptions::default())
+fn gcal(token: &str) -> Live<GcalSession> {
+    Live::new(GcalSession::new(bearer(token)), NetProxy::System)
 }
 
-/// A People client sending `token` as a bearer, connecting directly.
+/// A People session sending `token` as a bearer, connecting directly.
 #[cfg(feature = "gpeople")]
-fn gpeople(token: &str) -> GpeopleClientStd {
-    let options = GpeopleClientStdOptions {
-        proxy: Proxy::None,
-        ..Default::default()
-    };
-    GpeopleClientStd::new(bearer(token), options)
+fn gpeople(token: &str) -> Live<GpeopleSession> {
+    Live::new(GpeopleSession::new(bearer(token)), NetProxy::None)
 }
 
 /// The whole `Authorization` value of a bearer `token`.

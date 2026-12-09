@@ -22,7 +22,7 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Read,
     panic::{self, AssertUnwindSafe},
@@ -32,8 +32,13 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use io_free::net::connect::NetProfile;
+use io_free_hosts::net::{
+    proxy::NetProxy,
+    view::{NetProfileView, NetView},
+};
 use io_oauth::{
-    client::{Oauth20Client, Oauth20ClientStd},
+    client::{Oauth20Run, Oauth20Session},
     rfc6749::client_credentials::*,
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
@@ -53,7 +58,6 @@ use io_pimdir::{
     placement::PimdirFlags,
     summary::PimdirSummary,
 };
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -83,6 +87,43 @@ const THROTTLED_RUNS: u32 = 3;
 /// The longest wait for a throttled source: Google's per-minute quotas lift
 /// within a minute or two, a longer stated wait is a quota no test outlasts.
 const THROTTLED_WAIT: Duration = Duration::from_secs(150);
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    time: io_free_hosts::time::std;
+}
+
+/// A vendor library's session over a catalogue of its own, for a suite's
+/// setup and cleanup.
+pub struct Live<S> {
+    /// The catalogue the commands run on.
+    pub app: App<'static>,
+    /// The library's session.
+    pub session: S,
+}
+
+impl<S> Live<S> {
+    /// `session` connecting through `proxy`.
+    pub fn new(session: S, proxy: NetProxy) -> Self {
+        let profile = NetProfileView {
+            proxy,
+            ..Default::default()
+        };
+        let view = NetView {
+            profiles: BTreeMap::from([(NetProfile::default(), profile)]),
+            ..Default::default()
+        };
+
+        let app = App::new(Box::leak(Box::new(view)));
+        Self { app, session }
+    }
+
+    /// Runs `command` on the catalogue and the session, consuming both.
+    pub fn call<T>(mut self, command: impl FnOnce(&mut App<'static>, &mut S) -> T) -> T {
+        command(&mut self.app, &mut self.session)
+    }
+}
 
 /// The wait until the last `throttled` source of a `--json` report may send.
 ///
@@ -667,8 +708,9 @@ pub fn google_token(scopes: &[&str]) -> String {
     let signer = Oauth20JwtBearerKey::from_pkcs8_pem(&key.private_key)
         .expect("the service account key holds a PKCS#8 private key");
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a URL");
-    let host = NetHost::new(Tls::default(), Proxy::default());
-    let mut client = Oauth20ClientStd::new(host, token_uri, key.client_email.as_str());
+    let view = NetView::default();
+    let mut app = App::new(&view);
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -676,7 +718,7 @@ pub fn google_token(scopes: &[&str]) -> String {
         scope: scopes.iter().map(|s| Cow::from(s.to_string())).collect(),
         ..Default::default()
     };
-    let assertion = client
+    let assertion = session
         .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
     let params = Oauth20JwtBearerGrantRequestParams {
@@ -684,8 +726,8 @@ pub fn google_token(scopes: &[&str]) -> String {
         scope: Default::default(),
     };
 
-    match client
-        .jwt_bearer_grant_request(params)
+    match app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),
@@ -715,16 +757,17 @@ pub fn msgraph_token() -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a URL");
-    let host = NetHost::new(Tls::default(), Proxy::default());
-    let mut client = Oauth20ClientStd::new(host, token_uri, client_id.as_str());
-    client.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
+    let view = NetView::default();
+    let mut app = App::new(&view);
+    let mut session = Oauth20Session::new(token_uri, client_id.as_str());
+    session.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
 
     let params = Oauth20ClientCredentialsRequestParams {
         scope: [Cow::from(MSGRAPH_SCOPE)].into_iter().collect(),
     };
 
-    match client
-        .client_credentials_request(params)
+    match app
+        .oauth20_client_credentials_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),

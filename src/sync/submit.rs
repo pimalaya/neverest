@@ -53,7 +53,7 @@ use crate::sync::{local, states_unknown_version};
 use anyhow::Context;
 use anyhow::{Result, anyhow};
 #[cfg(feature = "gmail")]
-use io_gmail::v1::{client::GmailClientError, send::GmailSendError};
+use io_gmail::v1::send::GmailSendError;
 #[cfg(any(feature = "smtp", feature = "msgraph", feature = "gmail"))]
 use io_pimdir::client::blobs::PimdirBlobs;
 use io_pimdir::{
@@ -64,14 +64,16 @@ use io_pimdir::{
 };
 #[cfg(feature = "smtp")]
 use io_smtp::{
-    client::{SmtpClient as _, SmtpClientError},
+    client::{SmtpRun, error::SmtpClientError},
     message::{SmtpMessageSendError, SmtpMessageSendOptions},
     rfc5321::{
-        SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, data::SmtpDataError,
-        mail::SmtpMailError, rcpt::SmtpRcptError,
+        data::SmtpDataError,
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
     },
-    send::SmtpCommandSendError,
-    session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
+    send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
+    session::{SmtpSessionOpenOptions, error::SmtpSessionOpenError},
 };
 
 /// The queue action kind neverest defines for a submission.
@@ -86,6 +88,10 @@ const IN_FLIGHT: &str = "submitting";
 /// The file of the store's local/ naming the calendar intent a run is
 /// performing.
 const INVITING: &str = "inviting";
+
+/// The label io-smtp names a failed `RCPT TO` with.
+#[cfg(feature = "smtp")]
+const RCPT_TO: &str = "RCPT TO";
 
 /// One pending `submit` row, as read from the queue.
 ///
@@ -529,7 +535,7 @@ impl<'a> SendChannel<'a> {
         if let Link::Smtp(client) = &mut self.link
             && self.lost.is_none()
         {
-            let _ = client.quit();
+            let _ = client.app.smtp_quit(&mut client.session);
         }
     }
 }
@@ -581,18 +587,18 @@ pub fn open_failure(err: &anyhow::Error) -> OpenFailure {
 /// with no scheme takes `smtps://`, the implicit TLS RFC 8314 §3.3 asks for.
 #[cfg(feature = "smtp")]
 pub fn connect_smtp(account: &SmtpAccount) -> Result<SmtpHost> {
-    let session = SmtpSessionOpenOptions {
+    let opts = SmtpSessionOpenOptions {
         starttls: account.starttls,
+        alpn: account.alpn.clone(),
         ..Default::default()
     };
 
     let (client, _capabilities) = SmtpHost::connect(
         &account.server,
+        account.net,
         ehlo_domain(),
-        account.tls.clone(),
-        account.proxy.clone(),
         account.sasl.clone(),
-        session,
+        opts,
     )
     .context("Cannot connect to the SMTP submission server")?;
 
@@ -665,7 +671,11 @@ pub fn deliver(
                 .map_err(SubmitFailure::permanent)?;
 
             let opts = SmtpMessageSendOptions::default();
-            let Err(error) = client.message_send(reverse, forwards, &bytes, opts) else {
+            let session = &mut client.session;
+            let sent = client
+                .app
+                .smtp_message_send(session, reverse, forwards, &bytes, opts);
+            let Err(error) = sent else {
                 return Ok(None);
             };
             let reply = reply_of(&error);
@@ -690,10 +700,7 @@ pub fn deliver(
             let Err(SendMimeFailure { error, unanswered }) = client.send_mime(&bytes) else {
                 return Ok(None);
             };
-            let status = match &error {
-                io_msgraph::v1::client::MsgraphClientError::Send(send) => send.status(),
-                _ => None,
-            };
+            let status = error.status();
             let error = anyhow!(error).context("Graph sendMail error");
             let failure = graph_disposition(status, unanswered).with(error);
             if status.is_none() {
@@ -729,7 +736,7 @@ pub fn deliver(
 #[cfg(feature = "gmail")]
 fn gmail_verdict(failure: &SendRawFailure) -> (Option<u16>, bool) {
     match &failure.error {
-        GmailClientError::Send(GmailSendError::Api(api)) => (Some(api.status), false),
+        GmailSendError::Api(api) => (Some(api.status), false),
         _ => (None, failure.unanswered),
     }
 }
@@ -757,14 +764,10 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
     }
 
     let refused_rcpt = match err {
-        SmtpClientError::Rcpt(SmtpRcptError::Rejected { .. }) => true,
-        SmtpClientError::MessageSend(send) => matches!(
-            aborted(send),
-            SmtpMessageSendError::RcptTo {
-                error: SmtpRcptError::Rejected { .. },
-                ..
-            }
-        ),
+        SmtpClientError::Command(command) => command.command == RCPT_TO,
+        SmtpClientError::MessageSend(send) => {
+            matches!(aborted(send), SmtpMessageSendError::RcptTo { .. })
+        }
         _ => false,
     };
 
@@ -786,25 +789,30 @@ fn aborted(send: &SmtpMessageSendError) -> &SmtpMessageSendError {
 fn reply_of(err: &SmtpClientError) -> Option<(u16, &str)> {
     let send = match err {
         SmtpClientError::MessageSend(send) => aborted(send),
-        SmtpClientError::Mail(SmtpMailError::Rejected { code, message })
-        | SmtpClientError::Rcpt(SmtpRcptError::Rejected { code, message })
-        | SmtpClientError::Data(
+        SmtpClientError::Command(command) => return rejected(command),
+        SmtpClientError::Data(
             SmtpDataError::CommandRejected { code, message }
             | SmtpDataError::BodyRejected { code, message },
         ) => return Some((*code, message)),
         _ => return None,
     };
     match send {
-        SmtpMessageSendError::MailFrom(SmtpMailError::Rejected { code, message })
-        | SmtpMessageSendError::RcptTo {
-            error: SmtpRcptError::Rejected { code, message },
-            ..
-        }
-        | SmtpMessageSendError::Data(
+        SmtpMessageSendError::MailFrom(command)
+        | SmtpMessageSendError::RcptTo { error: command, .. } => rejected(command),
+        SmtpMessageSendError::Data(
             SmtpDataError::CommandRejected { code, message }
             | SmtpDataError::BodyRejected { code, message },
         ) => Some((*code, message)),
         _ => None,
+    }
+}
+
+/// The reply code and text of a command the server rejected.
+#[cfg(feature = "smtp")]
+fn rejected(err: &SmtpCommandError) -> Option<(u16, &str)> {
+    match &err.failure {
+        SmtpCommandFailure::Rejected { code, message } => Some((*code, message)),
+        SmtpCommandFailure::Send(_) => None,
     }
 }
 
@@ -939,7 +947,7 @@ mod dispositions {
         use io_gmail::v1::send::GmailApiError;
         use io_http::coroutine::HttpSendError;
 
-        let send = |err| GmailClientError::Send(GmailSendError::Send(err));
+        let send = |err| GmailSendError::Send(err);
         let api = GmailApiError {
             status: 500,
             ..Default::default()
@@ -957,12 +965,7 @@ mod dispositions {
                 None,
                 true,
             ),
-            (
-                GmailClientError::Send(GmailSendError::Api(Box::new(api))),
-                false,
-                Some(500),
-                false,
-            ),
+            (GmailSendError::Api(Box::new(api)), false, Some(500), false),
         ];
         for (error, unanswered, status, taken) in cases {
             let failure = SendRawFailure { error, unanswered };
@@ -1463,7 +1466,8 @@ mod tests {
         let forwards = vec![SmtpForwardPath(smtp_mailbox("b@y.org").unwrap())];
         let opts = SmtpMessageSendOptions::default();
         let err = client
-            .message_send(reverse, forwards, b"body", opts)
+            .app
+            .smtp_message_send(&mut client.session, reverse, forwards, b"body", opts)
             .expect_err("the connection is closed");
 
         super::handed_over(&err)

@@ -22,7 +22,6 @@ use io_pimdir::{
     },
 };
 use jiff::{Timestamp, ToSpan, tz::TimeZone};
-use pimalaya_stream::tls::Tls;
 use secrecy::SecretString;
 use serde_json::json;
 
@@ -99,10 +98,10 @@ fn context(client: GraphClient) -> SourceCtx {
             kind: GraphKind::Calendar,
             token: SecretString::from(String::from("token")),
             user_id: String::from("me"),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             sizes: SizeHints::default(),
             clips: SeriesClips::default(),
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,

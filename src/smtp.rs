@@ -1,36 +1,27 @@
 //! # SMTP host
 //!
-//! The io-free host neverest runs io-smtp's coroutines on for the send
-//! channel and `check`: pimalaya-stream's [`NetHost`], the handle of the
-//! session's stream and the buffer its replies are read in.
+//! The connection neverest runs io-smtp's commands on for the send channel
+//! and `check`: an [`App`] over the channel's view and the [`SmtpSession`]
+//! the open gave.
 //!
-//! It implements io-smtp's [`SmtpClient`]. SMTP has no tags: once a command
-//! failed mid-reply, a late reply would answer the next one, so the host
-//! refuses every command after such a failure.
+//! SMTP has no tags: once a command failed mid-reply, a late reply would
+//! answer the next one, so the session refuses every command after such a
+//! failure.
 
-use std::{borrow::Cow, fmt, pin::pin, time::Duration};
+use std::{borrow::Cow, fmt};
 
-use io_free::{
-    buffer::ReadBuffer,
-    io::Io,
-    net::Handle,
-    pump::{Pump, PumpState},
-};
+use io_free::buffer::ReadBuffers;
+use io_free_hosts::net::view::NetView;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
-    client::{SmtpClient, SmtpClientError},
-    coroutine::{Smtp, SmtpYield},
-    rfc5321::SmtpEhloDomain,
+    client::{SmtpRun, SmtpSession, error::SmtpClientError},
+    rfc5321::ehlo_domain::SmtpEhloDomain,
     send::SMTP_MAX_REPLY_LEN,
-    session::{SmtpSessionOpenOptions, SmtpSessionTransport, smtp_session_open},
+    session::{SmtpSessionOpenOptions, transport::SmtpSessionTransport},
 };
-use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 use url::Url;
 
-use crate::{
-    net::{NET_TIMEOUT, net_host},
-    sasl::with_client_nonce,
-};
+use crate::{app::App, sasl::with_client_nonce};
 
 /// The size the read buffer starts at, in octets.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
@@ -39,104 +30,42 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// io-smtp's bound with bytes of the next one behind it.
 const READ_BUFFER_LIMIT: usize = 2 * SMTP_MAX_REPLY_LEN;
 
-/// One SMTP session over neverest's own host.
+/// One SMTP session over its own catalogue.
 pub struct SmtpHost {
-    net: NetHost,
-    buffer: ReadBuffer,
-    handle: Handle,
-    /// Whether a command lost the connection, refusing every later one.
-    lost: bool,
+    /// The catalogue the commands run on.
+    pub app: App<'static>,
+    /// The session the commands run on.
+    pub session: SmtpSession,
 }
 
 impl SmtpHost {
-    /// Connects to `server`, greets it as `domain` and opens the session,
-    /// returning the host beside the capability lines of the last EHLO.
+    /// Connects to `server` as `view` says, greets it as `domain` and opens
+    /// the session, beside the capability lines of the last EHLO.
     ///
-    /// The session offers the ALPN protocols of `tls`. The connect, the TLS
-    /// handshake, each read and each write wait [`NET_TIMEOUT`] at most.
+    /// The session offers the ALPN protocols of `opts`.
     pub fn connect(
         server: &Url,
+        view: &'static NetView,
         domain: SmtpEhloDomain<'_>,
-        tls: Tls,
-        proxy: Proxy,
         sasl: Option<Sasl>,
-        session: SmtpSessionOpenOptions,
+        opts: SmtpSessionOpenOptions,
     ) -> Result<(Self, Vec<Cow<'static, str>>), SmtpClientError> {
-        let timeout = Some(NET_TIMEOUT);
-        Self::connect_with(server, domain, tls, proxy, sasl, session, timeout)
-    }
-
-    /// Connects as [`SmtpHost::connect`] does, every connect, handshake,
-    /// read and write waiting `timeout` at most.
-    pub(crate) fn connect_with(
-        server: &Url,
-        domain: SmtpEhloDomain<'_>,
-        tls: Tls,
-        proxy: Proxy,
-        sasl: Option<Sasl>,
-        mut session: SmtpSessionOpenOptions,
-        timeout: Option<Duration>,
-    ) -> Result<(Self, Vec<Cow<'static, str>>), SmtpClientError> {
-        session.alpn = tls.rustls.alpn.clone();
-
         let transport = SmtpSessionTransport::from_url(server)?;
-
-        let mut host = Self {
-            net: net_host(tls, proxy, timeout),
-            buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
-            handle: Handle(0),
-            lost: false,
-        };
-
         let sasl = sasl.map(with_client_nonce);
-        let open = smtp_session_open(Io::<Smtp>::new(), &transport, &domain, sasl, &session);
-        let (handle, data) = host.run(open)?;
-        host.handle = handle;
 
-        Ok((host, data.capabilities))
+        let mut app = App::new(view);
+        app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
+
+        let (session, data) = app.smtp_session_open(&transport, domain, sasl, &opts)?;
+        Ok((Self { app, session }, data.capabilities))
     }
 }
 
 impl fmt::Debug for SmtpHost {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SmtpHost")
-            .field("handle", &self.handle)
-            .field("lost", &self.lost)
+            .field("session", &self.session)
             .finish_non_exhaustive()
-    }
-}
-
-impl SmtpClient for SmtpHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, SmtpClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        SmtpClientError: From<E>,
-    {
-        if self.lost {
-            return Err(SmtpClientError::ConnectionLost);
-        }
-
-        let coroutine = pin!(coroutine);
-        let mut pump = Pump::<Smtp, _, _>::new(coroutine, &mut self.buffer);
-
-        let output = loop {
-            match pump.resume() {
-                PumpState::Yielded { request, answer } => match request {
-                    SmtpYield::Net(ask) => self.net.answer(ask, answer),
-                },
-                PumpState::Complete(output) => break output,
-            }
-        };
-
-        let output = output.map_err(SmtpClientError::from);
-        self.lost = output
-            .as_ref()
-            .is_err_and(SmtpClientError::is_connection_lost);
-        output
-    }
-
-    fn handle(&self) -> Handle {
-        self.handle
     }
 }
 
@@ -150,39 +79,48 @@ mod tests {
         time::Duration,
     };
 
+    use io_free_hosts::net::{proxy::NetProxy, view::NetProfileView};
     use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
     use io_smtp::{
-        client::{SmtpClient, SmtpClientError},
+        client::{SmtpRun, error::SmtpClientError},
         message::SmtpMessageSendOptions,
-        rfc5321::{SmtpForwardPath, SmtpMailbox, SmtpReversePath},
+        rfc5321::{
+            mailbox::SmtpMailbox,
+            path::{SmtpForwardPath, SmtpReversePath},
+        },
         session::SmtpSessionOpenOptions,
     };
-    use pimalaya_stream::{proxy::Proxy, tls::Tls};
     use secrecy::SecretString;
     use url::Url;
 
-    use crate::smtp::SmtpHost;
+    use crate::{app::net::timed, smtp::SmtpHost};
 
     /// The deadline the tests give the host.
     const DEADLINE: Duration = Duration::from_millis(200);
 
-    /// Connects to `server` without authenticating, every connect,
-    /// handshake, read and write waiting [`DEADLINE`] at most.
-    fn connect(server: &str) -> Result<SmtpHost, SmtpClientError> {
+    /// Connects to `server` with `sasl`, every connect, handshake, read and
+    /// write waiting [`DEADLINE`] at most.
+    fn open(server: &str, sasl: Option<Sasl>) -> Result<SmtpHost, SmtpClientError> {
         let server = Url::parse(server).unwrap();
-        let session = SmtpSessionOpenOptions::default();
+        let profile = NetProfileView {
+            proxy: NetProxy::None,
+            ..Default::default()
+        };
+        let view = timed(profile, DEADLINE, DEADLINE);
         let domain = Ipv4Addr::LOCALHOST.into();
-        let deadline = Some(DEADLINE);
-        let opened = SmtpHost::connect_with(
-            &server,
-            domain,
-            Tls::default(),
-            Proxy::None,
-            None,
-            session,
-            deadline,
-        );
-        opened.map(|(host, _)| host)
+        let opts = SmtpSessionOpenOptions::default();
+
+        SmtpHost::connect(&server, view, domain, sasl, opts).map(|(host, _)| host)
+    }
+
+    /// Connects to `server` without authenticating.
+    fn connect(server: &str) -> Result<SmtpHost, SmtpClientError> {
+        open(server, None)
+    }
+
+    /// Sends `NOOP` on the host's session.
+    fn noop(host: &mut SmtpHost) -> Result<(), SmtpClientError> {
+        host.app.smtp_noop(&mut host.session)
     }
 
     /// Accepts one connection, greets it and answers its EHLO, then hands
@@ -266,13 +204,14 @@ mod tests {
             let from = SmtpMailbox::try_from("a@x.org").unwrap();
             let to = SmtpMailbox::try_from("b@y.org").unwrap();
             let message = vec![b'x'; 64 << 20];
-            let sent = host.message_send(
+            let sent = host.app.smtp_message_send(
+                &mut host.session,
                 SmtpReversePath::SmtpMailbox(from),
                 vec![SmtpForwardPath(to)],
                 &message,
                 SmtpMessageSendOptions::default(),
             );
-            (sent.map(|_| ()), host.noop())
+            (sent.map(|_| ()), noop(&mut host))
         });
         let (sent, next) = res.expect("data still written 10 s after a 200 ms deadline");
 
@@ -303,14 +242,14 @@ mod tests {
         });
 
         let mut host = connect(&format!("smtp://127.0.0.1:{port}")).unwrap();
-        let res = within(move || (host.noop(), host));
-        let (noop, mut host) = res.expect("NOOP still read 10 s after a 200 ms deadline");
-        assert!(noop.unwrap_err().is_connection_lost());
+        let res = within(move || (noop(&mut host), host));
+        let (lost, mut host) = res.expect("NOOP still read 10 s after a 200 ms deadline");
+        assert!(lost.unwrap_err().is_connection_lost());
 
         late.send(()).unwrap();
         thread::sleep(Duration::from_millis(100));
 
-        let again = host.noop();
+        let again = noop(&mut host);
         assert!(
             matches!(again, Err(SmtpClientError::ConnectionLost)),
             "{again:?}"
@@ -353,17 +292,7 @@ mod tests {
             let _ = tx.send((read > 0).then_some(line));
         });
 
-        let server = Url::parse(&format!("smtp://127.0.0.1:{port}")).unwrap();
-        let session = SmtpSessionOpenOptions::default();
-        let opened = SmtpHost::connect_with(
-            &server,
-            Ipv4Addr::LOCALHOST.into(),
-            Tls::default(),
-            Proxy::None,
-            Some(scram()),
-            session,
-            Some(DEADLINE),
-        );
+        let opened = open(&format!("smtp://127.0.0.1:{port}"), Some(scram()));
         drop(opened);
         rx.recv_timeout(Duration::from_secs(10)).unwrap()
     }

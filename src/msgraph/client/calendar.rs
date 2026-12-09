@@ -29,7 +29,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use io_msgraph::v1::{
-    client::MsgraphClient as _,
+    client::MsgraphRun,
     field::MsgraphField,
     rest::users::{
         calendars::list::MsgraphCalendarListParams,
@@ -92,7 +92,7 @@ impl GraphClient {
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.calendar_list(&params))
+            .op(|graph| graph.app.msgraph_calendar_list(&mut graph.session, &params))
             .context("List calendars error")?;
 
         let mut collections = Vec::new();
@@ -145,7 +145,11 @@ impl GraphClient {
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.event_list(Some(calendar), &params))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_list(&mut graph.session, Some(calendar), &params)
+            })
             .with_context(|| format!("List events of {calendar} error"))?;
 
         let mut events = Vec::new();
@@ -156,7 +160,11 @@ impl GraphClient {
                 break;
             };
             page = self
-                .op(|graph| graph.event_list_from_link(&next))
+                .op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_list_from_link(&mut graph.session, &next)
+                })
                 .with_context(|| format!("Page events of {calendar} error"))?;
         }
 
@@ -175,7 +183,8 @@ impl GraphClient {
     /// expanded.
     fn event(&mut self, id: &str) -> Result<MsgraphEvent> {
         self.op(|graph| {
-            graph.event_get(
+            graph.app.msgraph_event_get(
+                &mut graph.session,
                 id,
                 Some(MSGRAPH_EVENT_ICAL_SELECT),
                 Some(MSGRAPH_EVENT_STASH_EXPAND),
@@ -214,7 +223,15 @@ impl GraphClient {
         let mut exceptions = Vec::new();
         for (start, end) in windows {
             let mut page = self
-                .op(|graph| graph.event_instance_list(id, &start, &end, &params))
+                .op(|graph| {
+                    graph.app.msgraph_event_instance_list(
+                        &mut graph.session,
+                        id,
+                        &start,
+                        &end,
+                        &params,
+                    )
+                })
                 .with_context(|| format!("List instances of {id} error"))?;
 
             loop {
@@ -228,7 +245,11 @@ impl GraphClient {
                     break;
                 };
                 page = self
-                    .op(|graph| graph.event_list_from_link(&next))
+                    .op(|graph| {
+                        graph
+                            .app
+                            .msgraph_event_list_from_link(&mut graph.session, &next)
+                    })
                     .with_context(|| format!("Page instances of {id} error"))?;
             }
         }
@@ -311,12 +332,20 @@ impl GraphClient {
         let uid = event.stashed_uid();
 
         let created = self
-            .create(|graph| graph.event_create(Some(calendar), &event))
+            .create(|graph| {
+                graph
+                    .app
+                    .msgraph_event_create(&mut graph.session, Some(calendar), &event)
+            })
             .with_context(|| format!("Create event in {calendar} error"))?;
         let stored = self.event(&created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            if let Err(err) = self.op(|graph| graph.event_delete(&created.id)) {
+            if let Err(err) = self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_delete(&mut graph.session, &created.id)
+            }) {
                 warn!(
                     "cannot delete event {} that lost its UID: {err}",
                     created.id
@@ -331,7 +360,11 @@ impl GraphClient {
         let mut revision = stored.change_key.clone();
         if !occurrences.is_empty() {
             if let Err(err) = self.write_occurrences(&stored, &occurrences, &[]) {
-                if let Err(undo) = self.op(|graph| graph.event_delete(&stored.id)) {
+                if let Err(undo) = self.op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_delete(&mut graph.session, &stored.id)
+                }) {
                     warn!("cannot delete series {} again: {undo}", stored.id);
                 }
                 return Err(err.context(format!(
@@ -343,7 +376,11 @@ impl GraphClient {
                 && !attendees.is_empty()
                 && let Err(err) = self.invite(&stored.id, attendees)
             {
-                if let Err(undo) = self.op(|graph| graph.event_delete(&stored.id)) {
+                if let Err(undo) = self.op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_delete(&mut graph.session, &stored.id)
+                }) {
                     warn!("cannot delete series {} again: {undo}", stored.id);
                 }
                 return Err(err.context(format!(
@@ -383,7 +420,11 @@ impl GraphClient {
         let patch = MsgraphEvent::update_from_ical(&ical, base.as_bytes())?;
 
         let updated = self
-            .op(|graph| graph.event_update(id, &patch))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_update(&mut graph.session, id, &patch)
+            })
             .with_context(|| format!("Update event {id} error"))?;
 
         let mut revision = updated.change_key;
@@ -407,8 +448,12 @@ impl GraphClient {
             attendees: MsgraphField::Set(attendees),
             ..Default::default()
         };
-        self.op(|graph| graph.event_update(id, &patch))
-            .with_context(|| format!("Invite the attendees of series {id} error"))?;
+        self.op(|graph| {
+            graph
+                .app
+                .msgraph_event_update(&mut graph.session, id, &patch)
+        })
+        .with_context(|| format!("Invite the attendees of series {id} error"))?;
         Ok(())
     }
 
@@ -457,8 +502,12 @@ impl GraphClient {
             let Some(patch) = instance_patch(&instance, &occurrence.document, series)? else {
                 continue;
             };
-            self.op(|graph| graph.event_update(&instance.id, &patch))
-                .with_context(|| format!("Override occurrence {recurrence_id} of {id} error"))?;
+            self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_update(&mut graph.session, &instance.id, &patch)
+            })
+            .with_context(|| format!("Override occurrence {recurrence_id} of {id} error"))?;
         }
 
         Ok(())
@@ -472,7 +521,7 @@ impl GraphClient {
         instance: &str,
         recurrence_id: &OccurrenceId,
     ) -> Result<()> {
-        match self.op(|graph| graph.event_delete(instance)) {
+        match self.op(|graph| graph.app.msgraph_event_delete(&mut graph.session, instance)) {
             Err(err) if is_not_found(&err) => Ok(()),
             deleted => {
                 deleted
@@ -530,7 +579,11 @@ impl GraphClient {
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.event_instance_list(id, &start, &end, &params))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_instance_list(&mut graph.session, id, &start, &end, &params)
+            })
             .with_context(|| format!("List instances of {id} error"))?;
 
         loop {
@@ -551,7 +604,11 @@ impl GraphClient {
                 return Ok(None);
             };
             page = self
-                .op(|graph| graph.event_list_from_link(&next))
+                .op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_list_from_link(&mut graph.session, &next)
+                })
                 .with_context(|| format!("Page instances of {id} error"))?;
         }
     }
@@ -593,14 +650,14 @@ impl GraphClient {
 
     /// Posts one of an event's actions, which answer 202 with no body.
     fn event_action(&mut self, id: &str, verb: &str, body: &serde_json::Value) -> Result<()> {
-        let user = user_path(&self.host.context.user_id)?;
+        let user = user_path(&self.host.session.user_id)?;
         let path = format!("{user}/events/{id}/{verb}");
         let url = Url::parse(MSGRAPH_API_BASE)
             .and_then(|base| base.join(&path))
             .context("Cannot build the event action URL")?;
 
         self.create(|graph| {
-            let request = MsgraphRequest::post_json(graph.http_auth(), url.clone(), body)?;
+            let request = MsgraphRequest::post_json(&graph.session.http_auth, url.clone(), body)?;
             graph.raw::<MsgraphNoResponse>(request)
         })?;
         Ok(())
@@ -624,7 +681,7 @@ impl GraphClient {
             check_revision(id, &current, if_match)?;
         }
 
-        self.op(|graph| graph.event_delete(id))
+        self.op(|graph| graph.app.msgraph_event_delete(&mut graph.session, id))
             .with_context(|| format!("Delete event {id} error"))?;
         Ok(())
     }

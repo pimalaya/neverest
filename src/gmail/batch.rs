@@ -366,14 +366,17 @@ pub fn read_all<B: Batcher>(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
+    use io_free::run::Run;
     use io_gmail::v1::{
-        batch::GmailBatchRequest, client::GmailClient as _, rest::messages::encode_raw,
+        batch::{GmailBatchRequest, gmail_batch},
+        rest::messages::encode_raw,
     };
 
     use super::*;
     use crate::{
         error::{ErrorCode, Failure},
         gmail::client::scripted::host,
+        http::HttpHost,
         scripted::Server,
     };
 
@@ -478,7 +481,13 @@ mod tests {
             .collect::<Result<_, _>>()
             .unwrap();
         let mut gmail = host(Server::replying([batch_answer(parts)]));
-        gmail.batch(&requests).unwrap()
+        let HttpHost { app, session } = &mut gmail;
+        let answers = app.run(|io| {
+            session.run(io, async |http, auth, _| {
+                gmail_batch(http, auth, &requests).await
+            })
+        });
+        answers.unwrap()
     }
 
     /// An id with no part in the answer (e5) is busy.

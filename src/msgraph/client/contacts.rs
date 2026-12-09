@@ -20,7 +20,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use io_msgraph::v1::{
-    client::MsgraphClient as _,
+    client::MsgraphRun,
     rest::users::{
         contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
         contacts::{
@@ -81,10 +81,20 @@ impl GraphClient {
                 };
                 let page = match &parent {
                     None => self
-                        .op(|client| client.contact_folder_list(&params))
+                        .op(|client| {
+                            client
+                                .app
+                                .msgraph_contact_folder_list(&mut client.session, &params)
+                        })
                         .context("List contact folders error")?,
                     Some(id) => self
-                        .op(|client| client.contact_child_folder_list(id, &params))
+                        .op(|client| {
+                            client.app.msgraph_contact_child_folder_list(
+                                &mut client.session,
+                                id,
+                                &params,
+                            )
+                        })
                         .with_context(|| format!("List child folders of {id} error"))?,
                 };
 
@@ -156,7 +166,8 @@ impl GraphClient {
         let fresh_round = |client: &mut Self| {
             client
                 .op(|graph| {
-                    graph.contact_delta_with_page_size(
+                    graph.app.msgraph_contact_delta_with_page_size(
+                        &mut graph.session,
                         folder.as_deref(),
                         Some(DELTA_SELECT),
                         Some(CONTACTS_PAGE_SIZE),
@@ -169,7 +180,11 @@ impl GraphClient {
         let mut page = match link {
             None => fresh_round(self)?,
             Some(link) => match self.op(|graph| {
-                graph.contact_delta_from_link_with_page_size(&link, Some(CONTACTS_PAGE_SIZE))
+                graph.app.msgraph_contact_delta_from_link_with_page_size(
+                    &mut graph.session,
+                    &link,
+                    Some(CONTACTS_PAGE_SIZE),
+                )
             }) {
                 Ok(page) => page,
                 Err(err) if is_expired_link(&err) => {
@@ -204,7 +219,11 @@ impl GraphClient {
             })?;
             page = self
                 .op(|graph| {
-                    graph.contact_delta_from_link_with_page_size(&next, Some(CONTACTS_PAGE_SIZE))
+                    graph.app.msgraph_contact_delta_from_link_with_page_size(
+                        &mut graph.session,
+                        &next,
+                        Some(CONTACTS_PAGE_SIZE),
+                    )
                 })
                 .with_context(|| format!("Page contacts delta of {collection} error"))?;
         }
@@ -212,8 +231,14 @@ impl GraphClient {
 
     /// Reads one contact with its stash, the only read a projection trusts.
     fn contact(&mut self, id: &str) -> Result<MsgraphContact> {
-        self.op(|graph| graph.contact_get(id, Some(MSGRAPH_CONTACT_STASH_EXPAND)))
-            .with_context(|| format!("Get contact {id} error"))
+        self.op(|graph| {
+            graph.app.msgraph_contact_get(
+                &mut graph.session,
+                id,
+                Some(MSGRAPH_CONTACT_STASH_EXPAND),
+            )
+        })
+        .with_context(|| format!("Get contact {id} error"))
     }
 
     /// Streams the vCards of an id set, one read per contact.
@@ -273,12 +298,20 @@ impl GraphClient {
         let uid = contact.stashed_uid();
 
         let created = self
-            .create(|graph| graph.contact_create(folder(collection), &contact))
+            .create(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_create(&mut graph.session, folder(collection), &contact)
+            })
             .with_context(|| format!("Create contact in {collection} error"))?;
         let stored = self.contact(&created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            if let Err(err) = self.op(|graph| graph.contact_delete(&created.id)) {
+            if let Err(err) = self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_delete(&mut graph.session, &created.id)
+            }) {
                 warn!(
                     "cannot delete contact {} that lost its UID: {err}",
                     created.id
@@ -310,7 +343,11 @@ impl GraphClient {
 
         let patch = MsgraphContact::update_from_vcard(&vcard, &current.to_vcard())?;
         let updated = self
-            .op(|graph| graph.contact_update(id, &patch))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_update(&mut graph.session, id, &patch)
+            })
             .with_context(|| format!("Update contact {id} error"))?;
 
         Ok(updated.change_key)
@@ -334,7 +371,7 @@ impl GraphClient {
             check_revision(id, &current, if_match)?;
         }
 
-        self.op(|graph| graph.contact_delete(id))
+        self.op(|graph| graph.app.msgraph_contact_delete(&mut graph.session, id))
             .with_context(|| format!("Delete contact {id} error"))?;
         Ok(())
     }

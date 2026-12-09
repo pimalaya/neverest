@@ -6,7 +6,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use pimalaya_config::toml::opt_shell_expanded_path;
+use pimalaya_config::shell::expanded_opt;
 use serde::{Deserialize, Serialize};
 
 /// The local pimdir store an account syncs through, the cache a frontend
@@ -22,7 +22,7 @@ pub struct StoreConfig {
     /// Defaults to `neverest/` under the platform's state location (XDG,
     /// Application Support, `%LOCALAPPDATA%`), shared by every account
     /// naming no root; accounts naming one root share that store.
-    #[serde(default, deserialize_with = "opt_shell_expanded_path")]
+    #[serde(default, deserialize_with = "expanded_opt")]
     pub root: Option<PathBuf>,
     /// How long a retained item survives: `store.purge-after = "90d"`, or an
     /// integer of seconds.

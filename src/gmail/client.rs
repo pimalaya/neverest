@@ -29,9 +29,7 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    future::Future,
     io::{Read, Write},
-    pin::pin,
     sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -39,9 +37,10 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
+use io_free::run::Run;
 use io_gmail::v1::{
-    batch::{GmailBatchRequest, GmailBatchResponse},
-    client::{GmailClient as GmailClientMethods, GmailClientError},
+    batch::{GmailBatchRequest, GmailBatchResponse, gmail_batch},
+    client::{GmailRun as _, GmailSession},
     rest::{
         history::{GmailHistory, GmailHistoryType, list::GmailHistoryListParams},
         labels::{GmailLabel, GmailLabelType},
@@ -62,8 +61,7 @@ use io_pimdir::{
 };
 use log::{debug, trace, warn};
 use pimalaya_cli::error::CodedError;
-
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::ExposeSecret;
 use url::Url;
 
 use super::{
@@ -78,7 +76,7 @@ use crate::{
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::{Flag, FlagOp, IanaFlag},
-    http::{HttpHost, READ_TIMEOUT},
+    http::HttpHost,
     sync::invitation::Refusal,
     throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send, rfc3339},
 };
@@ -157,40 +155,13 @@ mod units {
 
 /// neverest's HTTP host serving Gmail, the API and the batch endpoint on
 /// one connection per origin.
-pub type GmailHost = HttpHost<GmailContext>;
-
-/// What io-gmail's client trait reads off the host.
-pub struct GmailContext {
-    /// The `Authorization` value every request carries.
-    http_auth: SecretString,
-    /// The owner of the mailbox, `me` or an address.
-    user_id: String,
-}
-
-impl GmailClientMethods for GmailHost {
-    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, GmailClientError>
-    where
-        F: Future<Output = Result<T, E>>,
-        GmailClientError: From<E>,
-    {
-        let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
-    }
-
-    fn http_auth(&self) -> &SecretString {
-        &self.context.http_auth
-    }
-
-    fn user_id(&self) -> &str {
-        &self.context.user_id
-    }
-}
+pub type GmailHost = HttpHost<GmailSession>;
 
 /// A `messages.send` that failed.
 #[derive(Debug)]
 pub struct SendRawFailure {
     /// The client error, its status read off it.
-    pub error: GmailClientError,
+    pub error: GmailSendError,
     /// Whether the request went whole and no answer was read whole.
     ///
     /// The message may have been taken. A status or a redirect is an answer;
@@ -223,12 +194,10 @@ impl GmailClient {
     /// A connection to the API is opened and closed here, so a server out
     /// of reach fails before the sync starts.
     pub fn connect(account: &GmailAccount, throttle: Arc<Throttle>) -> Result<Self> {
-        let context = GmailContext {
-            http_auth: format!("Bearer {}", account.token.expose_secret()).into(),
-            user_id: account.user_id.clone(),
-        };
-        let (tls, proxy) = (account.tls.clone(), account.proxy.clone());
-        let mut host = HttpHost::new(tls, proxy, READ_TIMEOUT, context);
+        let http_auth = format!("Bearer {}", account.token.expose_secret()).into();
+        let mut session = GmailSession::new(http_auth);
+        session.user_id = account.user_id.clone();
+        let mut host = HttpHost::new(account.net, account.alpn.clone(), session);
         let base = Url::parse(GMAIL_API_BASE).context("Cannot parse the Gmail API base")?;
         host.reach(&base).context("Cannot connect to Gmail")?;
 
@@ -250,8 +219,8 @@ impl GmailClient {
     fn op<T>(
         &mut self,
         units: u32,
-        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
-    ) -> Result<T, GmailClientError> {
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailSendError>,
+    ) -> Result<T, GmailSendError> {
         self.send(Request::Idempotent, units, run)
     }
 
@@ -262,8 +231,8 @@ impl GmailClient {
     fn create<T>(
         &mut self,
         units: u32,
-        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
-    ) -> Result<T, GmailClientError> {
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailSendError>,
+    ) -> Result<T, GmailSendError> {
         self.send(Request::Create, units, run)
     }
 
@@ -272,8 +241,8 @@ impl GmailClient {
         &mut self,
         request: Request,
         units: u32,
-        run: impl FnMut(&mut GmailHost) -> Result<T, GmailClientError>,
-    ) -> Result<T, GmailClientError> {
+        run: impl FnMut(&mut GmailHost) -> Result<T, GmailSendError>,
+    ) -> Result<T, GmailSendError> {
         let throttle = Arc::clone(&self.throttle);
         google_send(&mut self.host, &throttle, request, units, run)
     }
@@ -312,7 +281,9 @@ impl GmailClient {
         for label in labels {
             let (total, unread) = if with_counts {
                 let label = self
-                    .op(units::LABEL_GET, |client| client.label_get(&label.id))
+                    .op(units::LABEL_GET, |client| {
+                        client.app.gmail_label_get(&mut client.session, &label.id)
+                    })
                     .with_context(|| format!("Get label {} error", label.name))?;
                 (label.messages_total, label.messages_unread)
             } else {
@@ -346,7 +317,9 @@ impl GmailClient {
     /// Lists the labels synced as collections, refreshing the name map.
     fn list_labels(&mut self) -> Result<Vec<GmailLabel>> {
         let labels: Vec<GmailLabel> = self
-            .op(units::LABELS_LIST, |client| client.label_list())
+            .op(units::LABELS_LIST, |client| {
+                client.app.gmail_label_list(&mut client.session)
+            })
             .context("List labels error")?
             .labels
             .into_iter()
@@ -389,7 +362,9 @@ impl GmailClient {
         }
 
         let created = self
-            .create(units::LABEL_CREATE, |client| client.label_create(&label))
+            .create(units::LABEL_CREATE, |client| {
+                client.app.gmail_label_create(&mut client.session, &label)
+            })
             .with_context(|| format!("Create label {} error", label.name))?;
         let name = created.name.clone();
         self.labels.insert(created.name, created.id);
@@ -407,7 +382,9 @@ impl GmailClient {
             ..Default::default()
         };
         let label = self
-            .create(units::LABEL_CREATE, |client| client.label_create(&label))
+            .create(units::LABEL_CREATE, |client| {
+                client.app.gmail_label_create(&mut client.session, &label)
+            })
             .with_context(|| format!("Create label {name} error"))?;
 
         self.labels.insert(label.name, label.id);
@@ -422,8 +399,10 @@ impl GmailClient {
         }
 
         let id = self.label_id(name)?;
-        self.op(units::LABEL_DELETE, |client| client.label_delete(&id))
-            .with_context(|| format!("Delete label {name} error"))?;
+        self.op(units::LABEL_DELETE, |client| {
+            client.app.gmail_label_delete(&mut client.session, &id)
+        })
+        .with_context(|| format!("Delete label {name} error"))?;
 
         self.labels.retain(|_, label| *label != id);
         Ok(())
@@ -482,8 +461,10 @@ impl GmailClient {
                 name: new.clone(),
                 ..Default::default()
             };
-            self.op(units::LABEL_PATCH, |client| client.label_patch(&patch))
-                .with_context(|| format!("Rename label {old} to {new} error"))?;
+            self.op(units::LABEL_PATCH, |client| {
+                client.app.gmail_label_patch(&mut client.session, &patch)
+            })
+            .with_context(|| format!("Rename label {old} to {new} error"))?;
             self.labels.remove(&old);
             self.labels.insert(new, patch.id);
         }
@@ -521,8 +502,10 @@ impl GmailClient {
             ))));
         }
 
-        self.op(units::LABEL_DELETE, |client| client.label_delete(&id))
-            .with_context(|| format!("Delete label {label} error"))?;
+        self.op(units::LABEL_DELETE, |client| {
+            client.app.gmail_label_delete(&mut client.session, &id)
+        })
+        .with_context(|| format!("Delete label {label} error"))?;
         self.labels.retain(|_, held| *held != id);
         Ok(())
     }
@@ -635,11 +618,13 @@ impl GmailClient {
 
         let checkpoint = match token.is_none() && !band {
             true => Some(
-                self.op(units::PROFILE_GET, |client| client.profile_get())
-                    .context("Get Gmail profile error")?
-                    .history_id
-                    .context("Gmail profile carries no history id")?
-                    .into_bytes(),
+                self.op(units::PROFILE_GET, |client| {
+                    client.app.gmail_profile_get(&mut client.session)
+                })
+                .context("Get Gmail profile error")?
+                .history_id
+                .context("Gmail profile carries no history id")?
+                .into_bytes(),
             ),
             false => None,
         };
@@ -653,7 +638,9 @@ impl GmailClient {
             page_token: token.as_deref(),
             include_spam_trash: label == SPAM || label == TRASH,
         };
-        let page = match self.op(units::MESSAGES_LIST, |client| client.message_list(&params)) {
+        let page = match self.op(units::MESSAGES_LIST, |client| {
+            client.app.gmail_message_list(&mut client.session, &params)
+        }) {
             Ok(page) => page,
             Err(err) if token.is_some() && is_bad_request(&err) => {
                 warn!("gmail page token of {collection} refused, restarting the round");
@@ -834,7 +821,9 @@ impl GmailClient {
                 include_spam_trash: label == SPAM || label == TRASH,
             };
             let page = self
-                .op(units::MESSAGES_LIST, |client| client.message_list(&params))
+                .op(units::MESSAGES_LIST, |client| {
+                    client.app.gmail_message_list(&mut client.session, &params)
+                })
                 .with_context(|| format!("List messages of {label_ids:?} error"))?;
 
             ids.extend(page.messages.into_iter().map(|message| message.id));
@@ -855,7 +844,7 @@ impl GmailClient {
         label: Option<&str>,
         start: &str,
         types: &[GmailHistoryType],
-    ) -> Result<(Vec<GmailHistory>, String), GmailClientError> {
+    ) -> Result<(Vec<GmailHistory>, String), GmailSendError> {
         let mut records = Vec::new();
         let mut checkpoint = start.to_owned();
         let mut token: Option<String> = None;
@@ -867,7 +856,9 @@ impl GmailClient {
                 max_results: Some(PAGE_SIZE),
                 page_token: token.as_deref(),
             };
-            let page = self.op(units::HISTORY_LIST, |client| client.history_list(&params))?;
+            let page = self.op(units::HISTORY_LIST, |client| {
+                client.app.gmail_history_list(&mut client.session, &params)
+            })?;
 
             records.extend(page.history);
             if let Some(id) = page.history_id {
@@ -887,7 +878,7 @@ impl GmailClient {
         label: &str,
         start: &str,
         held: &Held<'_>,
-    ) -> Result<Changes, GmailClientError> {
+    ) -> Result<Changes, GmailSendError> {
         let run = Arc::clone(&self.run);
         run.history(
             start,
@@ -940,7 +931,7 @@ impl GmailClient {
                 debug!("read the gmail history since {start}");
                 let at = Instant::now();
                 let (records, next) = self.history(None, &start, DELTA_HISTORY)?;
-                Ok::<_, GmailClientError>(History::new(&start, at, &records, next))
+                Ok::<_, GmailSendError>(History::new(&start, at, &records, next))
             },
             |history| -> Result<Vec<(String, String)>> {
                 let mut quiet = Vec::new();
@@ -1127,7 +1118,9 @@ impl GmailClient {
     /// Fetches the raw RFC 5322 bytes of one message, base64url-decoded.
     fn message_raw(&mut self, id: &str) -> Result<Vec<u8>> {
         let message = match self.op(units::MESSAGE_GET, |client| {
-            client.message_get(id, GmailMessageFormat::Raw, &[])
+            client
+                .app
+                .gmail_message_get(&mut client.session, id, GmailMessageFormat::Raw, &[])
         }) {
             Ok(message) => message,
             Err(err) if is_not_found(&err) => {
@@ -1163,13 +1156,17 @@ impl GmailClient {
             raw: Some(encode_raw(raw)),
             ..Default::default()
         };
-        let error = match self.create(units::MESSAGE_SEND, |client| client.message_send(&message)) {
+        let sent = self.create(units::MESSAGE_SEND, |client| {
+            client.forget();
+            client.app.gmail_message_send(&mut client.session, &message)
+        });
+        let error = match sent {
             Ok(sent) => return Ok(sent.id),
             Err(error) => error,
         };
         let verdict = matches!(
             &error,
-            GmailClientError::Send(GmailSendError::Api(_) | GmailSendError::UnexpectedRedirect(_))
+            GmailSendError::Api(_) | GmailSendError::UnexpectedRedirect(_)
         );
         let unanswered = !verdict && self.host.exchange().written;
         Err(SendRawFailure { error, unanswered })
@@ -1205,7 +1202,9 @@ impl GmailClient {
             .context("Read message to import error")?;
 
         let start = self
-            .op(units::PROFILE_GET, |client| client.profile_get())
+            .op(units::PROFILE_GET, |client| {
+                client.app.gmail_profile_get(&mut client.session)
+            })
             .context("Get Gmail profile error")?
             .history_id
             .context("Gmail profile carries no history id")?;
@@ -1226,13 +1225,20 @@ impl GmailClient {
         };
         let answered = self
             .create(units::MESSAGE_IMPORT, |client| {
-                client.message_import(&message, params)
+                client
+                    .app
+                    .gmail_message_import(&mut client.session, &message, params)
             })
             .with_context(|| format!("Import message into {collection} error"))?
             .id;
 
         match self.op(units::MESSAGE_GET, |client| {
-            client.message_get(&answered, GmailMessageFormat::Minimal, &[])
+            client.app.gmail_message_get(
+                &mut client.session,
+                &answered,
+                GmailMessageFormat::Minimal,
+                &[],
+            )
         }) {
             Ok(_) => {
                 return Ok(WrittenItem {
@@ -1264,7 +1270,12 @@ impl GmailClient {
             for id in history_added(&records) {
                 let message = self
                     .op(units::MESSAGE_GET, |client| {
-                        client.message_get(&id, GmailMessageFormat::Metadata, &["Message-ID"])
+                        client.app.gmail_message_get(
+                            &mut client.session,
+                            &id,
+                            GmailMessageFormat::Metadata,
+                            &["Message-ID"],
+                        )
                     })
                     .with_context(|| format!("Get message {id} metadata error"))?;
                 let stated = message
@@ -1295,7 +1306,9 @@ impl GmailClient {
         let label = self.label_id(collection)?;
 
         if label == TRASH {
-            match self.op(units::MESSAGE_DELETE, |client| client.message_delete(id)) {
+            match self.op(units::MESSAGE_DELETE, |client| {
+                client.app.gmail_message_delete(&mut client.session, id)
+            }) {
                 Ok(_) => {}
                 Err(err) if is_not_found(&err) => debug!("message {id} already gone"),
                 Err(err) => {
@@ -1391,7 +1404,9 @@ impl GmailClient {
         for chunk in ids.chunks(BATCH_SIZE) {
             let owned: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
             let modified = self.op(units::BATCH_MODIFY, |client| {
-                client.message_batch_modify(&owned, add, remove)
+                client
+                    .app
+                    .gmail_message_batch_modify(&mut client.session, &owned, add, remove)
             });
             match modified {
                 Ok(_) => done.extend(owned),
@@ -1414,7 +1429,9 @@ impl GmailClient {
     /// already counts as done.
     fn modify_one(&mut self, id: &str, add: &[String], remove: &[String]) -> Result<bool> {
         match self.op(units::MESSAGE_MODIFY, |client| {
-            client.message_modify(id, add, remove)
+            client
+                .app
+                .gmail_message_modify(&mut client.session, id, add, remove)
         }) {
             Ok(_) => Ok(true),
             Err(err) if is_not_found(&err) => {
@@ -1441,7 +1458,7 @@ impl Batcher for LiveBatcher<'_> {
         ids: &[String],
         read: ReadAs,
     ) -> Result<Vec<GmailBatchResponse<GmailMessage>>> {
-        let user = self.client.host.context.user_id.clone();
+        let user = self.client.host.session.user_id.clone();
         let requests = ids
             .iter()
             .enumerate()
@@ -1457,7 +1474,12 @@ impl Batcher for LiveBatcher<'_> {
         let answers = self
             .client
             .send(Request::Idempotent, units, |client| {
-                client.batch::<GmailMessage>(&requests)
+                let HttpHost { app, session } = client;
+                app.run(|io| {
+                    session.run(io, async |http, auth, _| {
+                        gmail_batch::<_, GmailMessage>(http, auth, &requests).await
+                    })
+                })
             })
             .context("Send Gmail batch error")?;
         drop(pass);
@@ -1475,7 +1497,9 @@ impl Batcher for LiveBatcher<'_> {
 
     fn single(&mut self, id: &str, read: ReadAs) -> Result<Option<GmailMessage>> {
         match self.client.op(units::MESSAGE_GET, |client| {
-            client.message_get(id, read.format(), read.headers())
+            client
+                .app
+                .gmail_message_get(&mut client.session, id, read.format(), read.headers())
         }) {
             Ok(message) => Ok(Some(message)),
             Err(err) if is_not_found(&err) => Ok(None),
@@ -1521,20 +1545,20 @@ struct Changes {
     since: Instant,
 }
 
-impl GoogleError for GmailClientError {
+impl GoogleError for GmailSendError {
     fn answer(&self) -> Option<GoogleAnswer<'_>> {
         match self {
-            Self::Send(GmailSendError::Api(err)) => Some(google_answer(err)),
+            Self::Api(err) => Some(google_answer(err)),
             _ => None,
         }
     }
 
     fn throttled(message: String) -> Self {
-        Self::Send(GmailSendError::Api(Box::new(GmailApiError {
+        Self::Api(Box::new(GmailApiError {
             status: 429,
             message,
             ..Default::default()
-        })))
+        }))
     }
 }
 
@@ -1543,16 +1567,16 @@ impl GoogleError for GmailClientError {
 /// Its status names the request ([`names_the_request`]); a rate limit is told
 /// apart by [`crate::error::refusal`].
 pub(crate) fn refuses(cause: &(dyn std::error::Error + 'static)) -> bool {
-    match cause.downcast_ref::<GmailClientError>() {
-        Some(GmailClientError::Send(GmailSendError::Api(err))) => names_the_request(err.status),
+    match cause.downcast_ref::<GmailSendError>() {
+        Some(GmailSendError::Api(err)) => names_the_request(err.status),
         _ => false,
     }
 }
 
 /// The code of a Gmail refusal in an error chain ([`google_code`]).
 pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<ErrorCode> {
-    match cause.downcast_ref::<GmailClientError>()? {
-        GmailClientError::Send(GmailSendError::Api(err)) => google_code(&google_answer(err)),
+    match cause.downcast_ref::<GmailSendError>()? {
+        GmailSendError::Api(err) => google_code(&google_answer(err)),
         _ => None,
     }
 }
@@ -1628,14 +1652,14 @@ fn settle(
 
 /// Whether a client error is a missing resource (HTTP 404): an expired
 /// history id, or a message that does not exist.
-fn is_not_found(err: &GmailClientError) -> bool {
-    matches!(err, GmailClientError::Send(send) if send.status() == Some(404))
+fn is_not_found(err: &GmailSendError) -> bool {
+    err.status() == Some(404)
 }
 
 /// Whether Gmail refused a request as malformed (HTTP 400), which is how it
 /// answers a page token it no longer takes.
-fn is_bad_request(err: &GmailClientError) -> bool {
-    matches!(err, GmailClientError::Send(send) if send.status() == Some(400))
+fn is_bad_request(err: &GmailSendError) -> bool {
+    err.status() == Some(400)
 }
 
 /// The flag-like labels of a label's messages, as id sets.
@@ -1869,6 +1893,8 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<String> {
 /// driver's.
 #[cfg(test)]
 pub(crate) mod scripted {
+    use secrecy::SecretString;
+
     use super::*;
     use crate::scripted::Server;
 
@@ -1892,10 +1918,7 @@ pub(crate) mod scripted {
 
     /// A Gmail host over the scripted `server`, for the mailbox `me`.
     pub(crate) fn host(server: Server) -> GmailHost {
-        let context = GmailContext {
-            http_auth: SecretString::from("Bearer token"),
-            user_id: String::from("me"),
-        };
+        let context = GmailSession::new(SecretString::from("Bearer token"));
         HttpHost::scripted(server, context)
     }
 
@@ -1927,8 +1950,11 @@ pub(crate) mod scripted {
 
 #[cfg(test)]
 mod tests {
+    use io_free::net::NetError;
     use io_gmail::v1::send::{GmailApiError, GmailSendError};
+    use io_http::coroutine::HttpSendError;
     use io_pimdir::summary::PimdirSummary;
+    use secrecy::SecretString;
 
     use super::scripted::*;
     use super::*;
@@ -2121,21 +2147,22 @@ mod tests {
 
     #[test]
     fn only_a_404_counts_as_not_found() {
-        let expired = GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
+        let expired = GmailSendError::Api(Box::new(GmailApiError {
             status: 404,
             message: "Requested entity was not found.".into(),
             ..Default::default()
-        })));
+        }));
         assert!(is_not_found(&expired));
 
-        let denied = GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
+        let denied = GmailSendError::Api(Box::new(GmailApiError {
             status: 403,
             message: "no".into(),
             ..Default::default()
-        })));
+        }));
         assert!(!is_not_found(&denied));
         let reset = std::io::Error::other("reset");
-        assert!(!is_not_found(&GmailClientError::Transport(Box::new(reset))));
+        let reset = GmailSendError::Send(HttpSendError::Net(NetError::failed(reset)));
+        assert!(!is_not_found(&reset));
     }
 
     #[test]
@@ -2225,11 +2252,11 @@ mod tests {
     #[test]
     fn only_a_400_counts_as_a_refused_page_token() {
         let api = |status| {
-            GmailClientError::Send(GmailSendError::Api(Box::new(GmailApiError {
+            GmailSendError::Api(Box::new(GmailApiError {
                 status,
                 message: String::from("Invalid pageToken"),
                 ..Default::default()
-            })))
+            }))
         };
         assert!(is_bad_request(&api(400)));
         assert!(!is_bad_request(&api(404)));
@@ -2506,7 +2533,7 @@ mod tests {
         api.answer(json("400 Bad Request", invalid));
         let failure = client.send_raw(raw).unwrap_err();
         assert!(
-            matches!(&failure.error, GmailClientError::Send(GmailSendError::Api(api)) if api.status == 400),
+            matches!(&failure.error, GmailSendError::Api(api) if api.status == 400),
             "{:#}",
             failure.error
         );
@@ -2571,7 +2598,7 @@ mod tests {
         client.host = scripted::host(api.clone());
 
         client.list_labels().unwrap();
-        client.host.context.http_auth = SecretString::from("Bearer \n");
+        client.host.session.http_auth = SecretString::from("Bearer \n");
         let failure = client.send_raw(raw).unwrap_err();
         assert!(!failure.unanswered, "{failure:?}");
         assert_eq!(api.requests().concat().len(), 1, "nothing sent");

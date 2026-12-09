@@ -19,9 +19,9 @@ use std::time::Duration;
 
 use io_free::net::NetError;
 use io_http::coroutine::HttpSendError;
-use io_msgraph::v1::client::MsgraphClientError;
+use io_msgraph::v1::send::MsgraphSendError;
 
-use crate::http::Exchange;
+use crate::app::net::Exchange;
 
 /// How long a connection may idle before it is closed rather than reused:
 /// well below the two minutes after which Graph closes one.
@@ -32,7 +32,7 @@ pub(super) const IDLE: Duration = Duration::from_secs(60);
 ///
 /// Reset, aborted, a broken pipe or the end of the stream; never a timed-out
 /// read, the server maybe still at work, nor an interruption.
-pub(super) fn died(err: &MsgraphClientError, exchange: &Exchange) -> bool {
+pub(super) fn died(err: &MsgraphSendError, exchange: &Exchange) -> bool {
     if exchange.connected || exchange.heard {
         return false;
     }
@@ -45,7 +45,7 @@ pub(super) fn died(err: &MsgraphClientError, exchange: &Exchange) -> bool {
 
 /// Whether `err` is a read that waited past
 /// [`READ_TIMEOUT`](crate::http::READ_TIMEOUT).
-pub(super) fn timed_out(err: &MsgraphClientError) -> bool {
+pub(super) fn timed_out(err: &MsgraphSendError) -> bool {
     matches!(
         err.http_send_error(),
         Some(HttpSendError::Net(NetError::TimedOut))

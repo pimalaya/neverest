@@ -23,7 +23,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use log::{debug, warn};
-use pimalaya_config::command::{CommandConfig, shell};
+use pimalaya_config::command::CommandConfig;
 
 use crate::conflict::Sides;
 
@@ -130,40 +130,44 @@ impl<'a> Merger<'a> {
     /// each one. A shell line gets them quoted, or a path holding a space
     /// would split in two; an argv needs no quoting.
     fn command(&self) -> Command {
-        match self.command {
+        let merger = match self.command {
             CommandConfig::Shell(line) => {
                 let paths = self.paths(quote);
+                let line = substitute(line, &paths)
+                    .unwrap_or_else(|| format!("{line} {}", paths.join(" ")));
 
-                match substitute(line, &paths) {
-                    Some(line) => shell(&line),
-                    None => shell(&format!("{line} {}", paths.join(" "))),
-                }
+                CommandConfig::Shell(line)
             }
             CommandConfig::Argv { program, args } => {
                 let paths = self.paths(|path| path.display().to_string());
-
-                let mut command = Command::new(program);
                 let mut substituted = false;
 
-                for arg in args {
-                    match substitute(arg, &paths) {
+                let mut args: Vec<String> = args
+                    .iter()
+                    .map(|arg| match substitute(arg, &paths) {
                         Some(arg) => {
                             substituted = true;
-                            command.arg(arg);
+                            arg
                         }
-                        None => {
-                            command.arg(arg);
-                        }
-                    }
-                }
+                        None => arg.clone(),
+                    })
+                    .collect();
 
                 if !substituted {
-                    command.args(paths);
+                    args.extend(paths);
                 }
 
-                command
+                CommandConfig::Argv {
+                    program: program.clone(),
+                    args,
+                }
             }
-        }
+        };
+
+        let argv = merger.argv();
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]);
+        command
     }
 
     /// The four paths in contract order, rendered by `render`.

@@ -19,9 +19,9 @@
 //! content-addressed blob directory servicing the engine's storage seam.
 //!
 //! The protocols are io-imap, io-webdav and io-msgraph, behind the lean
-//! adapters in [`imap`], [`dav`] and [`msgraph`]. Around them, pimalaya-cli,
-//! pimalaya-config and pimalaya-stream supply the CLI, the TOML loading and
-//! the blocking runtime.
+//! adapters in [`imap`], [`dav`] and [`msgraph`]. Around them, pimalaya-cli
+//! and pimalaya-config supply the CLI and the configuration, and every
+//! connection runs on an io-free catalogue ([`app`]).
 //!
 //! ## The topology mismatch
 //!
@@ -104,6 +104,7 @@
 //! [io-pimdir]: https://github.com/pimalaya/io-pimdir
 
 mod account;
+mod app;
 #[cfg(any(feature = "gcal", feature = "msgraph"))]
 mod calendar;
 mod cli;
@@ -136,42 +137,10 @@ mod json_schema;
 mod kind;
 #[cfg(feature = "msgraph")]
 mod msgraph;
-#[cfg(any(
-    feature = "imap",
-    feature = "smtp",
-    feature = "carddav",
-    feature = "caldav",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "gcal",
-    feature = "gmail"
-))]
-mod net;
 mod notice;
-#[cfg(any(
-    feature = "imap",
-    feature = "smtp",
-    feature = "carddav",
-    feature = "caldav",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "gcal",
-    feature = "gmail"
-))]
-mod proxy;
 #[cfg(any(feature = "imap", feature = "smtp"))]
 mod sasl;
-#[cfg(all(
-    test,
-    any(
-        feature = "carddav",
-        feature = "caldav",
-        feature = "msgraph",
-        feature = "gcal",
-        feature = "gpeople",
-        feature = "gmail"
-    )
-))]
+#[cfg(test)]
 mod scripted;
 mod server;
 #[cfg(feature = "smtp")]
@@ -179,22 +148,12 @@ mod smtp;
 mod sync;
 mod terminal;
 mod throttle;
-#[cfg(any(
-    feature = "imap",
-    feature = "smtp",
-    feature = "carddav",
-    feature = "caldav",
-    feature = "msgraph",
-    feature = "gpeople",
-    feature = "gcal",
-    feature = "gmail"
-))]
-mod tls;
 #[cfg(any(feature = "search", feature = "gcal", feature = "msgraph"))]
 mod zone;
 
 use std::{
     io::{self, IsTerminal},
+    path::Path,
     process::{self, ExitCode},
 };
 
@@ -249,7 +208,8 @@ fn main() -> ExitCode {
         && is_wanted(&printer)
     {
         let sample = shipped_sample("neverest");
-        let welcome = cli_main::welcome(&missing.path, &config_paths, sample.as_deref());
+        let path = Path::new(&missing.path);
+        let welcome = cli_main::welcome(path, &config_paths, sample.as_deref());
         eprint!("{welcome}");
         process::exit(EXIT_FAILURE);
     }

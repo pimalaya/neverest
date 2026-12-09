@@ -746,8 +746,6 @@ fn a_rekey_carries_state_by_link_id_and_bumps_the_generation_once() {
 fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
     use std::sync::{Arc, atomic::AtomicU64};
 
-    use pimalaya_stream::tls::Tls;
-
     use crate::{
         account::{ImapAccount, SourceAccountBackend},
         imap::fake::{FakeImap, FakeMailbox, FakeMessage},
@@ -814,10 +812,10 @@ fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
     let account = SourceAccount {
         backend: SourceAccountBackend::Imap(ImapAccount {
             server: server.url.clone(),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             starttls: false,
             sasl: None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
             sasl_ir: None,
             auto_id: None,
         }),
@@ -1607,8 +1605,6 @@ fn bound_imap_messages(
 ) -> (SourceCtx, PimdirSourceStore) {
     use std::sync::{Arc, atomic::AtomicU64};
 
-    use pimalaya_stream::tls::Tls;
-
     use crate::{
         account::{ImapAccount, SourceAccountBackend},
         throttle::Throttle,
@@ -1655,10 +1651,10 @@ fn bound_imap_messages(
     let account = SourceAccount {
         backend: SourceAccountBackend::Imap(ImapAccount {
             server: server.url.clone(),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             starttls: false,
             sasl: None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
             sasl_ir: None,
             auto_id: None,
         }),
@@ -5779,8 +5775,6 @@ fn a_moved_card_is_itemized_as_both_its_halves() {
 fn carddav_ctx(dry_run: bool) -> SourceCtx {
     use std::sync::{Arc, atomic::AtomicU64};
 
-    use pimalaya_stream::tls::Tls;
-
     use crate::{account::SourceAccountBackend, throttle::Throttle};
 
     let (client, _wire) = crate::dav::client::DavClient::scripted(
@@ -5794,9 +5788,9 @@ fn carddav_ctx(dry_run: bool) -> SourceCtx {
             endpoint: crate::account::DavEndpoint::Server(
                 url::Url::parse("https://dav.example.org/").unwrap(),
             ),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             auth: None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,

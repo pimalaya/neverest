@@ -1269,7 +1269,7 @@ pub fn open(account: &SourceAccount) -> Result<Client> {
                 msgraph.kind,
                 &msgraph.token,
                 &msgraph.user_id,
-                msgraph.net,
+                msgraph.net.clone(),
                 msgraph.alpn.clone(),
                 msgraph.sizes.clone(),
                 account.throttle.clone(),

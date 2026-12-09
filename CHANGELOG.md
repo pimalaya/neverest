@@ -15,7 +15,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, an unconfirmed send's row keeping the library's message after its `unconfirmed: ` prefix (`SMTP DATA body sent, reply failed: ...`). Codes and exit statuses are unchanged.
 - Changed each IMAP and SMTP connection authenticating with `scram-sha-256` to draw its own client nonce.
 - Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable io-free-hosts' alone, the io-* crates declaring no TLS feature any more.
-- Changed the proxy a connection reads from the environment when no `proxy` table names one: an HTTPS connection (CardDAV and CalDAV over `https://`, Gmail, Google Calendar, Google People, Microsoft Graph) reads `https_proxy` and `HTTPS_PROXY` before `all_proxy` and `ALL_PROXY`, and any other connection (IMAP, SMTP, DAV over `http://`) reads `all_proxy` and `ALL_PROXY` alone, no longer `https_proxy`. `no_proxy` and loopback hosts still bypass it.
 - Changed a CardDAV or CalDAV `auth.basic.username` holding a colon, which Basic authentication cannot carry, to fail the source's resolution instead of sending a header the server splits elsewhere.
 
 ### Fixed
@@ -26,7 +25,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Security
 
 - Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Neverest speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
-- Fixed a connection taking its proxy from the environment skipping a first proxy variable (lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
 - Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
 
 ## [1.0.0] - 2026-11-26

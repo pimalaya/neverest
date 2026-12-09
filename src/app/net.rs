@@ -5,9 +5,10 @@
 //! the endpoint's [`NetView`], recording what each exchange did on the
 //! network ([`Exchange`]). The tests swap its host for a scripted network.
 //!
-//! An endpoint's view is built once for the run ([`view`]) and lives as
-//! long as the process: every connection of the endpoint, each an `App`,
-//! borrows it, and the pool keeps its connections from fetch to fetch.
+//! An endpoint's view is built once for the run ([`view`]) and shared:
+//! every connection of the endpoint, each an `App` built from a
+//! [`NetConfig`], holds it, and the pool keeps its connections from fetch
+//! to fetch.
 
 #![cfg_attr(
     not(any(
@@ -23,7 +24,7 @@
     allow(dead_code)
 )]
 
-use std::{collections::BTreeMap, future::Future, time::Duration};
+use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
 use io_free::{
     app::{self, Serve},
@@ -70,12 +71,12 @@ impl NetModule {
     }
 }
 
-/// Built from the endpoint's view.
+/// Built from the endpoint's view, shared.
 impl app::Module<'_> for NetModule {
     type Vocab = Net;
-    type View = &'static NetView;
+    type View = Arc<NetView>;
 
-    fn new(view: &'static NetView) -> Self {
+    fn new(view: Arc<NetView>) -> Self {
         Self {
             host: NetHost::Std(NetHostStd::new(view)),
             exchange: Exchange::default(),
@@ -177,7 +178,7 @@ pub type Slot = slot::Net;
 /// What answers the network requests of a [`NetModule`].
 pub enum NetHost {
     /// io-free-hosts' blocking net module, over real sockets.
-    Std(NetHostStd<'static>),
+    Std(NetHostStd),
     /// A scripted server, for the tests.
     #[cfg(test)]
     #[cfg_attr(
@@ -215,22 +216,40 @@ pub struct Exchange {
     pub ended: bool,
 }
 
+/// The configuration a connection's catalogue is built from: its
+/// endpoint's view, shared.
+#[cfg_attr(
+    not(any(
+        feature = "smtp",
+        feature = "carddav",
+        feature = "caldav",
+        feature = "msgraph",
+        feature = "gpeople",
+        feature = "gcal",
+        feature = "gmail"
+    )),
+    allow(dead_code)
+)]
+pub struct NetConfig(pub Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for NetConfig {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 /// The view of an endpoint's connections, kept for the run, `profile` its
 /// default profile.
 ///
 /// A read asking no deadline waits `read_timeout` at most, a connect, a TLS
 /// handshake and a write [`NET_TIMEOUT`].
-pub fn view(profile: NetProfileView, read_timeout: Duration) -> &'static NetView {
+pub fn view(profile: NetProfileView, read_timeout: Duration) -> Arc<NetView> {
     timed(profile, read_timeout, NET_TIMEOUT)
 }
 
 /// The view [`view`] builds, a connect, a TLS handshake and a write waiting
 /// `timeout` at most.
-pub fn timed(
-    profile: NetProfileView,
-    read_timeout: Duration,
-    timeout: Duration,
-) -> &'static NetView {
+pub fn timed(profile: NetProfileView, read_timeout: Duration, timeout: Duration) -> Arc<NetView> {
     let view = NetView {
         profiles: BTreeMap::from([(NetProfile::default(), profile)]),
         connect_timeout: Some(timeout),
@@ -239,7 +258,7 @@ pub fn timed(
         tls_accept: None,
     };
 
-    Box::leak(Box::new(view))
+    Arc::new(view)
 }
 
 /// A view connecting directly with the default TLS, for the tests.
@@ -256,7 +275,7 @@ pub fn timed(
     )),
     allow(dead_code)
 )]
-pub fn direct() -> &'static NetView {
+pub fn direct() -> Arc<NetView> {
     use io_free_hosts::net::proxy::NetProxy;
 
     let profile = NetProfileView {

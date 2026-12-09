@@ -76,7 +76,7 @@ impl GpeopleClient {
             token, alpn, net, ..
         } = account;
         let http_auth = format!("Bearer {}", token.expose_secret()).into();
-        let mut host = HttpHost::new(net, alpn.clone(), GpeopleSession::new(http_auth));
+        let mut host = HttpHost::new(net.clone(), alpn.clone(), GpeopleSession::new(http_auth));
         let base = Url::parse(GPEOPLE_API_BASE).context("Cannot parse the People API base")?;
         host.reach(&base)
             .context("Cannot connect to Google People")?;

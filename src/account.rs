@@ -11,7 +11,7 @@
 //!
 //! Each endpoint resolves the [`NetView`] its connections open with: its
 //! TLS and proxy tables as one profile, the deadlines of its protocol. The
-//! view lives for the run, every connection's catalogue borrowing it.
+//! view lives for the run, every connection's catalogue sharing it.
 //!
 //! A failure is kept per endpoint ([`Account::get`] raises it) rather than
 //! failing the whole resolution, a stale entry for calendars being no
@@ -464,7 +464,7 @@ pub struct ImapAccount {
     /// The credential to authenticate with, `None` if preauthenticated.
     pub sasl: Option<Sasl>,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
     /// Whether the SASL initial response rides the `AUTHENTICATE` command,
     /// `None` following the advertised `SASL-IR`.
     pub sasl_ir: Option<bool>,
@@ -487,7 +487,7 @@ pub struct DavAccount {
     /// sending none.
     pub auth: Option<SecretString>,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
 }
 
 /// Where a DAV session starts: an entry point it discovers the home set
@@ -545,7 +545,7 @@ pub struct MsgraphAccount {
     /// start, for the run's report.
     pub clips: SeriesClips,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
 }
 
 /// A resolved Google endpoint, People or Calendar.
@@ -557,7 +557,7 @@ pub struct GoogleAccount {
     /// The protocols offered through ALPN.
     pub alpn: Vec<String>,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
     /// The series the Calendar listings returned whole, shared by the
     /// connections, so their bodies are read with no request.
     #[cfg(feature = "gcal")]
@@ -575,7 +575,7 @@ pub struct GmailAccount {
     /// The protocols offered through ALPN.
     pub alpn: Vec<String>,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
     /// What the source's connections share for the run: its batch
     /// settings and gate, its caches, its history.
     pub run: Arc<crate::gmail::run::GmailRun>,
@@ -594,7 +594,7 @@ pub struct SmtpAccount {
     /// The credential to authenticate with, `None` for an open relay.
     pub sasl: Option<Sasl>,
     /// The settings its connections open with: TLS, proxy, deadlines.
-    pub net: &'static NetView,
+    pub net: Arc<NetView>,
 }
 
 #[cfg(feature = "smtp")]
@@ -805,7 +805,7 @@ fn net_view(
     proxy: Option<&ProxyConfig>,
     secrets: &mut Secrets,
     read_timeout: Duration,
-) -> Result<&'static NetView> {
+) -> Result<Arc<NetView>> {
     if let Some(ProxyConfig {
         username: Some(_),
         password: Some(password),

@@ -13,7 +13,7 @@
 //! A connection has its own host, owned by its client: a pool of
 //! connections is as many [`App`].
 
-use std::{io, time::Duration};
+use std::{io, sync::Arc, time::Duration};
 
 use io_free::{
     buffer::ReadBuffers,
@@ -32,7 +32,7 @@ use url::{Host as UrlHost, Url};
 
 use crate::app::{
     App,
-    net::{Exchange, NetHost},
+    net::{Exchange, NetConfig, NetHost},
 };
 #[cfg(test)]
 use crate::{
@@ -74,7 +74,7 @@ pub struct HttpHost<S> {
 impl<S: HttpSession> HttpHost<S> {
     /// A host opening its connections as `view` says, offering `alpn`
     /// through ALPN. Nothing is sent yet.
-    pub fn new(view: &'static NetView, alpn: Vec<String>, mut session: S) -> Self {
+    pub fn new(view: Arc<NetView>, alpn: Vec<String>, mut session: S) -> Self {
         session.layer().alpn = alpn;
         let app = app(view);
         Self { app, session }
@@ -160,8 +160,8 @@ impl<S: HttpSession> HttpHost<S> {
 
 /// The catalogue of a connection over `view`, its read buffers sized for
 /// HTTP.
-fn app(view: &'static NetView) -> App<'static> {
-    let mut app = App::new(view);
+fn app(view: Arc<NetView>) -> App<'static> {
+    let mut app = App::new(&NetConfig(view));
     app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
     app
 }

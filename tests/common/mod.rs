@@ -28,6 +28,7 @@ use std::{
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -94,6 +95,16 @@ io_free::app! {
     time: io_free_hosts::time::std;
 }
 
+/// The configuration a catalogue is built from: its view, shared with the
+/// net module.
+struct Shared(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Shared {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
 /// A vendor library's session over a catalogue of its own, for a suite's
 /// setup and cleanup.
 pub struct Live<S> {
@@ -115,7 +126,7 @@ impl<S> Live<S> {
             ..Default::default()
         };
 
-        let app = App::new(Box::leak(Box::new(view)));
+        let app = App::new(&Shared(Arc::new(view)));
         Self { app, session }
     }
 
@@ -708,7 +719,7 @@ pub fn google_token(scopes: &[&str]) -> String {
     let signer = Oauth20JwtBearerKey::from_pkcs8_pem(&key.private_key)
         .expect("the service account key holds a PKCS#8 private key");
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a URL");
-    let view = NetView::default();
+    let view = Shared(Arc::default());
     let mut app = App::new(&view);
     let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
@@ -757,7 +768,7 @@ pub fn msgraph_token() -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a URL");
-    let view = NetView::default();
+    let view = Shared(Arc::default());
     let mut app = App::new(&view);
     let mut session = Oauth20Session::new(token_uri, client_id.as_str());
     session.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));

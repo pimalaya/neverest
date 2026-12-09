@@ -20,8 +20,8 @@ default = ["rustls-ring", "imap", "smtp", "carddav", "caldav", "msgraph", "gpeop
 native-tls = ["io-free-hosts/native-tls"]
 rustls-aws = ["io-free-hosts/rustls-aws"]
 rustls-ring = ["io-free-hosts/rustls-ring"]
-imap = ["dep:io-imap", "dep:rand", "io-imap/client", "io-imap/scram", "io-imap/url"]
-smtp = ["dep:io-smtp", "dep:rand", "io-smtp/client", "io-smtp/scram", "io-smtp/url"]
+imap = ["dep:io-imap", "io-imap/client", "io-imap/scram", "io-imap/url"]
+smtp = ["dep:io-smtp", "io-smtp/client", "io-smtp/scram", "io-smtp/url"]
 carddav = ["dep:io-webdav", "dep:io-http", "io-webdav/client", "io-http/client", "dep:ical-rs", "dep:vcard-rs"]
 caldav = ["dep:io-webdav", "dep:io-http", "io-webdav/client", "io-http/client", "dep:ical-rs", "dep:vcard-rs"]
 msgraph = ["dep:io-msgraph", "dep:io-http", "dep:base64", "dep:ical-rs", "dep:jiff", "jiff/tz-system", "dep:vcard-rs", "io-msgraph/client", "io-msgraph/ical", "io-msgraph/vcard", "io-http/client"]
@@ -59,7 +59,7 @@ dirs = "7"
 idna_adapter = { version = "=1.0.0", default-features = false }
 ical-rs = { version = "0.7.3", optional = true }
 io-free = { version = "0.1", default-features = false }
-io-free-hosts = { version = "0.1", default-features = false, features = ["std", "env", "fs", "net", "process"] }
+io-free-hosts = { version = "0.1", default-features = false, features = ["std", "env", "fs", "net", "process", "random"] }
 io-gcal = { version = "0.6.0", default-features = false, optional = true }
 io-gmail = { version = "0.10", default-features = false, optional = true }
 io-gpeople = { version = "0.9.1", default-features = false, optional = true }
@@ -74,7 +74,6 @@ jiff = { version = "1", default-features = false, features = ["std"], optional =
 log = "0.4"
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["terminal", "signal"] }
 pimalaya-config = { version = "0.6.0", default-features = false, features = ["net", "toml"] }
-rand = { version = "0.10", default-features = false, features = ["thread_rng"], optional = true }
 rusqlite = { version = "0.43", default-features = false }
 schemars = "1"
 secrecy = { version = "0.10", features = ["serde"] }

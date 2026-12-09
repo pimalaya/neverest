@@ -243,7 +243,7 @@ A configuration holding no account SHALL fail pointing at the sample the same wa
 - THEN the welcome prints on stderr, giving the commands that create the file and `neverest account check`, and the run exits 1
 
 ### Requirement: The command line is the family's
-`-c/--config` SHALL be pimalaya-cli's shared flag: one path per flag, never split, repeatable, the first file the base and the next ones deep-merged on top in order. No environment variable SHALL name the configuration (`NEVEREST_CONFIG` is not read). `-a/--account` SHALL stay repeatable, unlike the other Pimalaya CLIs, where it names the one account a command runs on: a neverest run covers several accounts.
+`-c/--config` SHALL be pimalaya-cli's shared flag: one path per flag, never split, read at its exact bytes (a path that is not UTF-8 included), repeatable, the first file the base and the next ones deep-merged on top in order. No environment variable SHALL name the configuration (`NEVEREST_CONFIG` is not read). `-a/--account` SHALL stay repeatable, unlike the other Pimalaya CLIs, where it names the one account a command runs on: a neverest run covers several accounts.
 
 `completion`, `manual` and `json-schema` SHALL come in that order, with pimalaya-cli's abouts, and SHALL require their names or `--dir`, as pimalaya-cli declares them: clap refuses a run with neither as a command line, exit 2, coded `usage-invalid` under `--json`. The help SHALL end with pimalaya-cli's footer. clap SHALL be built with the feature set the family uses (`derive`, `error-context`, `help`, `std`, `suggestions`, `usage`), so the help and errors are plain text read from no environment.
 
@@ -258,6 +258,11 @@ Neverest SHALL have no `repl` and no `mcp`: its commands are batch operations ov
 - GIVEN `-c 'a:b.toml'`, a file that does not exist
 - WHEN `neverest check` runs
 - THEN it fails naming `a:b.toml` whole
+
+#### Scenario: A path that is not UTF-8
+- GIVEN `-c` naming an existing file whose name holds the octet `0xff`, on Unix
+- WHEN the configuration loads
+- THEN that file is read, never one named by the path's lossy spelling (src/config.rs `a_path_that_is_not_utf8_is_read_exactly`)
 
 ### Requirement: The account group is the family's
 Neverest SHALL carry pimalaya-cli's `account` group (pimalaya-cli cairn/spec/commands.md), over the accounts `-a` names, every one when it names none, as every neverest command:
@@ -2708,9 +2713,9 @@ An `imap` table SHALL take `sasl-ir`, forcing the RFC 4959 initial response on o
 - THEN the session sends `ID ("name" "neverest")` after authenticating
 
 ### Requirement: A connection goes through the configured proxy
-An account SHALL take `proxy.url`, `proxy.username` and `proxy.password` (a secret), and so SHALL every backend table and every `smtp` table, as the sibling CLIs do (pimalaya-config cairn/spec/net.md): `url` a `socks5://`, `socks5h://`, `socks://` or `http://` proxy URL, `password` requiring `username`. Every connection a source opens, its send channel's included, SHALL go through the proxy its own table names, else the account's, else the one the environment names when the connection opens, else none: for an HTTPS target (an implicit TLS endpoint offering `http/1.0`, `http/1.1` or `h2` through ALPN) the first set of `https_proxy`, `HTTPS_PROXY`, `all_proxy` and `ALL_PROXY`, for any other target the first set of `all_proxy` and `ALL_PROXY`. A loopback target, or one `no_proxy` (else `NO_PROXY`) names, SHALL bypass the environment's proxy. Each endpoint's tables SHALL be projected once a run onto the view its connections open with (src/account.rs `net_view`), the decision itself being io-free-hosts' net module's at each connection.
+An account SHALL take `proxy.url`, `proxy.username` and `proxy.password` (a secret), and so SHALL every backend table and every `smtp` table, as the sibling CLIs do (pimalaya-config cairn/spec/net.md): `url` a `socks5://`, `socks5h://`, `socks://` or `http://` proxy URL, `password` requiring `username`. Every connection a source opens, its send channel's included, SHALL go through the proxy its own table names, else the account's, else the one the environment names when the connection opens, else none: the first set of `all_proxy`, `ALL_PROXY`, `https_proxy` and `HTTPS_PROXY`, whatever the protocol (tests/proxy.rs). A loopback target (`localhost`, a name under `.localhost`, `127.0.0.1`, `::1`), or one `no_proxy` (else `NO_PROXY`) names, SHALL bypass the environment's proxy. Each endpoint's tables SHALL be projected once a run onto the view its connections open with (src/account.rs `net_view`), the decision itself being io-free-hosts' net module's at each connection.
 
-A `proxy.url` or a proxy variable naming `https://` SHALL be refused, TLS to the proxy not being spoken. The first variable set SHALL be the only one read, and a value that is no proxy URL SHALL fail the connection, never fall through to the next variable or to a direct connection. The username and password of a proxy URL SHALL be percent-decoded; credentials that could never authenticate (a SOCKS5 username without a password, an HTTP username holding a colon) SHALL be refused; an error about a proxy URL SHALL show its scheme, host and port only.
+A `proxy.url` or a proxy variable naming `https://` SHALL be refused, TLS to the proxy not being spoken. The first variable set SHALL be the only one read (`all_proxy` before `https_proxy`, lowercase before uppercase), and a value that is no proxy URL SHALL fail the connection, never fall through to the next variable or to a direct connection. The username and password of a proxy URL SHALL be percent-decoded; credentials that could never authenticate (a SOCKS5 username without a password, an HTTP username holding a colon) SHALL be refused; an error about a proxy URL SHALL show its scheme, host and port only.
 
 #### Scenario: One source through a SOCKS proxy
 - GIVEN an account naming `proxy.url = "http://proxy.example.org:3128"` and one source naming `proxy.url = "socks5h://127.0.0.1:1080"`
@@ -2719,8 +2724,13 @@ A `proxy.url` or a proxy variable naming `https://` SHALL be refused, TLS to the
 
 #### Scenario: A typo in the environment
 - GIVEN `all_proxy=htp://proxy.corp:3128` and an account naming no proxy
-- WHEN an IMAP source is opened
+- WHEN a source is opened
 - THEN it fails naming `all_proxy`, and nothing is connected, directly or otherwise
+
+#### Scenario: `https_proxy` alone
+- GIVEN `https_proxy=htp://proxy.corp:3128`, no other proxy variable, and an IMAP source naming no proxy
+- WHEN the source is opened
+- THEN it fails naming `https_proxy`, as an HTTPS source does (tests/proxy.rs)
 
 ### Requirement: A conflict's id prints as a string
 `conflict list`, `conflict show` and `conflict resolve` SHALL print the item's public id (the store's `seq`) under `id` as a string, as every Pimalaya binary prints a store id, and the item's handle on the source under `remoteId` (`handle` is the queue row's key, pimalaya-cli cairn/spec/output.md), `source` and `remoteId` `null` for the item's own conflict (pimdir SYNC §9), two endpoints disagreeing, which is no one source's and is addressed by its `id` alone; `conflict show` and `conflict resolve` SHALL take the `id` on the command line as `conflict list` prints it. A sync report's conflict row SHALL print the same `id`, `null` while the store names the item by none, the same `collection` as `conflict list` spells it, the store's `<account>/<namespace>/<name>`, the `side` and the handle as `remoteId`, so a script resolves the conflict a run reported. An id no conflict of the account has SHALL fail coded `conflict-not-found`, exiting 1.
@@ -2784,9 +2794,9 @@ A `conflict show` or `conflict resolve` naming an id no conflict of the account 
 - THEN its row reads `code: "account-uninitialized"` and the run exits 4
 
 ### Requirement: Neverest is an io-free host
-Every coroutine of io-imap, io-smtp, io-webdav, io-msgraph, io-gmail, io-gcal and io-gpeople SHALL run on an io-free catalogue (`app!`), through its library's extension traits (`ImapRun`, `ImapBodyRun`, `SmtpRun`, `WebdavRun`, `MsgraphRun`, `GmailRun`, `GcalRun`, `GpeopleRun`) or, for a coroutine they do not list, through `Run::run` and the library session's own `run`. The HTTP and SMTP connections SHALL share one catalogue (src/app.rs: neverest's net module over io-free-hosts' `net::std`, and the env module), IMAP SHALL have its own (src/imap/host.rs: those plus io-imap's tag module and a body module), and the configuration loader and the secret commands SHALL run on a bootstrap catalogue (src/app/boot.rs: fs, env and process modules). No pump loop, no host construction and no proxy decision SHALL be written in src/.
+Every coroutine of io-imap, io-smtp, io-webdav, io-msgraph, io-gmail, io-gcal and io-gpeople SHALL run on an io-free catalogue (`app!`), through its library's extension traits (`ImapRun`, `ImapBodyRun`, `SmtpRun`, `WebdavRun`, `MsgraphRun`, `GmailRun`, `GcalRun`, `GpeopleRun`) or, for a coroutine they do not list, through `Run::run` and the library session's own `run`. The HTTP and SMTP connections SHALL share one catalogue (src/app.rs: neverest's net module over io-free-hosts' `net::std`, the env module and the random module), IMAP SHALL have its own (src/imap/host.rs: those plus io-imap's tag module and a body module), and the configuration loader and the secret commands SHALL run on a bootstrap catalogue (src/app/boot.rs: fs, env and process modules). No pump loop, no host construction and no proxy decision SHALL be written in src/.
 
-A connection SHALL be one `App`, owned by its client and never shared between threads; a source's pool of connections SHALL be as many `App`, over the one view its endpoint resolved for the run. A streamed IMAP command SHALL lend the sync's storage to the body module for that command alone, so no message body is held whole. io-pimdir's verbs keep their own coroutine model: neverest's drive loop (src/sync/mod.rs `run_verb_paged`) SHALL answer each remote yield by one blocking call of the connector, inside which the connector runs its io-free coroutines to completion.
+A connection SHALL be one `App`, owned by its client and never shared between threads; a source's pool of connections SHALL be as many `App`, sharing the one view its endpoint resolved for the run (an `Arc`, freed with the last connection, never leaked). A streamed IMAP command SHALL lend the sync's storage to the body module for that command alone, so no message body is held whole. io-pimdir's verbs keep their own coroutine model: neverest's drive loop (src/sync/mod.rs `run_verb_paged`) SHALL answer each remote yield by one blocking call of the connector, inside which the connector runs its io-free coroutines to completion.
 
 #### Scenario: A build with one backend
 - GIVEN a build with `--no-default-features --features rustls-ring,imap`
@@ -2818,7 +2828,7 @@ Once a command failed with an error its library reads as a lost connection (a ne
 The HTTP host SHALL hand a 3xx answer back to the coroutine that asked, and SHALL decide a redirect a coroutine proposes as that coroutine proposes it, having no policy of its own. A DAV discovery answered by a redirect SHALL fail, and no credential SHALL follow a redirect. A URL a server states on another origin SHALL be asked by its path on the configured one.
 
 ### Requirement: The SCRAM nonce is drawn for each connection
-A connection authenticating with `scram-sha-256` SHALL carry a client nonce of its own, at least 18 octets of printable ASCII without a comma, drawn from a cryptographically secure generator the operating system seeds (rand's thread generator) where the connection is opened: the account is resolved once a run and opens several connections, which SHALL NOT share a nonce. An empty nonce SHALL never reach a server.
+A connection authenticating with `scram-sha-256` SHALL carry a client nonce of its own, at least 18 octets of printable ASCII without a comma, drawn from the operating system's secure source (the catalogue's random module, which io-imap's and io-smtp's sessions ask when the credentials carry no nonce) as the connection authenticates: the account is resolved once a run and opens several connections, which SHALL NOT share a nonce. An empty nonce SHALL never reach a server.
 
 #### Scenario: Two connections of one source
 - GIVEN an IMAP source authenticating with `scram-sha-256` and opening two connections

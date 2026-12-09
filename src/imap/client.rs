@@ -102,8 +102,12 @@ impl ImapClient {
             alpn: account.alpn.clone(),
             ..Default::default()
         };
-        let (inner, mut capabilities) =
-            ImapHost::connect(&account.server, account.net, account.sasl.clone(), opts)?;
+        let (inner, mut capabilities) = ImapHost::connect(
+            &account.server,
+            account.net.clone(),
+            account.sasl.clone(),
+            opts,
+        )?;
         if cfg!(debug_assertions) && std::env::var_os("NEVEREST_IMAP_NO_QRESYNC").is_some() {
             capabilities.retain(|capability| *capability != Capability::QResync);
         }

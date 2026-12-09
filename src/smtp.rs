@@ -8,7 +8,7 @@
 //! answer the next one, so the session refuses every command after such a
 //! failure.
 
-use std::{borrow::Cow, fmt};
+use std::{borrow::Cow, fmt, sync::Arc};
 
 use io_free::buffer::ReadBuffers;
 use io_free_hosts::net::view::NetView;
@@ -21,7 +21,7 @@ use io_smtp::{
 };
 use url::Url;
 
-use crate::{app::App, sasl::with_client_nonce};
+use crate::app::{App, net::NetConfig};
 
 /// The size the read buffer starts at, in octets.
 const READ_BUFFER_SIZE: usize = 16 * 1024;
@@ -45,15 +45,14 @@ impl SmtpHost {
     /// The session offers the ALPN protocols of `opts`.
     pub fn connect(
         server: &Url,
-        view: &'static NetView,
+        view: Arc<NetView>,
         domain: SmtpEhloDomain<'_>,
         sasl: Option<Sasl>,
         opts: SmtpSessionOpenOptions,
     ) -> Result<(Self, Vec<Cow<'static, str>>), SmtpClientError> {
         let transport = SmtpSessionTransport::from_url(server)?;
-        let sasl = sasl.map(with_client_nonce);
 
-        let mut app = App::new(view);
+        let mut app = App::new(&NetConfig(view));
         app.buffers = ReadBuffers::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT);
 
         let (session, data) = app.smtp_session_open(&transport, domain, sasl, &opts)?;

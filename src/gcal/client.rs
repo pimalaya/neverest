@@ -125,7 +125,7 @@ impl GcalClient {
             listed,
         } = account;
         let http_auth = format!("Bearer {}", token.expose_secret()).into();
-        let mut host = HttpHost::new(net, alpn.clone(), GcalSession::new(http_auth));
+        let mut host = HttpHost::new(net.clone(), alpn.clone(), GcalSession::new(http_auth));
         let base = Url::parse(GCAL_API_BASE).context("Cannot parse the Calendar API base")?;
         host.reach(&base)
             .context("Cannot connect to Google Calendar")?;

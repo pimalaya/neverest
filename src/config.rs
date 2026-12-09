@@ -89,7 +89,8 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use io_free::run::Run;
+use io_free::{fs::path::FsPath, run::Run};
+use io_free_hosts::fs::std::fs_path_from_std;
 use io_pimdir::collection::PimdirScope;
 use pimalaya_cli::error::CodedError;
 use pimalaya_config::{
@@ -188,9 +189,9 @@ impl Config {
     ///
     /// [`ConfigMissingError`]: pimalaya_config::toml::ConfigMissingError
     pub fn load(config_paths: &[PathBuf]) -> Result<Config> {
-        let paths: Vec<String> = config_paths
+        let paths: Vec<FsPath> = config_paths
             .iter()
-            .map(|path| path.to_string_lossy().into_owned())
+            .map(|path| fs_path_from_std(path))
             .collect();
 
         let mut app = boot::App::boot();
@@ -1244,6 +1245,21 @@ mod tests {
         let path = dir.path().join("config.toml");
         fs::write(&path, text).unwrap();
         Config::load(&[path]).unwrap()
+    }
+
+    /// A configuration whose path is not UTF-8 is read at that exact
+    /// path, never at its lossy spelling.
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_utf8_is_read_exactly() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"config-\xff.toml"));
+        fs::write(&path, "[accounts.a]\nstore.root = \"/store\"\n").unwrap();
+
+        let config = Config::load(&[path]).unwrap();
+        assert!(config.accounts.contains_key("a"));
     }
 
     /// Every path key expands once, as the file is loaded, a named

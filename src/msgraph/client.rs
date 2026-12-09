@@ -201,7 +201,7 @@ impl GraphClient {
         kind: GraphKind,
         token: &SecretString,
         user: &str,
-        net: &'static NetView,
+        net: Arc<NetView>,
         alpn: Vec<String>,
         sizes: SizeHints,
         throttle: Arc<Throttle>,

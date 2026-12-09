@@ -197,7 +197,7 @@ impl GmailClient {
         let http_auth = format!("Bearer {}", account.token.expose_secret()).into();
         let mut session = GmailSession::new(http_auth);
         session.user_id = account.user_id.clone();
-        let mut host = HttpHost::new(account.net, account.alpn.clone(), session);
+        let mut host = HttpHost::new(account.net.clone(), account.alpn.clone(), session);
         let base = Url::parse(GMAIL_API_BASE).context("Cannot parse the Gmail API base")?;
         host.reach(&base).context("Cannot connect to Gmail")?;
 

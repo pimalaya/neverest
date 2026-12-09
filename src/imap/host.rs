@@ -18,11 +18,12 @@ use std::{
     marker::PhantomData,
     mem,
     num::NonZeroU32,
+    sync::Arc,
 };
 
 use anyhow::Result;
 use io_free::{app::Module as _, buffer::ReadBuffers, net::Handle};
-use io_free_hosts::{env::std::EnvHostStd, net::view::NetView};
+use io_free_hosts::{env::std::EnvHostStd, net::view::NetView, random::RandomHost};
 use io_imap::{
     body::ImapMessageBodies,
     client::{ImapBodyRun, ImapRun, ImapSession, error::ImapClientError},
@@ -42,7 +43,6 @@ use url::Url;
 use crate::{
     app::net::NetModule,
     imap::body::{BodyHost, BodySink, BodySinks, BodySlot, BodySource},
-    sasl::with_client_nonce,
 };
 
 /// The size each read buffer starts at, in octets.
@@ -55,13 +55,14 @@ const READ_BUFFER_LIMIT: usize = 2 * IMAP_MAX_MESSAGE_LEN;
 io_free::app! {
     net: crate::app::net;
     env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
     tag: io_imap::tag;
     body: crate::imap::body;
 }
 
 /// One IMAP connection: the parts of its catalogue and its session.
 pub struct ImapHost {
-    view: &'static NetView,
+    view: Arc<NetView>,
     net: NetModule,
     tags: ImapTags,
     buffers: ReadBuffers,
@@ -76,16 +77,15 @@ impl ImapHost {
     /// The session offers the ALPN protocols of `opts`.
     pub fn connect(
         server: &Url,
-        view: &'static NetView,
+        view: Arc<NetView>,
         sasl: Option<Sasl>,
         opts: ImapSessionOpenOptions,
     ) -> Result<(Self, Vec<Capability<'static>>), ImapClientError> {
         let transport = ImapSessionTransport::from_url(server)?;
-        let sasl = sasl.map(with_client_nonce);
 
         let mut host = Self {
+            net: NetModule::new(Arc::clone(&view)),
             view,
-            net: NetModule::new(view),
             tags: ImapTags::default(),
             buffers: buffers(),
             session: ImapSession::new(Handle(0)),
@@ -180,8 +180,9 @@ impl ImapHost {
     ) -> (T, Option<io::Error>) {
         let mut app = App {
             modules: AppModules {
-                net: mem::replace(&mut self.net, NetModule::new(self.view)),
+                net: mem::replace(&mut self.net, NetModule::new(Arc::clone(&self.view))),
                 env: EnvHostStd,
+                random: RandomHost,
                 tag: mem::take(&mut self.tags),
                 body: ImapMessageBodies {
                     sink: BodySlot {

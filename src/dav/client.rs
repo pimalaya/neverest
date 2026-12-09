@@ -141,7 +141,7 @@ impl DavClient {
         let kind = *kind;
         let server = endpoint.url();
         let session = WebdavSession::new(server.clone(), auth.clone());
-        let mut inner = HttpHost::new(net, alpn.clone(), session);
+        let mut inner = HttpHost::new(net.clone(), alpn.clone(), session);
         inner
             .reach(server)
             .with_context(|| format!("Cannot connect to the {kind} server"))?;

@@ -461,7 +461,7 @@ pub struct SendChannel<'a> {
 enum Link<'a> {
     /// A fresh SMTP session, quit once every intent has been attempted.
     #[cfg(feature = "smtp")]
-    Smtp(SmtpHost),
+    Smtp(Box<SmtpHost>),
     /// The live Graph session: sendMail with the raw MIME body, filed in Sent.
     #[cfg(feature = "msgraph")]
     Graph(&'a mut GraphClient),
@@ -482,7 +482,7 @@ impl<'a> SendChannel<'a> {
     #[cfg(feature = "smtp")]
     pub fn smtp(client: SmtpHost) -> Self {
         Self {
-            link: Link::Smtp(client),
+            link: Link::Smtp(Box::new(client)),
             lost: None,
             held: None,
         }
@@ -595,7 +595,7 @@ pub fn connect_smtp(account: &SmtpAccount) -> Result<SmtpHost> {
 
     let (client, _capabilities) = SmtpHost::connect(
         &account.server,
-        account.net,
+        account.net.clone(),
         ehlo_domain(),
         account.sasl.clone(),
         opts,

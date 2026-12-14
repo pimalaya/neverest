@@ -107,7 +107,7 @@ pub(super) fn sync_verb(
     sync_verb_with(collection, opts, scope_bound)
 }
 
-/// [`sync_verb`] under options stated whole.
+/// `sync_verb` under options stated whole.
 pub(super) fn sync_verb_with(
     collection: &str,
     opts: PimdirSyncOptions,

@@ -1,8 +1,8 @@
 //! # IMAP host
 //!
 //! The catalogue an IMAP connection runs io-imap's commands on, and
-//! [`ImapHost`], one connection: neverest's net module, io-imap's tags, the
-//! read buffers and the [`ImapSession`] the open gave.
+//! [`ImapHost`], one connection: neverest's net module, the read buffers
+//! and the [`ImapSession`] the open gave.
 //!
 //! Its body module ([`crate::imap::body`]) is lent the sync's sinks and
 //! sources for one streamed command, so no body is held whole. The
@@ -34,7 +34,6 @@ use io_imap::{
     },
     send::IMAP_MAX_MESSAGE_LEN,
     session::{ImapSessionOpenOptions, ImapSessionTransport},
-    tag::ImapTags,
     types::{mailbox::Mailbox, response::Capability, sequence::SequenceSet},
 };
 use io_sasl::mechanism::Sasl;
@@ -56,7 +55,6 @@ io_free::app! {
     net: crate::app::net;
     env: io_free_hosts::env::std;
     random: io_free_hosts::random;
-    tag: io_imap::tag;
     body: crate::imap::body;
 }
 
@@ -64,7 +62,6 @@ io_free::app! {
 pub struct ImapHost {
     view: Arc<NetView>,
     net: NetModule,
-    tags: ImapTags,
     buffers: ReadBuffers,
     /// The session the commands run on.
     pub session: ImapSession,
@@ -86,7 +83,6 @@ impl ImapHost {
         let mut host = Self {
             net: NetModule::new(Arc::clone(&view)),
             view,
-            tags: ImapTags::default(),
             buffers: buffers(),
             session: ImapSession::new(Handle(0)),
         };
@@ -183,7 +179,6 @@ impl ImapHost {
                 net: mem::replace(&mut self.net, NetModule::new(Arc::clone(&self.view))),
                 env: EnvHostStd,
                 random: RandomHost,
-                tag: mem::take(&mut self.tags),
                 body: ImapMessageBodies {
                     sink: BodySlot {
                         host: body,
@@ -199,7 +194,6 @@ impl ImapHost {
 
         let App { modules, buffers } = app;
         self.net = modules.net;
-        self.tags = modules.tag;
         self.buffers = buffers;
 
         (output, modules.body.sink.failed)

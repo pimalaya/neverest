@@ -57,7 +57,7 @@ pub fn create(path: &Path) -> io::Result<File> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::sync::local::*;
 
     /// The directory and what is created in it are their user's alone,
     /// which io-pimdir asks of local/ before its owner opens the store.

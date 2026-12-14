@@ -145,7 +145,7 @@ mod tests {
         summary::{PimdirSummary, mail::PimdirMailSummary},
     };
 
-    use super::*;
+    use crate::sync::storage::*;
 
     /// A `Meta`-level linked placement with a base, as after a first reconcile.
     fn linked(collection: &str, handle: &str, link: &str, object: Option<&str>) -> PimdirPlacement {

@@ -691,7 +691,7 @@ impl MinuteBudget {
 mod tests {
     use std::cell::Cell;
 
-    use super::*;
+    use crate::throttle::*;
 
     #[test]
     fn a_bucket_lets_a_second_through_then_paces() {

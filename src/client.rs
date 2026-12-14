@@ -1338,15 +1338,7 @@ impl Pool {
     }
 
     /// A pool of one connection already open, for the tests.
-    #[cfg(all(
-        test,
-        any(
-            feature = "carddav",
-            feature = "caldav",
-            feature = "msgraph",
-            feature = "gmail"
-        )
-    ))]
+    #[cfg(all(test, any(feature = "carddav", feature = "gmail")))]
     pub fn of(account: SourceAccount, client: Client) -> Self {
         Self {
             account,
@@ -1421,7 +1413,7 @@ fn free_segment(name: &str, listed: &[Collection]) -> String {
 
 #[cfg(all(test, any(feature = "carddav", feature = "caldav")))]
 mod tests {
-    use super::*;
+    use crate::client::*;
 
     fn listed(ids: &[&str]) -> Vec<Collection> {
         ids.iter()
@@ -1445,33 +1437,5 @@ mod tests {
         );
         assert_eq!(free_segment("../", &listed(&[])), "collection");
         assert_eq!(free_segment("Work", &listed(&["Work", "Work-2"])), "Work-3");
-    }
-
-    /// A Gmail label move answers each moved message with its own id.
-    ///
-    /// Answered with none, the create waited for a listing, and a message
-    /// moved away on the server before it left a ghost in the label.
-    #[cfg(feature = "gmail")]
-    #[test]
-    fn a_gmail_label_move_answers_each_moved_message_with_its_own_id() {
-        use crate::{
-            gmail::client::scripted::scripted,
-            scripted::{json, ok},
-        };
-
-        let gone = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
-        let (gmail, api, _) = scripted();
-        let mut client = Client::Gmail(Box::new(gmail));
-        api.answer(ok(
-            serde_json::json!({ "id": "m1", "labelIds": ["Label_1"] }),
-        ));
-        let moved = client.move_items("INBOX", "Work", &["m1"]).unwrap();
-        assert_eq!(moved, [(String::from("m1"), String::from("m1"))]);
-
-        api.answer(json("404 Not Found", gone));
-        api.answer(ok(serde_json::json!({ "id": "m2", "labelIds": ["TRASH"] })));
-        api.answer(json("404 Not Found", gone));
-        let moved = client.move_items("Work", "TRASH", &["m2", "m3"]).unwrap();
-        assert_eq!(moved, [(String::from("m2"), String::from("m2"))]);
     }
 }

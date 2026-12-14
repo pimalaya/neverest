@@ -599,12 +599,6 @@ pub struct SmtpAccount {
 
 #[cfg(feature = "smtp")]
 impl SmtpAccount {
-    /// Resolves a send channel on its own, for the submission tests.
-    #[cfg(test)]
-    pub fn resolve(config: &SmtpConfig) -> Result<Self> {
-        Self::resolve_with(config, None, &mut Secrets::new())
-    }
-
     /// Resolves a send channel, spawning nothing when it shares its source's
     /// credential, through its own proxy, else `proxy`, the account's.
     fn resolve_with(
@@ -658,7 +652,7 @@ mod tests {
     use io_net::connect::NetProfile;
     use io_net_std::proxy::NetProxy;
 
-    use super::{Account, SourceAccountBackend};
+    use crate::account::{Account, SourceAccountBackend};
     use crate::config::AccountConfig;
 
     /// The reason the resolver exists: four endpoints, one entry, one read.
@@ -830,7 +824,7 @@ fn net_view(
 mod build_tests {
     use pimalaya_cli::error::code_of;
 
-    use super::Account;
+    use crate::account::Account;
     use crate::{config::AccountConfig, error::ErrorCode};
 
     /// Opens the source `table` of the one-table account `toml`, which the

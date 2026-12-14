@@ -317,14 +317,7 @@ pub(super) fn quiet_collections(
         return Ok(Vec::new());
     }
 
-    let writes: Vec<PimdirWriteOp> = quiet
-        .iter()
-        .filter(|quiet| !named.contains(quiet))
-        .map(|(name, next)| PimdirWriteOp::SetCheckpoint {
-            collection: PimdirCollectionId(hub_id(&namespace, name)),
-            checkpoint: PimdirCheckpoint(next.clone().into_bytes()),
-        })
-        .collect();
+    let writes = quiet_writes(&namespace, &named, &quiet);
     if !writes.is_empty() {
         store
             .write(writes)
@@ -337,6 +330,23 @@ pub(super) fn quiet_collections(
         .into_iter()
         .map(|(name, _)| hub_id(&namespace, &name))
         .collect())
+}
+
+/// The checkpoint moves of the `quiet` collections, each where its source
+/// stands now: none for one `named` already at that checkpoint.
+fn quiet_writes(
+    namespace: &str,
+    named: &[(String, String)],
+    quiet: &[(String, String)],
+) -> Vec<PimdirWriteOp> {
+    quiet
+        .iter()
+        .filter(|quiet| !named.contains(quiet))
+        .map(|(name, next)| PimdirWriteOp::SetCheckpoint {
+            collection: PimdirCollectionId(hub_id(namespace, name)),
+            checkpoint: PimdirCheckpoint(next.clone().into_bytes()),
+        })
+        .collect()
 }
 
 /// What a declaration reads: the store, the account and its mode.
@@ -713,4 +723,31 @@ fn open_source_contexts(
         });
     }
     Ok(ctxs)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sync::driver::local::*;
+
+    /// A label its history names nothing for has its checkpoint moved where
+    /// the mailbox stands, by hub id; one already there is written nothing.
+    #[test]
+    fn a_label_its_history_names_nothing_for_is_left_out() {
+        let at = |name: &str, id: &str| (String::from(name), String::from(id));
+        let named = [at("INBOX", "500"), at("Work", "500")];
+
+        let writes = quiet_writes("gmail", &named, &[at("INBOX", "520"), at("Work", "500")]);
+
+        let moved: Vec<(&str, &[u8])> = writes
+            .iter()
+            .map(|write| match write {
+                PimdirWriteOp::SetCheckpoint {
+                    collection,
+                    checkpoint,
+                } => (collection.0.as_str(), checkpoint.0.as_slice()),
+                other => panic!("a checkpoint move only: {other:?}"),
+            })
+            .collect();
+        assert_eq!(moved, [("gmail/INBOX", &b"520"[..])]);
+    }
 }

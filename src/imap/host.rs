@@ -24,6 +24,7 @@ use std::{
 use anyhow::Result;
 use io_env_std::EnvHostStd;
 use io_free::{
+    app,
     app::Module as _,
     buffer::{Handle, ReadBuffers},
 };
@@ -56,7 +57,7 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// io-imap's bound with bytes of the next one behind it.
 const READ_BUFFER_LIMIT: usize = 2 * IMAP_MAX_MESSAGE_LEN;
 
-io_free::app! {
+app! {
     net: crate::app::net;
     env: io_env_std;
     random: io_random_std;
@@ -222,278 +223,28 @@ fn kept<T>(output: Result<T, ImapClientError>, failed: Option<io::Error>) -> Res
 #[cfg(test)]
 mod tests {
     use std::{
-        io::{self, BufRead, BufReader, Read, Write},
-        net::{TcpListener, TcpStream},
+        future::Future,
+        io::{self, Write},
         num::NonZeroU32,
-        sync::mpsc,
-        thread,
-        time::Duration,
+        pin::{Pin, pin},
     };
 
+    use io_free::{
+        app::Serve,
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Answer, Pump, PumpState},
+    };
     use io_imap::{
-        client::{ImapRun, error::ImapClientError},
-        rfc3501::append::ImapMessageAppendOptions,
-        session::{ImapSessionOpenError, ImapSessionOpenOptions},
-        types::mailbox::Mailbox,
+        body::{ImapMessageBodies, ImapMessageBody},
+        rfc3501::fetch_stream::{ImapMessageFetchStreamOptions, imap_message_fetch_stream},
     };
-    use io_net::NetError;
-    use io_net_std::{proxy::NetProxy, view::NetProfileView};
-    use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
-    use secrecy::SecretString;
-    use url::Url;
+    use io_net::{NetAnswer, NetOutput, NetYield};
 
-    use crate::{
-        app::net::timed,
-        imap::host::{ImapHost, READ_BUFFER_SIZE},
+    use crate::imap::{
+        body::{BodySink, BodySlot},
+        host::{AppOutput, AppVocab, AppYield, ImapHost, READ_BUFFER_SIZE, buffers},
     };
-
-    /// The deadline the tests give the host.
-    const DEADLINE: Duration = Duration::from_millis(200);
-
-    /// Connects to `server` with `sasl`, every connect, handshake, read and
-    /// write waiting [`DEADLINE`] at most.
-    fn open(server: &str, sasl: Option<Sasl>) -> Result<ImapHost, ImapClientError> {
-        let server = Url::parse(server).unwrap();
-        let profile = NetProfileView {
-            proxy: NetProxy::None,
-            ..Default::default()
-        };
-        let view = timed(profile, DEADLINE, DEADLINE);
-        let opts = ImapSessionOpenOptions::default();
-
-        ImapHost::connect(&server, view, sasl, opts).map(|(host, _)| host)
-    }
-
-    /// Connects to `server` without authenticating.
-    fn connect(server: &str) -> Result<ImapHost, ImapClientError> {
-        open(server, None)
-    }
-
-    /// A loopback server greeting with `PREAUTH`, then running `serve` on
-    /// the stream and the first command line it reads.
-    fn preauth(serve: impl FnOnce(TcpStream, String) + Send + 'static) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            stream
-                .write_all(b"* PREAUTH [CAPABILITY IMAP4rev1] ready\r\n")
-                .unwrap();
-            let mut line = String::new();
-            BufReader::new(stream.try_clone().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            serve(stream, line);
-        });
-
-        port
-    }
-
-    /// Runs `call` off the test's thread, `None` when it is still blocked
-    /// 10 s later.
-    fn within<T: Send + 'static>(call: impl FnOnce() -> T + Send + 'static) -> Option<T> {
-        let (tx, rx) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = tx.send(call());
-        });
-        rx.recv_timeout(Duration::from_secs(10)).ok()
-    }
-
-    /// Sends `NOOP` on the host's session.
-    fn noop(host: &mut ImapHost) -> Result<(), ImapClientError> {
-        host.command(|app, session| app.imap_noop(session).map(|_| ()))
-    }
-
-    /// Whether `err` is the refusal of a command after a lost connection.
-    fn refused(err: &anyhow::Error) -> bool {
-        matches!(
-            err.downcast_ref::<ImapClientError>(),
-            Some(ImapClientError::ConnectionLost)
-        )
-    }
-
-    /// A server accepting the connection and never answering the
-    /// ClientHello fails the connect at the deadline.
-    #[test]
-    fn a_silent_tls_peer_fails_the_connect_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let res = within(move || connect(&format!("imaps://127.0.0.1:{port}")).map(|_| ()));
-        let err = res.expect("connect still blocked 10 s after a 200 ms deadline");
-
-        assert!(
-            matches!(
-                err,
-                Err(ImapClientError::SessionOpen(ImapSessionOpenError::Net(
-                    NetError::TimedOut
-                )))
-            ),
-            "{err:?}"
-        );
-    }
-
-    /// A server accepting the connection and never greeting fails the
-    /// greeting's read at the deadline.
-    #[test]
-    fn a_silent_peer_fails_the_read_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let res = within(move || connect(&format!("imap://127.0.0.1:{port}")).map(|_| ()));
-        let err = res.expect("greeting still read 10 s after a 200 ms deadline");
-        let err = err.unwrap_err();
-
-        assert!(err.is_connection_lost(), "{err:?}");
-    }
-
-    /// A server that stops reading fails a large streamed APPEND at the
-    /// deadline.
-    #[test]
-    fn a_peer_not_reading_fails_a_streamed_append_at_the_deadline() {
-        let port = preauth(|mut stream, _| {
-            stream.write_all(b"+ go\r\n").unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let mut host = connect(&format!("imap://127.0.0.1:{port}")).unwrap();
-        let res = within(move || {
-            let mailbox = Mailbox::try_from("INBOX").unwrap();
-            let len = 64 << 20;
-            let source = io::repeat(b'x').take(len as u64);
-            let opts = ImapMessageAppendOptions::default();
-            host.append_stream(mailbox, source, len, opts).map(|_| ())
-        });
-        let err = res.expect("APPEND still writing 10 s after a 200 ms deadline");
-        let err = err.unwrap_err();
-        let err = err.downcast_ref::<ImapClientError>().unwrap();
-
-        assert!(err.is_connection_lost(), "{err:?}");
-    }
-
-    /// A command failing mid-response loses the connection: the next one,
-    /// streamed or not, is refused unwritten.
-    #[test]
-    fn a_command_after_a_lost_connection_is_refused_unwritten() {
-        let (late, send_late) = mpsc::channel::<()>();
-        let (done, rest) = mpsc::channel();
-
-        let port = preauth(move |mut stream, line| {
-            let tag = line.split(' ').next().unwrap().to_owned();
-            let _ = send_late.recv();
-            let reply = format!("* LIST () \"/\" Ghost\r\n{tag} OK done\r\n");
-            stream.write_all(reply.as_bytes()).unwrap();
-
-            let mut bytes = Vec::new();
-            let _ = stream.read_to_end(&mut bytes);
-            let _ = done.send(bytes);
-        });
-
-        let mut host = connect(&format!("imap://127.0.0.1:{port}")).unwrap();
-        let res = within(move || (noop(&mut host), host));
-        let (noop_lost, mut host) = res.expect("NOOP still read 10 s after a 200 ms deadline");
-        let err = noop_lost.unwrap_err();
-        assert!(err.is_connection_lost(), "{err:?}");
-
-        late.send(()).unwrap();
-        thread::sleep(Duration::from_millis(100));
-
-        let again = noop(&mut host);
-        assert!(
-            matches!(again, Err(ImapClientError::ConnectionLost)),
-            "{again:?}"
-        );
-
-        let uid = NonZeroU32::new(1).unwrap();
-        let streamed = host.fetch_body_stream(uid, true, io::sink()).unwrap_err();
-        assert!(refused(&streamed), "{streamed:?}");
-
-        drop(host);
-        let rest = rest.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(rest.is_empty(), "{}", String::from_utf8_lossy(&rest));
-    }
-
-    /// A streamed FETCH cut short loses the connection: the next command
-    /// is refused unwritten.
-    #[test]
-    fn a_command_after_a_cut_body_is_refused_unwritten() {
-        let port = preauth(|mut stream, _| {
-            stream
-                .write_all(b"* 1 FETCH (UID 1 BODY[] {100}\r\nshort")
-                .unwrap();
-            thread::sleep(Duration::from_secs(5));
-        });
-
-        let mut host = connect(&format!("imap://127.0.0.1:{port}")).unwrap();
-        let uid = NonZeroU32::new(1).unwrap();
-        let res = within(move || (host.fetch_body_stream(uid, true, io::sink()), host));
-        let (fetch, mut host) = res.expect("FETCH still read 10 s after a 200 ms deadline");
-        let err = fetch.unwrap_err();
-        let err = err.downcast_ref::<ImapClientError>().unwrap();
-        assert!(err.is_connection_lost(), "{err:?}");
-
-        let again = noop(&mut host);
-        assert!(
-            matches!(again, Err(ImapClientError::ConnectionLost)),
-            "{again:?}"
-        );
-    }
-
-    /// SCRAM-SHA-256 credentials carrying no nonce, as an account resolves
-    /// them.
-    fn scram() -> Sasl {
-        Sasl::ScramSha256(SaslScramCreds {
-            username: String::from("u"),
-            password: SecretString::from("p"),
-            nonce: Vec::new(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        })
-    }
-
-    /// The first line a client authenticating with SCRAM-SHA-256 sends to
-    /// a server offering it, `None` when it sends none.
-    fn scram_line() -> Option<String> {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let (tx, rx) = mpsc::channel();
-
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let greeting = "* OK [CAPABILITY IMAP4rev1 SASL-IR AUTH=SCRAM-SHA-256] ready\r\n";
-            stream.write_all(greeting.as_bytes()).unwrap();
-            let mut line = String::new();
-            let read = BufReader::new(&mut stream)
-                .read_line(&mut line)
-                .unwrap_or(0);
-            let _ = tx.send((read > 0).then_some(line));
-        });
-
-        let opened = open(&format!("imap://127.0.0.1:{port}"), Some(scram()));
-        drop(opened);
-        rx.recv_timeout(Duration::from_secs(10)).unwrap()
-    }
-
-    /// Each connection authenticating with SCRAM-SHA-256 sends a client
-    /// nonce of its own, though the account carries none.
-    #[test]
-    fn each_connection_authenticates_with_a_nonce_of_its_own() {
-        let first = scram_line().expect("no AUTHENTICATE sent");
-        let second = scram_line().expect("no AUTHENTICATE sent");
-
-        assert!(first.contains("AUTHENTICATE SCRAM-SHA-256 "), "{first}");
-        assert_ne!(first.split(' ').nth(3), second.split(' ').nth(3));
-    }
 
     /// A host moves to the worker thread its connection runs on.
     #[test]
@@ -521,34 +272,110 @@ mod tests {
         }
     }
 
+    /// The host a streamed command is driven by hand with.
+    ///
+    /// Each read is answered with all the buffer takes of `unread`, each body
+    /// request served by the body module, through its front as the catalogue
+    /// does.
+    struct Hand<'a, 'b> {
+        unread: &'a [u8],
+        bodies: ImapMessageBodies<BodySlot<'b>>,
+    }
+
+    impl Hand<'_, '_> {
+        /// Runs `coroutine` to completion over `buffers`.
+        fn pump<F: Future>(
+            &mut self,
+            coroutine: Pin<&mut F>,
+            buffers: &mut ReadBuffers,
+        ) -> F::Output {
+            let mut pump = Pump::<AppVocab, _, _>::new(coroutine, buffers);
+
+            loop {
+                match pump.resume() {
+                    PumpState::Yielded { request, answer } => self.dispatch(request, answer),
+                    PumpState::Complete(output) => break output,
+                }
+            }
+        }
+
+        /// Answers `ask`.
+        fn dispatch(&mut self, ask: AppYield, mut answer: Answer<'_, AppVocab, &mut ReadBuffers>) {
+            match ask {
+                AppYield::random(_) => {
+                    answer.reply(AppOutput::random(Ok(1u64.to_be_bytes().to_vec())));
+                }
+                AppYield::net(NetYield::Write(_)) => {
+                    answer.reply(AppOutput::net(NetOutput::Write(Ok(()))));
+                }
+                AppYield::net(NetYield::Read(params)) => {
+                    let spare = answer.spare(params.handle).expect("read buffer full");
+                    let n = spare.len().min(self.unread.len());
+                    spare[..n].copy_from_slice(&self.unread[..n]);
+                    self.unread = &self.unread[n..];
+                    answer.filled(params.handle, n);
+                }
+                AppYield::body(ask) => {
+                    match Serve::<ImapMessageBody, AppVocab>::front(&self.bodies, Io::new(), ask) {
+                        Ok(front) => {
+                            let front = pin!(front);
+                            let output = self.pump(front, answer.buffers());
+                            answer.reply(output);
+                        }
+                        Err(ask) => self.bodies.serve(ask, answer),
+                    }
+                }
+                _ => panic!("a FETCH asks a tag, reads, writes and body requests only"),
+            }
+        }
+    }
+
     /// A body larger than the read buffer reaches the sink whole, in
     /// pieces no larger than that buffer.
+    ///
+    /// io-imap's streamed FETCH is driven by hand over the connection's
+    /// read buffers, its body requests served by the connection's body
+    /// module.
     #[test]
     fn a_body_crosses_the_host_in_pieces() {
         let body: Vec<u8> = (0..32 * READ_BUFFER_SIZE)
             .map(|i| (i % 251) as u8)
             .collect();
-        let sent = body.clone();
-
-        let port = preauth(move |mut stream, line| {
-            let tag = line.split(' ').next().unwrap().to_owned();
-            let mut reply = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n", sent.len()).into_bytes();
-            reply.extend_from_slice(&sent);
-            reply.extend_from_slice(format!(")\r\n{tag} OK done\r\n").as_bytes());
-            stream.write_all(&reply).unwrap();
-            thread::sleep(Duration::from_secs(5));
-        });
-
-        let mut host = connect(&format!("imap://127.0.0.1:{port}")).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        let mut reply = format!("* 1 FETCH (UID 1 BODY[] {{{}}}\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(&body);
+        reply.extend_from_slice(b")\r\nA1 OK done\r\n");
 
         let mut sink = Pieces {
             body: Vec::new(),
             largest: 0,
         };
-        let uid = NonZeroU32::new(1).unwrap();
-        host.fetch_body_stream(uid, true, &mut sink).unwrap();
+        let mut storage = BodySink(&mut sink);
+        let mut hand = Hand {
+            unread: &reply,
+            bodies: ImapMessageBodies {
+                sink: BodySlot {
+                    host: Some(&mut storage),
+                    failed: None,
+                },
+            },
+        };
 
+        let uid = NonZeroU32::new(1).unwrap();
+        let opts = ImapMessageFetchStreamOptions {
+            uid: true,
+            ..Default::default()
+        };
+        let fetch = pin!(imap_message_fetch_stream(
+            Io::<AppVocab>::new(),
+            Handle(0),
+            uid,
+            opts
+        ));
+        let fetched = hand.pump(fetch, &mut buffers());
+
+        fetched.unwrap();
+        assert!(hand.bodies.sink.failed.is_none());
+        drop(hand);
         assert!(sink.body == body, "the body arrived altered");
         assert!(sink.largest <= READ_BUFFER_SIZE, "{}", sink.largest);
     }

@@ -354,7 +354,7 @@ impl fmt::Display for ConflictResolveOutput {
 mod tests {
     use serde_json::json;
 
-    use super::ConflictBody;
+    use crate::conflict::report::ConflictBody;
 
     /// A body that is not UTF-8 prints its exact bytes in base64 beside
     /// its encoding, one shape whatever the bytes, as a card read does.
@@ -384,7 +384,7 @@ mod tests {
     fn a_partial_capability_prints_as_a_row() {
         use io_pimdir::capability::PimdirPartial;
 
-        use super::{ConflictResolveOutput, PartialCapability};
+        use crate::conflict::report::{ConflictResolveOutput, PartialCapability};
 
         let partial = PimdirPartial {
             capability: String::from("calendar.scheduling"),

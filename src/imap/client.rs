@@ -24,13 +24,16 @@ use io_imap::{
         response::Capability,
     },
 };
-#[cfg(test)]
-use io_sasl::mechanism::Sasl;
 use log::{debug, warn};
-#[cfg(test)]
-use url::Url;
 
-use crate::{account::ImapAccount, config::imap::ImapIdConfig, imap::host::ImapHost};
+use crate::{
+    account::ImapAccount,
+    config::imap::ImapIdConfig,
+    imap::{
+        host::ImapHost,
+        write::{MovePlan, move_plan},
+    },
+};
 
 /// Live IMAP client wrapping the io-imap session on its own host.
 ///
@@ -73,21 +76,6 @@ pub(crate) struct RoundUids {
 }
 
 impl ImapClient {
-    /// Opens a direct IMAP connection to `server`, with no `ID` and the
-    /// advertised `SASL-IR`: what a test server needs.
-    #[cfg(test)]
-    pub fn connect(server: &Url, starttls: bool, sasl: Option<Sasl>) -> Result<Self> {
-        Self::open(&ImapAccount {
-            server: server.clone(),
-            alpn: Vec::new(),
-            starttls,
-            sasl,
-            net: crate::app::net::direct(),
-            sasl_ir: None,
-            auto_id: None,
-        })
-    }
-
     /// Opens the IMAP connection: proxy, TCP/TLS, greeting, SASL, `ID`.
     ///
     /// QRESYNC counts only once `ENABLED` names it: iCloud advertises it,
@@ -130,9 +118,7 @@ impl ImapClient {
                 .inner
                 .command(|app, session| app.imap_extension_enable(session, caps))?
                 .unwrap_or_default();
-            client.qresync = enabled
-                .iter()
-                .any(|cap| cap.to_string().eq_ignore_ascii_case("QRESYNC"));
+            client.qresync = qresync_enabled(&enabled);
             if !client.qresync {
                 debug!("the server advertises QRESYNC and did not enable it");
             }
@@ -165,10 +151,9 @@ impl ImapClient {
         supports_uid_expunge(&self.capabilities)
     }
 
-    /// Whether the server takes `UID MOVE`: it advertises MOVE (RFC 6851) or
-    /// IMAP4rev2 (RFC 9051, where the command is built in).
-    pub fn supports_move(&self) -> bool {
-        supports_move(&self.capabilities)
+    /// How the server moves a UID set to another mailbox.
+    pub fn move_plan(&self) -> MovePlan {
+        move_plan(&self.capabilities)
     }
 
     /// A QRESYNC `SELECT (QRESYNC (uid_validity highest_mod_seq))`: the server
@@ -216,18 +201,26 @@ impl ImapClient {
 ///
 /// imap-types names no IMAP4rev2 variant, so the atom is matched
 /// case-insensitively (RFC 9051 §7.2.2).
-fn supports_uid_expunge(capabilities: &[Capability<'_>]) -> bool {
+pub(crate) fn supports_uid_expunge(capabilities: &[Capability<'_>]) -> bool {
     capabilities.iter().any(|capability| {
         *capability == Capability::UidPlus
             || capability.to_string().eq_ignore_ascii_case("IMAP4rev2")
     })
 }
 
+/// Whether the `ENABLED` answer of an `ENABLE` names QRESYNC (RFC 5161,
+/// RFC 7162 §3.2.3): a server advertising it may still enable nothing.
+fn qresync_enabled(enabled: &[CapabilityEnable<'_>]) -> bool {
+    enabled
+        .iter()
+        .any(|cap| cap.to_string().eq_ignore_ascii_case("QRESYNC"))
+}
+
 /// Whether `capabilities` carry `UID MOVE` (MOVE or IMAP4rev2).
 ///
 /// imap-types names no IMAP4rev2 variant, so the atom is matched
 /// case-insensitively (RFC 9051 §7.2.2).
-fn supports_move(capabilities: &[Capability<'_>]) -> bool {
+pub(crate) fn supports_move(capabilities: &[Capability<'_>]) -> bool {
     capabilities.iter().any(|capability| {
         *capability == Capability::Move || capability.to_string().eq_ignore_ascii_case("IMAP4rev2")
     })
@@ -294,7 +287,7 @@ fn canned_id_value(key: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::imap::client::*;
 
     fn caps(atoms: &[&'static str]) -> Vec<Capability<'static>> {
         atoms
@@ -318,5 +311,19 @@ mod tests {
         assert!(supports_move(&caps(&["IMAP4rev2"])));
         assert!(supports_move(&caps(&["imap4rev2"])));
         assert!(!supports_move(&caps(&["IMAP4rev1", "UIDPLUS", "IDLE"])));
+    }
+
+    /// QRESYNC counts only once the `ENABLED` answer names it.
+    ///
+    /// A server advertising it and enabling nothing (iCloud answers `ENABLE`
+    /// a bare `OK`) reports no change to a QRESYNC `SELECT`, so the delta
+    /// lists the mailbox again.
+    #[test]
+    fn a_delta_lists_an_arrival_where_qresync_is_not_enabled() {
+        let qresync = CapabilityEnable::from(Atom::try_from("QRESYNC").unwrap());
+
+        assert!(!qresync_enabled(&[]));
+        assert!(!qresync_enabled(&[CapabilityEnable::CondStore]));
+        assert!(qresync_enabled(&[CapabilityEnable::CondStore, qresync]));
     }
 }

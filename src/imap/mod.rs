@@ -10,3 +10,4 @@ pub mod client;
 #[cfg(test)]
 pub mod fake;
 pub mod host;
+pub mod write;

@@ -396,7 +396,9 @@ fn refusal_code(err: &Error) -> Option<ErrorCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use anyhow::anyhow;
+
+    use crate::error::*;
 
     #[test]
     fn a_relayed_code_keeps_io_pimdirs_spelling() {
@@ -447,7 +449,7 @@ mod tests {
             String::from("full"),
         ));
         assert_eq!(refusal(&quota), None);
-        assert_eq!(refusal(&anyhow::anyhow!("connection reset")), None);
+        assert_eq!(refusal(&anyhow!("connection reset")), None);
     }
 
     /// A lock file replaced under a run is a failure its caller can act

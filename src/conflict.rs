@@ -423,8 +423,9 @@ mod tests {
             PimdirStatus,
         },
     };
+    use serde_json::json;
 
-    use super::*;
+    use crate::conflict::*;
     #[cfg(any(
         feature = "carddav",
         feature = "caldav",
@@ -642,7 +643,7 @@ mod tests {
 
         let json = serde_json::to_value(ConflictSummary::from(&conflict)).unwrap();
 
-        assert_eq!(json["id"], serde_json::json!(conflict.id.to_string()));
+        assert_eq!(json["id"], json!(conflict.id.to_string()));
     }
 
     /// A body no parser reads is not a decision, whoever wrote it.

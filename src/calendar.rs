@@ -569,7 +569,7 @@ fn is_wall_time(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::calendar::*;
 
     const SERIES: &str = "BEGIN:VCALENDAR\r\n\
         VERSION:2.0\r\n\

@@ -94,29 +94,7 @@ where
     V: NetIo + NetOpenIo + DatagramIo + Yields<NetTlsAccept> + Yields<EnvGet>,
 {
     fn serve<B: HostBuffers>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) {
-        let reads = match &ask {
-            NetYield::Connect(_) | NetYield::Open(_) => {
-                self.exchange.connected = true;
-                false
-            }
-            NetYield::TlsUpgrade(_) => {
-                self.wrote = false;
-                self.exchange.written = false;
-                self.exchange.heard = false;
-                self.exchange.ended = false;
-                false
-            }
-            NetYield::Write(_) => {
-                self.wrote = true;
-                false
-            }
-            NetYield::Read(params) => params.timeout != Some(Duration::ZERO),
-            _ => false,
-        };
-
-        if reads && self.wrote {
-            self.exchange.written = true;
-        }
+        let asked = Asked::of(&ask);
 
         let filled = match &mut self.host {
             NetHost::Std(host) => match ask {
@@ -144,15 +122,9 @@ where
             },
             #[cfg(test)]
             NetHost::Script(server) => server.serve(ask, answer),
-            #[cfg(test)]
-            NetHost::Streams(streams) => streams.serve(ask, answer),
         };
 
-        match filled {
-            Some(0) if reads => self.exchange.ended = true,
-            Some(_) if reads => self.exchange.heard = true,
-            _ => {}
-        }
+        record(&mut self.exchange, &mut self.wrote, asked, filled);
     }
 
     fn front(
@@ -192,10 +164,6 @@ pub enum NetHost {
         allow(dead_code)
     )]
     Script(Server),
-    /// Streams a test serves, one a connection, for the tests.
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
-    Streams(Streams),
 }
 
 /// What one exchange did on the network, as the host answered it.
@@ -213,6 +181,65 @@ pub struct Exchange {
     pub heard: bool,
     /// Whether a read met the end of the stream.
     pub ended: bool,
+}
+
+/// A network request, as the exchange record reads it.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Asked {
+    /// A connect or an open: a new connection.
+    Connect,
+    /// A TLS upgrade, after which the record starts anew: what went before
+    /// was a proxy's handshake.
+    Upgrade,
+    /// A write.
+    Write,
+    /// A read waiting for an answer.
+    Read,
+    /// Anything else, the layer's probe of an idle connection (a read
+    /// asking a zero timeout) included.
+    Other,
+}
+
+impl Asked {
+    /// What `ask` is to the record.
+    pub fn of(ask: &NetYield) -> Self {
+        match ask {
+            NetYield::Connect(_) | NetYield::Open(_) => Self::Connect,
+            NetYield::TlsUpgrade(_) => Self::Upgrade,
+            NetYield::Write(_) => Self::Write,
+            NetYield::Read(params) if params.timeout != Some(Duration::ZERO) => Self::Read,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Records in `exchange` the request `asked`, a read having `filled` that
+/// many octets.
+///
+/// `wrote` tells whether a request was written since the record was last
+/// reset: a read after it means the request went whole.
+pub fn record(exchange: &mut Exchange, wrote: &mut bool, asked: Asked, filled: Option<usize>) {
+    match asked {
+        Asked::Connect => exchange.connected = true,
+        Asked::Upgrade => {
+            *wrote = false;
+            exchange.written = false;
+            exchange.heard = false;
+            exchange.ended = false;
+        }
+        Asked::Write => *wrote = true,
+        Asked::Read => {
+            if *wrote {
+                exchange.written = true;
+            }
+            match filled {
+                Some(0) => exchange.ended = true,
+                Some(_) => exchange.heard = true,
+                None => {}
+            }
+        }
+        Asked::Other => {}
+    }
 }
 
 /// The configuration a connection's catalogue is built from: its
@@ -285,98 +312,113 @@ pub fn direct() -> Arc<NetView> {
     view(profile, NET_TIMEOUT)
 }
 
-/// A stream a test serves a connection over: what is written to it is
-/// served, what it serves is read.
 #[cfg(test)]
-#[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
-pub(crate) trait Duplex: std::io::Read + std::io::Write + Send {}
+mod tests {
+    use std::time::Duration;
 
-#[cfg(test)]
-impl<T: std::io::Read + std::io::Write + Send> Duplex for T {}
+    use io_free::{app::Module, buffer::Handle};
+    use io_net::{NetReadParams, NetWriteParams, NetYield};
+    use io_net_std::view::NetProfileView;
 
-/// The streams of a test network, one a connection, opened in turn.
-#[cfg(test)]
-#[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
-pub struct Streams {
-    /// Opens the stream of the next connection.
-    pub open: Box<dyn FnMut() -> anyhow::Result<Box<dyn Duplex>> + Send>,
-    opened: Vec<Option<Box<dyn Duplex>>>,
-}
+    use crate::app::net::{Asked, Exchange, NetModule, record, timed};
 
-#[cfg(test)]
-#[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
-impl Streams {
-    /// Streams opened by `open`, none yet.
-    pub fn new(open: impl FnMut() -> anyhow::Result<Box<dyn Duplex>> + Send + 'static) -> Self {
-        Self {
-            open: Box::new(open),
-            opened: Vec::new(),
+    /// What the record ends on after `steps`, each a request and what a read
+    /// filled.
+    fn recorded(steps: &[(Asked, Option<usize>)]) -> Exchange {
+        let mut exchange = Exchange::default();
+        let mut wrote = false;
+        for (asked, filled) in steps {
+            record(&mut exchange, &mut wrote, *asked, *filled);
         }
+        exchange
     }
 
-    /// Answers one network request over the streams, giving how many
-    /// octets a read filled.
-    ///
-    /// A read asking a zero timeout, the layer's probe of an idle
-    /// connection, finds nothing there.
-    fn serve<V, B>(&mut self, ask: NetYield, mut answer: Answer<'_, V, B>) -> Option<usize>
-    where
-        V: NetIo,
-        B: HostBuffers,
-    {
-        use std::io;
+    #[test]
+    fn a_read_asking_a_zero_timeout_is_the_probe_and_no_read() {
+        let read = |timeout| {
+            NetYield::Read(NetReadParams {
+                handle: Handle(0),
+                timeout,
+            })
+        };
+        let write = NetYield::Write(NetWriteParams {
+            handle: Handle(0),
+            bytes: Vec::new(),
+        });
 
-        use io_free::buffer::Handle;
-        use io_net::{NetClose, NetError, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
+        assert_eq!(Asked::of(&read(None)), Asked::Read);
+        assert_eq!(Asked::of(&read(Some(Duration::from_secs(1)))), Asked::Read);
+        assert_eq!(Asked::of(&read(Some(Duration::ZERO))), Asked::Other);
+        assert_eq!(Asked::of(&write), Asked::Write);
+        assert_eq!(Asked::of(&NetYield::Close(Handle(0))), Asked::Other);
+    }
 
-        match ask {
-            NetYield::Connect(_) => match (self.open)() {
-                Ok(stream) => {
-                    self.opened.push(Some(stream));
-                    let handle = Handle((self.opened.len() - 1) as u32);
-                    answer.reply(<V as Yields<NetConnect>>::reply(Ok(handle)));
-                }
-                Err(err) => {
-                    let err = NetError::failed(io::Error::other(format!("{err:#}")));
-                    answer.fail::<NetConnect>(err);
-                }
-            },
-            NetYield::TlsUpgrade(_) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
-            NetYield::Close(handle) => {
-                self.opened[handle.0 as usize] = None;
-                answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
-            }
-            NetYield::Write(params) => {
-                let stream = self.opened[params.handle.0 as usize].as_mut();
-                let written = match stream {
-                    Some(stream) => stream.write_all(&params.bytes).map_err(NetError::failed),
-                    None => Err(NetError::Eof),
-                };
-                answer.reply(<V as Yields<NetWrite>>::reply(written));
-            }
-            NetYield::Read(params) => {
-                if params.timeout == Some(Duration::ZERO) {
-                    answer.fail::<NetRead>(NetError::TimedOut);
-                    return None;
-                }
+    #[test]
+    fn a_request_written_then_read_went_whole() {
+        let exchange = recorded(&[(Asked::Write, None), (Asked::Read, None)]);
+        assert!(exchange.written);
+        assert!(!exchange.heard && !exchange.ended && !exchange.connected);
+    }
 
-                let Some(stream) = self.opened[params.handle.0 as usize].as_mut() else {
-                    answer.fail::<NetRead>(NetError::Eof);
-                    return None;
-                };
+    #[test]
+    fn a_write_no_read_followed_did_not_go_whole() {
+        assert!(!recorded(&[(Asked::Write, None)]).written);
+        assert!(!recorded(&[(Asked::Write, None), (Asked::Other, Some(0))]).written);
+        assert!(!recorded(&[(Asked::Read, Some(4))]).written);
+    }
 
-                let spare = answer.spare(params.handle).expect("read buffer full");
-                match stream.read(spare) {
-                    Ok(n) => {
-                        answer.filled(params.handle, n);
-                        return Some(n);
-                    }
-                    Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
-                }
-            }
-            _ => unimplemented!("a test network serves streams only"),
-        }
+    #[test]
+    fn an_octet_read_is_heard_and_none_is_the_end_of_the_stream() {
+        let heard = recorded(&[(Asked::Write, None), (Asked::Read, Some(12))]);
+        assert!(heard.heard && !heard.ended);
 
-        None
+        let ended = recorded(&[(Asked::Write, None), (Asked::Read, Some(0))]);
+        assert!(ended.ended && !ended.heard);
+
+        let probed = recorded(&[(Asked::Other, Some(0)), (Asked::Other, Some(3))]);
+        assert_eq!(probed, Exchange::default(), "the probe is no read");
+    }
+
+    #[test]
+    fn a_tls_upgrade_starts_the_record_of_the_request_anew() {
+        let exchange = recorded(&[
+            (Asked::Connect, None),
+            (Asked::Write, None),
+            (Asked::Read, Some(5)),
+            (Asked::Upgrade, None),
+            (Asked::Read, Some(0)),
+        ]);
+
+        assert!(exchange.connected, "the connection stays new");
+        assert!(!exchange.written, "the proxy's handshake is no request");
+        assert!(!exchange.heard);
+        assert!(exchange.ended);
+    }
+
+    #[test]
+    fn forgetting_resets_the_record() {
+        let profile = NetProfileView::default();
+        let view = timed(profile, Duration::from_secs(1), Duration::from_secs(1));
+        let mut net = <NetModule as Module>::new(view);
+        record(&mut net.exchange, &mut net.wrote, Asked::Write, None);
+        record(&mut net.exchange, &mut net.wrote, Asked::Read, Some(3));
+        assert!(net.exchange.written);
+
+        net.forget();
+        assert_eq!(net.exchange, Exchange::default());
+        record(&mut net.exchange, &mut net.wrote, Asked::Read, None);
+        assert!(!net.exchange.written, "the write before is forgotten");
+    }
+
+    #[test]
+    fn a_timed_view_waits_its_deadlines() {
+        let read = Duration::from_secs(30);
+        let other = Duration::from_secs(60);
+        let view = timed(NetProfileView::default(), read, other);
+
+        assert_eq!(view.read_timeout, Some(read));
+        assert_eq!(view.connect_timeout, Some(other));
+        assert_eq!(view.write_timeout, Some(other));
+        assert_eq!(view.profiles.len(), 1);
     }
 }

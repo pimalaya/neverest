@@ -295,10 +295,11 @@ impl GraphClient {
         reads: bool,
         run: &mut impl FnMut(&mut MsgraphHost) -> Result<MsgraphSendOutput<T>, MsgraphSendError>,
     ) -> Result<T, MsgraphSendError> {
-        if let Some(used) = self.used.filter(|used| used.elapsed() > wire::IDLE) {
+        let now = Instant::now();
+        if let Some(used) = self.used.filter(|_| wire::idle(self.used, now)) {
             debug!(
                 "graph connection idle for {}s, not reused",
-                used.elapsed().as_secs()
+                now.duration_since(used).as_secs()
             );
             if let Err(err) = self.host.fresh() {
                 debug!("cannot close the idle graph connection: {err}");
@@ -310,7 +311,7 @@ impl GraphClient {
             Err(err) => err,
         };
 
-        if !(reads && wire::died(&err, &self.host.exchange())) {
+        if !wire::resend(reads, &err, &self.host.exchange()) {
             if wire::timed_out(&err) {
                 debug!("graph answer timed out, the request is not sent again");
             }
@@ -424,10 +425,7 @@ impl GraphClient {
             GraphKind::Contacts => self.get_contact_stream(id, sink),
             GraphKind::Calendar => self.get_event_stream(collection, id, sink),
         };
-        read.map_err(|err| match chain_not_found(&err) {
-            true => err.context(Gone(id.to_owned())),
-            false => err,
-        })
+        read.map_err(|err| gone(err, id))
     }
 
     /// Creates an item; a message lands in Drafts only, with `flags`.
@@ -534,8 +532,7 @@ impl GraphClient {
             top: Some(FOLDER_PAGE_SIZE),
             ..Default::default()
         };
-        let mut entries = Vec::new();
-        let mut parents = VecDeque::new();
+        let mut walk = FolderWalk::default();
 
         let mut page = self
             .op(|client| {
@@ -545,14 +542,14 @@ impl GraphClient {
             })
             .context("List mail folders error")?;
         loop {
-            parents.extend(fold_folder_page(&mut entries, None, &page.value));
+            walk.fold(None, &page.value);
             let Some(next) = page.next_link else {
                 break;
             };
             page = self.folders_from_link(&next)?;
         }
 
-        while let Some((parent_name, parent_id)) = parents.pop_front() {
+        while let Some((parent_name, parent_id)) = walk.parents.pop_front() {
             let mut page = self
                 .op(|client| {
                     client.app.msgraph_mail_child_folder_list(
@@ -563,8 +560,7 @@ impl GraphClient {
                 })
                 .with_context(|| format!("List child folders of {parent_name} error"))?;
             loop {
-                let nested = fold_folder_page(&mut entries, Some(&parent_name), &page.value);
-                parents.extend(nested);
+                walk.fold(Some(&parent_name), &page.value);
                 let Some(next) = page.next_link else {
                     break;
                 };
@@ -572,6 +568,7 @@ impl GraphClient {
             }
         }
 
+        let entries = walk.entries;
         self.folders = entries.iter().cloned().collect();
 
         debug!("end of graph folder listing");
@@ -637,21 +634,7 @@ impl GraphClient {
     ) -> Result<Vec<String>> {
         let user = user_path(&self.host.session.user_id)?;
 
-        let mut sizes: HashMap<&str, u64> = ids
-            .iter()
-            .filter_map(|id| {
-                let size = self
-                    .sizes
-                    .take(id)
-                    .or_else(|| stored(id).filter(|size| *size > 0))?;
-                Some((*id, size))
-            })
-            .collect();
-        let unstated: Vec<&str> = ids
-            .iter()
-            .copied()
-            .filter(|id| !sizes.contains_key(id))
-            .collect();
+        let (mut sizes, unstated) = known_sizes(ids, &self.sizes, stored);
         let mut gone: Vec<String> = Vec::new();
         if unstated.len() > 1 {
             sizes.extend(self.stated_sizes(&user, &unstated, &mut gone));
@@ -729,10 +712,7 @@ impl GraphClient {
                         &[("$select", "id"), ("$expand", SIZE_EXPAND)],
                     )
                 },
-                |_, body| {
-                    let message = serde_json::from_value::<MsgraphMessage>(body?).ok()?;
-                    message_size(&message)
-                },
+                size_body,
                 |id, size| {
                     sizes.insert(id, size);
                     Ok(())
@@ -818,17 +798,18 @@ impl GraphClient {
                 let Some(mut item) = due.iter().find(|p| p.id == id).cloned() else {
                     continue;
                 };
-                let wait = stated.unwrap_or_else(|| Duration::from_secs(1 << item.sent.min(6)));
-                item.sent += 1;
-                if item.sent > BATCH_RETRY_ROUNDS || wait > self.throttle.max_wait() {
-                    if throttled {
-                        self.throttle.give_up(SystemTime::now() + wait);
+                match reschedule(&mut item.sent, stated, self.throttle.max_wait()) {
+                    Reschedule::After(wait) => {
+                        item.due = Instant::now() + wait;
+                        pending.push(item);
                     }
-                    out.retry.push((item.index, id));
-                    continue;
+                    Reschedule::GiveUp(wait) => {
+                        if throttled {
+                            self.throttle.give_up(SystemTime::now() + wait);
+                        }
+                        out.retry.push((item.index, id));
+                    }
                 }
-                item.due = Instant::now() + wait;
-                pending.push(item);
             }
         }
 
@@ -897,12 +878,7 @@ impl GraphClient {
         mut source: impl Read,
     ) -> Result<WrittenItem> {
         let folder = self.folder_id(mailbox)?;
-        if folder != self.drafts_id()? {
-            let message = format!(
-                "Graph creates every MIME message as a draft, so it appends to Drafts only, not to {mailbox}"
-            );
-            return Err(CodedError::new(ErrorCode::Unsupported, message).into());
-        }
+        drafts_only(mailbox, &folder, &self.drafts_id()?)?;
 
         let mut raw = Vec::new();
         source
@@ -995,14 +971,11 @@ impl GraphClient {
             .with_context(|| format!("Cannot build the URL of message {id}"))?;
         url.query_pairs_mut().append_pair("$select", "id");
 
-        match self.op(|client| {
+        let read = self.op(|client| {
             let request = MsgraphRequest::get(&client.session.http_auth, url.clone());
             client.raw::<MsgraphMessage>(request)
-        }) {
-            Ok(_) => Ok(false),
-            Err(err) if is_not_found(&err) => Ok(true),
-            Err(err) => Err(err).with_context(|| format!("Get message {id} error")),
-        }
+        });
+        gone_read(read).with_context(|| format!("Get message {id} error"))
     }
 
     /// Copies a message into the folder `to`, returning the copy's id.
@@ -1084,11 +1057,7 @@ impl GraphClient {
             Ok(_) => return Ok(()),
             Err(error) => error,
         };
-        let verdict = matches!(
-            &error,
-            MsgraphSendError::Api(_) | MsgraphSendError::UnexpectedRedirect(_)
-        );
-        let unanswered = !verdict && self.host.exchange().written;
+        let unanswered = wire::unanswered(&error, &self.host.exchange());
         Err(SendMimeFailure { error, unanswered })
     }
 }
@@ -1130,32 +1099,133 @@ fn get_requests(ids: &[&str], url: impl Fn(&str) -> String) -> Vec<MsgraphBatchR
         .collect()
 }
 
-/// A mail session over the connections `connect` opens, for a test of
-/// another module driving several connections of one source.
+/// Refuses an append to `mailbox`, of folder id `folder`, unless it is the
+/// Drafts folder `drafts`: Graph creates every MIME message as a draft.
+///
+/// Coded `unsupported`, as the store's gate codes it at enqueue.
+fn drafts_only(mailbox: &str, folder: &str, drafts: &str) -> Result<()> {
+    if folder == drafts {
+        return Ok(());
+    }
+
+    let message = format!(
+        "Graph creates every MIME message as a draft, so it appends to Drafts only, not to {mailbox}"
+    );
+    Err(CodedError::new(ErrorCode::Unsupported, message).into())
+}
+
+/// The breadth-first walk of the mail folders: the `(path, id)` entries
+/// listed so far, and the folders whose children are still to list.
+#[derive(Debug, Default)]
+struct FolderWalk {
+    entries: Vec<(String, String)>,
+    parents: VecDeque<(String, String)>,
+}
+
+impl FolderWalk {
+    /// Folds a page of the folders under `parent`, the top level when
+    /// `None` ([`fold_folder_page`]).
+    fn fold(&mut self, parent: Option<&str>, folders: &[MsgraphMailFolder]) {
+        let nested = fold_folder_page(&mut self.entries, parent, folders);
+        self.parents.extend(nested);
+    }
+}
+
+/// The sizes of `ids` known before any request, and the ids of none.
+///
+/// A size comes from the run's listings (`hints`, each served once), then
+/// the store (`stored`, a zero standing for none).
+fn known_sizes<'a>(
+    ids: &[&'a str],
+    hints: &SizeHints,
+    stored: StoredSize<'_>,
+) -> (HashMap<&'a str, u64>, Vec<&'a str>) {
+    let sizes: HashMap<&str, u64> = ids
+        .iter()
+        .filter_map(|id| {
+            let size = hints
+                .take(id)
+                .or_else(|| stored(id).filter(|size| *size > 0))?;
+            Some((*id, size))
+        })
+        .collect();
+    let unstated = ids
+        .iter()
+        .copied()
+        .filter(|id| !sizes.contains_key(id))
+        .collect();
+
+    (sizes, unstated)
+}
+
+/// The MAPI size a batch body answering a size get states.
+fn size_body(_: &str, body: Option<serde_json::Value>) -> Option<u64> {
+    let message = serde_json::from_value::<MsgraphMessage>(body?).ok()?;
+    message_size(&message)
+}
+
+/// `err`, read of item `id`, marked [`Gone`] when it carries a Graph 404.
+fn gone(err: anyhow::Error, id: &str) -> anyhow::Error {
+    match chain_not_found(&err) {
+        true => err.context(Gone(id.to_owned())),
+        false => err,
+    }
+}
+
+/// Whether a read of a message by id tells it gone: answered 404.
+fn gone_read<T>(read: Result<T, MsgraphSendError>) -> Result<bool, MsgraphSendError> {
+    match read {
+        Ok(_) => Ok(false),
+        Err(err) if is_not_found(&err) => Ok(true),
+        Err(err) => Err(err),
+    }
+}
+
+/// `deleted`, the delete of `what`, done when it, or the read checking its
+/// revision, met a Graph 404: gone from the server already.
+fn deleted_or_gone(deleted: Result<()>, what: &str) -> Result<()> {
+    match deleted {
+        Err(err) if chain_not_found(&err) => {
+            debug!("{what} gone from the server already, its delete counts as done");
+            Ok(())
+        }
+        deleted => deleted,
+    }
+}
+
+/// When a throttled get of a batch goes again.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Reschedule {
+    /// After this wait.
+    After(Duration),
+    /// Never in this run: its rounds are spent or its wait is past the
+    /// run's longest, this one.
+    GiveUp(Duration),
+}
+
+/// When a get throttled `sent` times before, stating `stated`, goes again.
+///
+/// It waits its `Retry-After`, else doubles from a second; past
+/// [`BATCH_RETRY_ROUNDS`] or a wait over `max_wait` it is given up. Counts
+/// the throttle in `sent`.
+fn reschedule(sent: &mut u32, stated: Option<Duration>, max_wait: Duration) -> Reschedule {
+    let wait = stated.unwrap_or_else(|| Duration::from_secs(1 << (*sent).min(6)));
+    *sent += 1;
+
+    if *sent > BATCH_RETRY_ROUNDS || wait > max_wait {
+        Reschedule::GiveUp(wait)
+    } else {
+        Reschedule::After(wait)
+    }
+}
+
 #[cfg(test)]
 impl GraphClient {
-    pub(crate) fn over_streams(
-        connect: impl FnMut() -> Result<Box<dyn crate::app::net::Duplex>> + Send + 'static,
-        sizes: SizeHints,
-        throttle: Arc<Throttle>,
-    ) -> Result<Self> {
-        let token = SecretString::from("token");
-        let host = HttpHost::streamed(connect, session(&token, "me"));
-        Ok(Self::over(GraphKind::Mail, host, sizes, throttle))
-    }
-
-    /// A mail session over a scripted server, one script a connection.
+    /// A session of `kind` over a scripted server, one script a
+    /// connection.
     ///
-    /// It knows `folders` (name, id) already, for a test of another module
-    /// driving a Graph mail source request by request.
-    pub(crate) fn scripted(
-        scripts: Vec<Vec<crate::scripted::Step>>,
-        folders: &[(&str, &str)],
-    ) -> (Self, crate::scripted::Server) {
-        Self::scripted_as(GraphKind::Mail, scripts, folders)
-    }
-
-    /// [`scripted`](Self::scripted), a session of `kind`.
+    /// It knows `folders` (name, id) already, for a test driving a Graph
+    /// source request by request.
     pub(crate) fn scripted_as(
         kind: GraphKind,
         scripts: Vec<Vec<crate::scripted::Step>>,
@@ -1175,19 +1245,6 @@ impl GraphClient {
         }
         (client, server)
     }
-}
-
-#[cfg(test)]
-impl SizeHints {
-    /// Notes `sizes` as a listing would.
-    pub(crate) fn noted(&self, sizes: impl IntoIterator<Item = (String, u64)>) {
-        self.note(sizes);
-    }
-}
-
-#[cfg(test)]
-fn raw_requests(user: &str, ids: &[&str]) -> Vec<MsgraphBatchRequest> {
-    get_requests(ids, |id| format!("/{user}/messages/{id}/$value"))
 }
 
 /// The most octets of stated message size one batch of bodies asks for.
@@ -1374,22 +1431,6 @@ impl<'a> Answered<'a> {
             ..Default::default()
         }
     }
-}
-
-/// Reads the responses of a batch of raw gets sent for `ids`, collecting
-/// the bodies.
-#[cfg(test)]
-fn read_raw_responses<'a>(
-    ids: &[&'a str],
-    responses: MsgraphBatchResponses,
-) -> (HashMap<&'a str, Vec<u8>>, Answered<'a>) {
-    let mut bodies = HashMap::new();
-    let answered = read_responses(ids, responses, raw_body, &mut |id, body| {
-        bodies.insert(id, body);
-        Ok(())
-    })
-    .unwrap();
-    (bodies, answered)
 }
 
 /// Reads the responses of a batch of gets, matched by request id.
@@ -1747,33 +1788,50 @@ mod tests {
     use io_http::coroutine::HttpSendError;
     use io_msgraph::v1::send::MsgraphSendError;
     use io_net::NetError;
-    use io_pimdir::{collection::PimdirScope, summary::PimdirSummary};
+    use io_pimdir::summary::PimdirSummary;
+    use serde_json::json;
 
-    use super::*;
     use crate::{
-        error::Failure,
+        error::{Failure, refusal},
         kind::mail::{parse_body, vectors::VECTORS},
+        msgraph::client::*,
+        sync::invitation,
+        throttle::MAX_WAIT,
     };
 
-    /// An add outside Drafts is coded `unsupported` and sends nothing.
-    ///
-    /// Coded as the store's gate codes it at enqueue, and refused as it
-    /// stands (pimdir SYNC §4): the store holds it rather than retrying.
-    #[test]
-    fn an_add_outside_drafts_is_unsupported() {
-        let (mut client, _server) =
-            GraphClient::scripted(vec![Vec::new()], &[("Archive", "id-archive")]);
-        client.drafts = Some(String::from("id-drafts"));
+    /// The gets of a batch of raw bodies of `ids` for `user`.
+    fn raw_requests(user: &str, ids: &[&str]) -> Vec<MsgraphBatchRequest> {
+        get_requests(ids, |id| format!("/{user}/messages/{id}/$value"))
+    }
 
-        let err = client
-            .add_message("Archive", &[], &b"Subject: x\r\n\r\nbody\r\n"[..])
-            .unwrap_err();
+    /// Reads the responses of a batch of raw gets sent for `ids`, collecting
+    /// the bodies.
+    fn read_raw_responses<'a>(
+        ids: &[&'a str],
+        responses: MsgraphBatchResponses,
+    ) -> (HashMap<&'a str, Vec<u8>>, Answered<'a>) {
+        let mut bodies = HashMap::new();
+        let answered = read_responses(ids, responses, raw_body, &mut |id, body| {
+            bodies.insert(id, body);
+            Ok(())
+        })
+        .unwrap();
+        (bodies, answered)
+    }
 
-        let failure = Failure::of(&err);
-        assert_eq!(failure.code, Some(ErrorCode::Unsupported), "{err:#}");
-        assert!(failure.error.contains("Drafts only"), "{err:#}");
-        let reason = crate::error::refusal(&err).expect("refused as it stands");
-        assert!(reason.contains("appends to Drafts only"), "{reason}");
+    /// The error Graph's answer of `status` and `code` reads as.
+    fn api(status: u16, code: &str) -> MsgraphSendError {
+        MsgraphSendError::Api(Box::new(MsgraphApiError {
+            status,
+            code: code.to_owned(),
+            message: code.to_owned(),
+            ..Default::default()
+        }))
+    }
+
+    /// `err` as the write `context` names it.
+    fn written(err: MsgraphSendError, context: &str) -> anyhow::Error {
+        anyhow::Error::new(err).context(context.to_owned())
     }
 
     #[test]
@@ -1882,10 +1940,8 @@ mod tests {
                 .into_iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case("Message-ID"))
                 .map(|(_, value)| value);
-            let message: MsgraphMessage = serde_json::from_value(
-                serde_json::json!({ "id": "m1", "internetMessageId": stated }),
-            )
-            .unwrap();
+            let message: MsgraphMessage =
+                serde_json::from_value(json!({ "id": "m1", "internetMessageId": stated })).unwrap();
 
             let derivation = message_meta(&message);
             assert_eq!(
@@ -1904,9 +1960,9 @@ mod tests {
     fn headed_row(fields: &[(String, String)]) -> serde_json::Value {
         let headers: Vec<serde_json::Value> = fields
             .iter()
-            .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+            .map(|(name, value)| json!({ "name": name, "value": value }))
             .collect();
-        serde_json::json!({
+        json!({
             "id": "m1",
             "subject": "As Graph decodes it",
             "from": {"emailAddress": {"name": "Decoded", "address": "decoded@example.net"}},
@@ -1951,7 +2007,7 @@ mod tests {
             row["singleValueExtendedProperties"] =
                 size_row("m1", 48_213)["singleValueExtendedProperties"].clone();
             if let Some(mark) = mark {
-                row["hasAttachments"] = serde_json::json!(mark);
+                row["hasAttachments"] = json!(mark);
             }
             named(&serde_json::from_value(row).unwrap())
         };
@@ -1971,7 +2027,7 @@ mod tests {
                     From: Alice@example.org\r\n\
                     To: bob@example.org\r\n\
                     Date: Sat, 1 Aug 2026 12:00:00 +0200\r\n\r\nbody";
-        let message: MsgraphMessage = serde_json::from_value(serde_json::json!({
+        let message: MsgraphMessage = serde_json::from_value(json!({
             "id": "m1",
             "subject": "Stand-up notes",
             "from": {"emailAddress": {"address": "Alice@example.org"}},
@@ -1998,7 +2054,7 @@ mod tests {
     /// empty key landing it last in a descending listing.
     #[test]
     fn a_row_without_a_date_sorts_last() {
-        let message: MsgraphMessage = serde_json::from_value(serde_json::json!({
+        let message: MsgraphMessage = serde_json::from_value(json!({
             "id": "m1",
             "internetMessageId": "<nodate-1@example.org>",
         }))
@@ -2137,7 +2193,7 @@ mod tests {
         let ids = ["m0", "m1", "m2", "m3", "m4"];
         let raw0 = b"Subject: zero\r\n\r\nbody".to_vec();
         let raw2 = b"Subject: two\r\n\r\n\xff\xfe".to_vec();
-        let responses: MsgraphBatchResponses = serde_json::from_value(serde_json::json!({
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({
             "responses": [
                 {
                     "id": "2",
@@ -2191,7 +2247,7 @@ mod tests {
     #[test]
     fn a_batch_body_that_is_not_base64_text_is_left_out() {
         let ids = ["m0", "m1"];
-        let responses: MsgraphBatchResponses = serde_json::from_value(serde_json::json!({
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({
             "responses": [
                 { "id": "0", "status": 200, "body": { "subject": "json" } },
                 { "id": "1", "status": 200, "body": "not base64!" },
@@ -2244,7 +2300,7 @@ mod tests {
     /// a 429 or a 503 is a throttle, the one that gives the source up.
     #[test]
     fn a_failed_batch_body_is_retried_without_reading_as_a_throttle() {
-        let responses: MsgraphBatchResponses = serde_json::from_value(serde_json::json!({
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({
             "responses": [
                 { "id": "0", "status": 500 },
                 { "id": "1", "status": 504 },
@@ -2254,7 +2310,7 @@ mod tests {
         let (_, answer) = read_raw_responses(&["m0", "m1"], responses);
         assert_eq!(answer.retry, [("m0", None, false), ("m1", None, false)]);
 
-        let responses: MsgraphBatchResponses = serde_json::from_value(serde_json::json!({
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({
             "responses": [
                 { "id": "0", "status": 502 },
                 { "id": "1", "status": 503 },
@@ -2272,81 +2328,8 @@ mod tests {
         GraphClient::scripted_as(kind, scripts, &[])
     }
 
-    fn session(scripts: Vec<Vec<Step>>) -> (GraphClient, Server) {
-        session_of(GraphKind::Mail, scripts)
-    }
-
-    /// Mail folders are listed at every depth, a `/` in a folder's own name
-    /// escaped.
-    ///
-    /// So a top-level `A/B` and the child `B` of `A` stay two collections.
-    /// Listed two levels deep, `Inbox/Projects/2026` was never synced.
-    #[test]
-    fn mail_folders_are_listed_at_every_depth() {
-        let page = |folders: serde_json::Value| Step::ok(serde_json::json!({ "value": folders }));
-        let (mut client, _) = session(vec![vec![
-            page(serde_json::json!([
-                { "id": "inbox", "displayName": "Inbox", "childFolderCount": 1 },
-                { "id": "a", "displayName": "A", "childFolderCount": 1 },
-                { "id": "a-slash-b", "displayName": "A/B", "childFolderCount": 0 },
-            ])),
-            page(serde_json::json!([
-                { "id": "projects", "displayName": "Projects", "childFolderCount": 1 },
-            ])),
-            page(serde_json::json!([
-                { "id": "b", "displayName": "B", "childFolderCount": 0 },
-            ])),
-            page(serde_json::json!([
-                { "id": "y2026", "displayName": "2026", "childFolderCount": 0 },
-            ])),
-        ]]);
-
-        let listed: BTreeMap<String, (String, String)> = client
-            .list_collections(false)
-            .unwrap()
-            .into_iter()
-            .map(|collection| (collection.id.clone(), (collection.name, collection.id)))
-            .collect();
-
-        let ids: Vec<&str> = listed.keys().map(String::as_str).collect();
-        assert_eq!(
-            ids,
-            [
-                "A",
-                "A%2FB",
-                "A/B",
-                "Inbox",
-                "Inbox/Projects",
-                "Inbox/Projects/2026"
-            ]
-        );
-        assert_eq!(listed["A%2FB"].0, "A/B");
-        assert_eq!(client.folder_id("A%2FB").unwrap(), "a-slash-b");
-        assert_eq!(client.folder_id("A/B").unwrap(), "b");
-        assert_eq!(client.folder_id("Inbox/Projects/2026").unwrap(), "y2026");
-    }
-
-    /// An invitation's failure read off the host parks as 1.0.0 parked it:
-    /// a status naming the request, not a stale base.
-    #[test]
-    fn an_invitation_failure_parks_by_its_status_through_the_host() {
-        let cases = [
-            (400, "ErrorInvalidRequest", true),
-            (403, "ErrorAccessDenied", true),
-            (412, "ErrorIrresolvableConflict", false),
-        ];
-
-        for (status, code, parks) in cases {
-            let (mut client, _server) =
-                session_of(GraphKind::Calendar, vec![vec![Step::error(status, code)]]);
-            let err = client.delete_item("c1", None).unwrap_err();
-            let failure = crate::sync::invitation::Failure::classify(err);
-            assert_eq!(failure.parks(), parks, "{status} {code}");
-        }
-    }
-
     fn inbox() -> Step {
-        Step::ok(serde_json::json!({ "id": "id-inbox", "displayName": "Inbox" }))
+        Step::ok(json!({ "id": "id-inbox", "displayName": "Inbox" }))
     }
 
     fn get_inbox(client: &mut GraphClient) -> Result<MsgraphMailFolder, MsgraphSendError> {
@@ -2373,150 +2356,16 @@ mod tests {
 
     const GET_INBOX: &str = "GET /v1.0/me/mailFolders/inbox";
 
-    /// Graph closed the connection while it idled.
-    ///
-    /// A `GET` meeting its end of stream, or a reset, before any byte of an
-    /// answer goes again once, on a new connection.
-    #[test]
-    fn a_get_on_a_connection_closed_while_it_idled_is_sent_again_once() {
-        for dead in [Step::EndUnseen, Step::ResetUnseen] {
-            let (mut client, server) = session(vec![vec![inbox(), dead], vec![inbox()]]);
-
-            get_inbox(&mut client).unwrap();
-            assert_eq!(get_inbox(&mut client).unwrap().id, "id-inbox");
-            assert_eq!(
-                lines(&server),
-                [vec![GET_INBOX, GET_INBOX], vec![GET_INBOX]],
-                "sent again on a second connection"
-            );
-        }
-    }
-
-    /// Sent again once only: a second dead connection fails the request, and
-    /// is not reused.
-    #[test]
-    fn a_get_is_sent_again_once_only() {
-        let (mut client, server) = session(vec![
-            vec![inbox(), Step::EndUnseen],
-            vec![Step::Close],
-            vec![inbox()],
-        ]);
-
-        get_inbox(&mut client).unwrap();
-        assert!(get_inbox(&mut client).is_err());
-        assert_eq!(
-            lines(&server),
-            [vec![GET_INBOX, GET_INBOX], vec![GET_INBOX]]
-        );
-
-        get_inbox(&mut client).unwrap();
-        assert_eq!(lines(&server).len(), 3);
-    }
-
-    /// A request that writes (a move is a `POST`) is never sent again, even
-    /// on a connection that died before answering: it may have landed.
-    #[test]
-    fn a_post_on_a_dead_connection_is_not_sent_again() {
-        let (mut client, server) = session(vec![vec![inbox(), Step::EndUnseen], vec![inbox()]]);
-        client
-            .folders
-            .insert(String::from("Archive"), String::from("id-archive"));
-
-        get_inbox(&mut client).unwrap();
-        let err = client.move_messages("Archive", &["m1"]).unwrap_err();
-        assert!(format!("{err:#}").contains("Move message m1"), "{err:#}");
-        assert_eq!(lines(&server)[0][1], "POST /v1.0/me/messages/m1/move");
-        assert_eq!(lines(&server).len(), 1, "no second connection");
-
-        get_inbox(&mut client).unwrap();
-        assert_eq!(lines(&server)[1], [GET_INBOX], "the next request reopens");
-    }
-
-    /// A JSON batch of gets reads only, so it goes again like a `GET`.
-    #[test]
-    fn a_batch_of_gets_on_a_dead_connection_is_sent_again() {
-        let answer = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(b"Subject: a\r\n\r\nA") },
-        ]});
-        let (mut client, server) = session(vec![
-            vec![inbox(), Step::ResetUnseen],
-            vec![Step::ok(answer)],
-        ]);
-
-        get_inbox(&mut client).unwrap();
-        client.sizes.note([(String::from("m0"), 15)]);
-        let mut bodies = Vec::new();
-        client
-            .fetch_messages(
-                "Inbox",
-                &["m0"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, sink: Vec<u8>| {
-                    bodies.push((id.to_owned(), sink));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(
-            bodies,
-            [(String::from("m0"), b"Subject: a\r\n\r\nA".to_vec())]
-        );
-        assert_eq!(lines(&server)[1], ["POST /v1.0/$batch"]);
-    }
-
-    /// A batch of gets lost on the connection it opened is not sent again:
-    /// only a reused connection may have died before it.
-    #[test]
-    fn a_batch_of_gets_lost_on_a_fresh_connection_is_not_sent_again() {
-        let answer = serde_json::json!({ "responses": [] });
-        let (mut client, server) = session(vec![vec![Step::ResetUnseen], vec![Step::ok(answer)]]);
-        let requests = get_requests(&["m0"], |id| format!("/me/messages/{id}/$value"));
-
-        let batch = client.send(Request::Idempotent, true, |graph| {
-            graph.app.msgraph_batch(&mut graph.session, &requests)
-        });
-
-        assert!(batch.is_err());
-        assert_eq!(
-            lines(&server),
-            [vec!["POST /v1.0/$batch"]],
-            "no second connection"
-        );
-    }
-
-    /// A batch of gets cut off once its answer began is not sent again: the
-    /// server read it, and may still be at work on it.
-    #[test]
-    fn a_batch_of_gets_cut_mid_answer_is_not_sent_again() {
-        let begun = Step::Reply(b"HTTP/1.1 200 OK\r\nContent-Len".to_vec());
-        let script = vec![inbox(), begun, Step::ResetUnseen];
-        let answer = serde_json::json!({ "responses": [] });
-        let (mut client, server) = session(vec![script, vec![Step::ok(answer)]]);
-        let requests = get_requests(&["m0"], |id| format!("/me/messages/{id}/$value"));
-
-        get_inbox(&mut client).unwrap();
-        let batch = client.send(Request::Idempotent, true, |graph| {
-            graph.app.msgraph_batch(&mut graph.session, &requests)
-        });
-
-        assert!(batch.is_err());
-        assert_eq!(
-            lines(&server),
-            [vec![GET_INBOX, "POST /v1.0/$batch"]],
-            "no second connection"
-        );
-    }
-
     /// A read that timed out may be a server still at work on the request.
     ///
     /// It is not sent again, and the connection, whose answer may still
     /// come, is not reused.
     #[test]
     fn a_timed_out_read_is_not_sent_again_and_its_connection_is_dropped() {
-        let (mut client, server) =
-            session(vec![vec![inbox(), Step::Timeout, inbox()], vec![inbox()]]);
+        let (mut client, server) = session_of(
+            GraphKind::Mail,
+            vec![vec![inbox(), Step::Timeout, inbox()], vec![inbox()]],
+        );
 
         get_inbox(&mut client).unwrap();
         let err = get_inbox(&mut client).unwrap_err();
@@ -2529,156 +2378,6 @@ mod tests {
             [vec![GET_INBOX, GET_INBOX], vec![GET_INBOX]],
             "the late answer is never read as the next request's"
         );
-    }
-
-    /// The first request of a connection that ends gets the server's
-    /// answer: a fresh connection is not one that idled.
-    #[test]
-    fn a_fresh_connection_that_ends_is_not_tried_again() {
-        let (mut client, server) = session(vec![vec![Step::Close], vec![inbox()]]);
-
-        assert!(get_inbox(&mut client).is_err());
-        assert_eq!(lines(&server).len(), 1);
-    }
-
-    /// A connection idle past a minute is dropped before the next request,
-    /// below the two minutes after which Graph closes it.
-    #[test]
-    fn an_idle_connection_is_not_reused() {
-        let (mut client, server) = session(vec![vec![inbox(), inbox()], vec![inbox()]]);
-
-        get_inbox(&mut client).unwrap();
-        client.used = Instant::now().checked_sub(wire::IDLE + Duration::from_secs(1));
-        get_inbox(&mut client).unwrap();
-
-        assert_eq!(lines(&server), [vec![GET_INBOX], vec![GET_INBOX]]);
-    }
-
-    /// A refusal is a whole answer, which keeps the connection.
-    ///
-    /// An answer read to the end of the stream, or one closing the
-    /// connection, does not.
-    #[test]
-    fn a_connection_is_reused_only_after_a_whole_answer() {
-        let (mut client, server) = session(vec![
-            vec![
-                Step::error(404, "ErrorItemNotFound"),
-                inbox(),
-                Step::Reply(b"HTTP/1.1 200 OK\r\n\r\n{\"id\":\"x\"}".to_vec()),
-            ],
-            vec![Step::Reply(
-                b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 10\r\n\r\n{\"id\":\"x\"}"
-                    .to_vec(),
-            )],
-            vec![inbox()],
-        ]);
-
-        assert!(get_inbox(&mut client).is_err());
-        get_inbox(&mut client).unwrap();
-        get_inbox(&mut client).unwrap();
-        get_inbox(&mut client).unwrap();
-        get_inbox(&mut client).unwrap();
-
-        assert_eq!(
-            lines(&server).iter().map(Vec::len).collect::<Vec<_>>(),
-            [3, 1, 1]
-        );
-    }
-
-    /// A push removing `\Flagged` patches the follow-up status alone.
-    ///
-    /// pimdir SYNC §4: another client marking the message unread after the
-    /// listing keeps it unread.
-    #[test]
-    fn a_flag_push_patches_only_what_it_changes() {
-        let (mut client, server) = session(vec![vec![Step::ok(serde_json::json!({ "id": "m1" }))]]);
-
-        let flagged = Flag::from_iana(IanaFlag::Flagged);
-        client.update_flags(&["m1"], &[], &[flagged]).unwrap();
-
-        let written = server.written(0);
-        let body = written.rsplit("\r\n\r\n").next().unwrap_or_default();
-        let patch: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(
-            patch,
-            serde_json::json!({ "flag": { "flagStatus": "notFlagged" } })
-        );
-    }
-
-    /// A push naming no flag Graph maps sends nothing.
-    #[test]
-    fn a_flag_push_naming_nothing_graph_maps_sends_nothing() {
-        let (mut client, server) = session(vec![vec![]]);
-
-        client
-            .update_flags(&["m1"], &[Flag::from_raw("$Work")], &[])
-            .unwrap();
-
-        assert!(server.requests().iter().all(Vec::is_empty));
-    }
-
-    /// A flag set, a move or a delete on a message gone from the server
-    /// counts as done; a copy of it stays an error.
-    #[test]
-    fn a_write_on_a_message_gone_counts_as_done_but_a_copy() {
-        let gone = || Step::error(404, "ErrorItemNotFound");
-        let (mut client, server) = session(vec![vec![gone(), gone(), gone(), gone(), gone()]]);
-        client
-            .folders
-            .insert(String::from("Archive"), String::from("id-archive"));
-
-        client
-            .update_flags(&["m1"], &[Flag::from_iana(IanaFlag::Seen)], &[])
-            .unwrap();
-        client.move_messages("Archive", &["m2"]).unwrap();
-        client.delete_item("m3", None).unwrap();
-        let Err(err) = client.copy_message("Archive", "m4") else {
-            panic!("a copy of a message gone is an error");
-        };
-        assert!(format!("{err:#}").contains("404"), "{err:#}");
-
-        assert_eq!(
-            lines(&server)[0],
-            [
-                "PATCH /v1.0/me/messages/m1",
-                "POST /v1.0/me/messages/m2/move",
-                "GET /v1.0/me/messages/m2",
-                "DELETE /v1.0/me/messages/m3",
-                "POST /v1.0/me/messages/m4/copy",
-            ]
-        );
-    }
-
-    /// A move answered 404 while the message is still there names a
-    /// destination Graph no longer knows: an error.
-    #[test]
-    fn a_move_to_a_folder_gone_stays_an_error() {
-        let (mut client, _) = session(vec![vec![
-            Step::error(404, "ErrorItemNotFound"),
-            Step::ok(serde_json::json!({ "id": "m1" })),
-        ]]);
-        client
-            .folders
-            .insert(String::from("Archive"), String::from("id-archive"));
-
-        let err = client.move_messages("Archive", &["m1"]).unwrap_err();
-        assert!(format!("{err:#}").contains("Move message m1"), "{err:#}");
-    }
-
-    /// A contact or an event gone from the server is deleted already,
-    /// whether the delete or the read checking its revision meets the 404.
-    #[test]
-    fn a_contact_or_an_event_gone_counts_as_deleted() {
-        for kind in [GraphKind::Contacts, GraphKind::Calendar] {
-            let gone = || Step::error(404, "ErrorItemNotFound");
-            let (mut client, server) = session_of(kind, vec![vec![gone(), gone()]]);
-
-            client.delete_item("c1", None).unwrap();
-            client.delete_item("c2", Some("ck-1")).unwrap();
-            assert_eq!(lines(&server)[0].len(), 2);
-            assert!(lines(&server)[0][0].starts_with("DELETE "));
-            assert!(lines(&server)[0][1].starts_with("GET "));
-        }
     }
 
     /// Batches hold at most twenty gets and 4 MiB stated, in the order
@@ -2733,383 +2432,11 @@ mod tests {
         }
     }
 
-    fn raw_reply(raw: &[u8]) -> Step {
-        let mut reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
-            raw.len()
-        )
-        .into_bytes();
-        reply.extend_from_slice(raw);
-        Step::Reply(reply)
-    }
-
     fn size_row(id: &str, size: u64) -> serde_json::Value {
-        serde_json::json!({
+        json!({
             "id": id,
             "singleValueExtendedProperties": [{ "id": "Integer 0xe08", "value": size.to_string() }],
         })
-    }
-
-    /// The sizes the listing stated plan the batches.
-    ///
-    /// A lone message of no stated size is read alone, without asking its
-    /// size, as one past a mebibyte; every body is committed byte for byte.
-    #[test]
-    fn bodies_follow_the_sizes_the_listing_stated() {
-        let body = |id: &str| format!("Subject: {id}\r\n\r\nbody of {id}").into_bytes();
-        let answer = serde_json::json!({ "responses": [
-            { "id": "1", "status": 200, "body": STANDARD.encode(body("m1")) },
-            { "id": "0", "status": 200, "body": STANDARD.encode(body("m0")) },
-        ]});
-        let (mut client, server) = session(vec![vec![
-            raw_reply(&body("big")),
-            raw_reply(&body("m2")),
-            Step::ok(answer),
-        ]]);
-        client.sizes.note([
-            (String::from("m0"), 2_000),
-            (String::from("big"), 5_000_000),
-            (String::from("m1"), 3_000),
-        ]);
-
-        let mut bodies = Vec::new();
-        client
-            .fetch_messages(
-                "Inbox",
-                &["m0", "big", "m1", "m2"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, sink: Vec<u8>| {
-                    bodies.push((id.to_owned(), sink));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(
-            bodies,
-            [
-                (String::from("big"), body("big")),
-                (String::from("m2"), body("m2")),
-                (String::from("m1"), body("m1")),
-                (String::from("m0"), body("m0")),
-            ]
-        );
-        assert_eq!(
-            lines(&server)[0],
-            [
-                "GET /v1.0/me/messages/big/$value",
-                "GET /v1.0/me/messages/m2/$value",
-                "POST /v1.0/$batch",
-            ]
-        );
-        assert!(client.sizes.take("m0").is_none(), "a size serves once");
-    }
-
-    /// Messages of no stated size are asked theirs first, twenty a batch,
-    /// with the MAPI size expanded; one Graph states none for is read alone.
-    #[test]
-    fn sizes_unstated_are_asked_before_the_bodies() {
-        let body = |id: &str| format!("Subject: {id}\r\n\r\n{id}").into_bytes();
-        let sizes = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": size_row("m0", 100) },
-            { "id": "1", "status": 200, "body": size_row("m1", 3_000_000) },
-            { "id": "2", "status": 200, "body": { "id": "m2" } },
-            { "id": "3", "status": 200, "body": size_row("m3", 200) },
-        ]});
-        let bodies = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(body("m0")) },
-            { "id": "1", "status": 200, "body": STANDARD.encode(body("m3")) },
-        ]});
-        let (mut client, server) = session(vec![vec![
-            Step::ok(sizes),
-            raw_reply(&body("m1")),
-            raw_reply(&body("m2")),
-            Step::ok(bodies),
-        ]]);
-
-        let mut fetched = Vec::new();
-        client
-            .fetch_messages(
-                "Inbox",
-                &["m0", "m1", "m2", "m3"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, _: Vec<u8>| {
-                    fetched.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(fetched, ["m1", "m2", "m0", "m3"]);
-        assert_eq!(
-            lines(&server)[0],
-            [
-                "POST /v1.0/$batch",
-                "GET /v1.0/me/messages/m1/$value",
-                "GET /v1.0/me/messages/m2/$value",
-                "POST /v1.0/$batch",
-            ]
-        );
-        let written = server.written(0);
-        assert!(
-            written.contains(
-                "/me/messages/m0?%24select=id&%24expand=singleValueExtendedProperties%28%24filter%3Did+eq+%27Integer+0x0E08%27%29"
-            ),
-            "{written}"
-        );
-    }
-
-    /// The sizes the store records plan the batches of a resumed
-    /// hydration: no size is asked first.
-    #[test]
-    fn the_sizes_the_store_records_spare_the_size_batch() {
-        let body = |id: &str| format!("Subject: {id}\r\n\r\n{id}").into_bytes();
-        let bodies = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(body("m0")) },
-            { "id": "1", "status": 200, "body": STANDARD.encode(body("m1")) },
-        ]});
-        let (mut client, server) = session(vec![vec![Step::ok(bodies)]]);
-
-        let stored = |id: &str| Some(if id == "m0" { 100 } else { 200 });
-        let mut fetched = Vec::new();
-        let gone = client
-            .fetch_messages(
-                "Inbox",
-                &["m0", "m1"],
-                &stored,
-                |_| Ok(Vec::new()),
-                |id, _, _: Vec<u8>| {
-                    fetched.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(fetched, ["m0", "m1"]);
-        assert!(gone.is_empty());
-        assert_eq!(lines(&server)[0], ["POST /v1.0/$batch"], "the bodies alone");
-    }
-
-    /// A message Graph answers 404, asked its size, in a batch or alone,
-    /// is answered gone, and the fetch goes on.
-    #[test]
-    fn a_message_gone_is_answered_gone() {
-        let body = |id: &str| format!("Subject: {id}\r\n\r\n{id}").into_bytes();
-        let missing = || serde_json::json!({ "error": { "code": "ErrorItemNotFound" } });
-        let sizes = serde_json::json!({ "responses": [
-            { "id": "0", "status": 404, "body": missing() },
-            { "id": "1", "status": 200, "body": size_row("m3", 100) },
-        ]});
-        let bodies = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(body("m3")) },
-            { "id": "1", "status": 404, "body": missing() },
-            { "id": "2", "status": 200, "body": STANDARD.encode(body("m2")) },
-        ]});
-        let (mut client, server) = session(vec![vec![
-            Step::ok(sizes),
-            Step::error(404, "ErrorItemNotFound"),
-            Step::ok(bodies),
-        ]]);
-
-        let stored = |id: &str| match id {
-            "m1" | "m2" => Some(100),
-            "m4" => Some(2 * 1024 * 1024),
-            _ => None,
-        };
-        let mut fetched = Vec::new();
-        let gone = client
-            .fetch_messages(
-                "Inbox",
-                &["m0", "m3", "m1", "m2", "m4"],
-                &stored,
-                |_| Ok(Vec::new()),
-                |id, _, _: Vec<u8>| {
-                    fetched.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        let mut gone = gone;
-        gone.sort();
-        assert_eq!(gone, ["m0", "m1", "m4"]);
-        assert_eq!(fetched, ["m3", "m2"]);
-        let mut asked = lines(&server)[0].clone();
-        asked.sort();
-        assert_eq!(
-            asked,
-            [
-                "GET /v1.0/me/messages/m4/$value",
-                "POST /v1.0/$batch",
-                "POST /v1.0/$batch",
-            ]
-        );
-    }
-
-    /// A message read alone and answered 404 is [`Gone`]; another refusal
-    /// is not.
-    #[test]
-    fn a_message_read_alone_and_gone_is_gone() {
-        let (mut client, _server) = session(vec![vec![
-            Step::error(404, "ErrorItemNotFound"),
-            Step::error(403, "ErrorAccessDenied"),
-        ]]);
-        let err = client
-            .get_item_stream("Inbox", "m1", Vec::new())
-            .unwrap_err();
-        assert!(Gone::is(&err), "{err:#}");
-        let err = client
-            .get_item_stream("Inbox", "m1", Vec::new())
-            .unwrap_err();
-        assert!(!Gone::is(&err), "{err:#}");
-    }
-
-    /// A write Graph refuses is coded by its `error.code`, then by its
-    /// status; any other refusal is left uncoded.
-    #[test]
-    fn a_refused_write_is_coded_by_its_error_code_and_status() {
-        let cases = [
-            (403, "ErrorAccessDenied", Some(ErrorCode::PermissionDenied)),
-            (403, "ErrorQuotaExceeded", Some(ErrorCode::QuotaExceeded)),
-            (507, "ErrorStorageFull", Some(ErrorCode::QuotaExceeded)),
-            (400, "ErrorInvalidRequest", None),
-        ];
-        let seen = [Flag::from_iana(IanaFlag::Seen)];
-
-        for (status, code, expected) in cases {
-            let (mut client, _server) = session(vec![vec![Step::error(status, code)]]);
-            let err = client.update_flags(&["m1"], &seen, &[]).unwrap_err();
-
-            let failure = Failure::of(&err);
-            assert_eq!(failure.code, expected, "{status} {code}: {err:#}");
-            assert_eq!(failure.error, "Update flags of m1 error", "{err:#}");
-        }
-    }
-
-    /// A write answered 400, or 403 for rights, is refused as it stands.
-    ///
-    /// On mail, contacts and events alike; a stale base (409, 412) and a
-    /// quota (`ErrorQuotaExceeded`) stay rejected (pimdir SYNC §4).
-    #[test]
-    fn a_write_refused_as_it_stands_is_told_by_its_status() {
-        let cases = [
-            (400, "ErrorInvalidRequest", true),
-            (403, "ErrorAccessDenied", true),
-            (409, "ErrorIrresolvableConflict", false),
-            (412, "ErrorIrresolvableConflict", false),
-            (403, "ErrorQuotaExceeded", false),
-        ];
-        let seen = [Flag::from_iana(IanaFlag::Seen)];
-
-        for (status, code, refused) in cases {
-            let (mut client, _server) = session(vec![vec![Step::error(status, code)]]);
-            let err = client.update_flags(&["m1"], &seen, &[]).unwrap_err();
-            let reason = crate::error::refusal(&err);
-            assert_eq!(reason.is_some(), refused, "mail {status} {code}: {err:#}");
-
-            for kind in [GraphKind::Contacts, GraphKind::Calendar] {
-                let (mut client, _server) = session_of(kind, vec![vec![Step::error(status, code)]]);
-                let err = client.delete_item("c1", None).unwrap_err();
-                let reason = crate::error::refusal(&err);
-                assert_eq!(
-                    reason.is_some(),
-                    refused,
-                    "{kind:?} {status} {code}: {err:#}"
-                );
-            }
-        }
-    }
-
-    /// Each throttled get of a batch waits its own `Retry-After`.
-    ///
-    /// One asking for no wait goes in the next batch at once, one asking for
-    /// a second in the batch after, alone.
-    #[test]
-    fn a_throttled_get_waits_its_own_retry_after() {
-        let first = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(b"Subject: 0\r\n\r\n0") },
-            { "id": "1", "status": 429, "headers": { "Retry-After": "0" } },
-            { "id": "2", "status": 503, "headers": { "Retry-After": "1" } },
-        ]});
-        let one = |text: &[u8]| {
-            Step::ok(serde_json::json!({ "responses": [
-                { "id": "0", "status": 200, "body": STANDARD.encode(text) },
-            ]}))
-        };
-        let (mut client, server) = session(vec![vec![
-            Step::ok(first),
-            one(b"Subject: 1\r\n\r\n1"),
-            one(b"Subject: 2\r\n\r\n2"),
-        ]]);
-
-        let start = Instant::now();
-        let mut delivered = Vec::new();
-        let answer = client
-            .batch_get(
-                &["m0", "m1", "m2"],
-                |id| format!("/me/messages/{id}/$value"),
-                raw_body,
-                |id, _| {
-                    delivered.push((id, start.elapsed()));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        let ids: Vec<&str> = delivered.iter().map(|(id, _)| *id).collect();
-        assert_eq!(ids, ["m0", "m1", "m2"]);
-        assert!(
-            delivered[1].1 < Duration::from_millis(900),
-            "m1 did not wait for m2"
-        );
-        assert!(
-            delivered[2].1 >= Duration::from_secs(1),
-            "m2 waited its own second"
-        );
-        assert!(answer.retry.is_empty());
-        assert!(client.throttle.gave_up().is_none());
-
-        let written = server.written(0);
-        let batches: Vec<&str> = written.split("POST /v1.0/$batch").skip(1).collect();
-        assert_eq!(batches.len(), 3);
-        assert!(batches[1].contains("/me/messages/m1/$value"));
-        assert!(!batches[1].contains("/me/messages/m2/$value"));
-        assert!(batches[2].contains("/me/messages/m2/$value"));
-    }
-
-    /// A get asking to wait longer than neverest does is not sent again.
-    ///
-    /// The source gives up until the wait is over, and every get left goes
-    /// to the next run.
-    #[test]
-    fn a_throttled_get_asking_too_long_a_wait_gives_the_source_up() {
-        let first = serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": STANDARD.encode(b"Subject: 0\r\n\r\n0") },
-            { "id": "1", "status": 429, "headers": { "Retry-After": "0" } },
-            { "id": "2", "status": 429, "headers": { "Retry-After": "3600" } },
-        ]});
-        let (mut client, server) = session(vec![vec![Step::ok(first)]]);
-
-        let mut delivered = Vec::new();
-        let answer = client
-            .batch_get(
-                &["m0", "m1", "m2"],
-                |id| format!("/me/messages/{id}/$value"),
-                raw_body,
-                |id, _| {
-                    delivered.push(id);
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(delivered, ["m0"]);
-        assert_eq!(answer.retry, [(1, "m1"), (2, "m2")]);
-        let until = client.throttle.gave_up().expect("the source gave up");
-        assert!(until > SystemTime::now() + Duration::from_secs(3000));
-        assert_eq!(lines(&server)[0].len(), 1, "nothing sent past the give-up");
     }
 
     /// The octets an answer held while it was read are measured: its base64
@@ -3118,7 +2445,7 @@ mod tests {
     fn a_batch_answer_measures_what_it_held() {
         let raw = vec![b'x'; 3_000];
         let encoded = STANDARD.encode(&raw);
-        let responses: MsgraphBatchResponses = serde_json::from_value(serde_json::json!({
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({
             "responses": [
                 { "id": "0", "status": 200, "body": encoded },
                 { "id": "1", "status": 200, "body": encoded },
@@ -3148,234 +2475,374 @@ mod tests {
         );
     }
 
-    /// A request whose write meets a connection the server closed (a broken
-    /// pipe) never reached it: a `GET` goes again on a new connection.
-    #[test]
-    fn a_get_whose_write_breaks_on_a_closed_connection_is_sent_again() {
-        let (mut client, server) = session(vec![vec![inbox(), Step::Broken], vec![inbox()]]);
-
-        get_inbox(&mut client).unwrap();
-        get_inbox(&mut client).unwrap();
-        assert_eq!(lines(&server), [vec![GET_INBOX], vec![GET_INBOX]]);
-    }
-
-    /// A whole-folder delta asks for the size `$expand`; refused, it asks
-    /// again without it, and the session no longer asks for it.
-    #[test]
-    fn a_delta_refusing_the_size_expand_is_asked_without_it() {
-        let page = || {
-            Step::ok(serde_json::json!({
-                "value": [],
-                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/id-inbox/messages/delta?$deltatoken=a",
-            }))
-        };
-        let (mut client, server) =
-            session(vec![vec![Step::error(400, "BadRequest"), page(), page()]]);
-        client
-            .folders
-            .insert(String::from("Inbox"), String::from("id-inbox"));
-
-        use mail::MailWire;
-        client.delta_first("Inbox", mail::SUMMARY_SELECT).unwrap();
-        client.delta_first("Inbox", mail::SUMMARY_SELECT).unwrap();
-
-        let requests = server.requests().remove(0);
-        assert_eq!(requests.len(), 3);
-        assert!(requests[0].contains("%24expand="), "{}", requests[0]);
-        assert!(!requests[1].contains("%24expand="), "{}", requests[1]);
-        assert!(!requests[2].contains("%24expand="), "{}", requests[2]);
-    }
-
-    /// A band head refused its size `$expand` asks again without it.
+    /// An add outside Drafts is coded `unsupported`, before anything is
+    /// sent; one to Drafts goes.
     ///
-    /// It lists by arrival, newest first, from the instant asked, with the
-    /// summary; the session no longer asks for the `$expand` after.
+    /// Coded as the store's gate codes it at enqueue, and refused as it
+    /// stands (pimdir SYNC §4): the store holds it rather than retrying.
     #[test]
-    fn a_head_refusing_the_size_expand_is_asked_without_it() {
-        let page = || Step::ok(serde_json::json!({ "value": [] }));
-        let (mut client, server) =
-            session(vec![vec![Step::error(400, "BadRequest"), page(), page()]]);
-        client
-            .folders
-            .insert(String::from("Inbox"), String::from("id-inbox"));
+    fn an_add_outside_drafts_is_unsupported() {
+        let err = drafts_only("Archive", "id-archive", "id-drafts").unwrap_err();
 
-        use mail::MailWire;
-        client
-            .received_first("Inbox", "2026-10-11T10:00:00Z")
-            .unwrap();
-        client
-            .received_first("Inbox", "2026-10-11T10:00:00Z")
-            .unwrap();
+        let failure = Failure::of(&err);
+        assert_eq!(failure.code, Some(ErrorCode::Unsupported), "{err:#}");
+        assert!(failure.error.contains("Drafts only"), "{err:#}");
+        let reason = refusal(&err).expect("refused as it stands");
+        assert!(reason.contains("appends to Drafts only"), "{reason}");
 
-        let requests = server.requests().remove(0);
-        assert_eq!(requests.len(), 3);
-        for request in &requests {
-            assert!(
-                request.starts_with("GET /v1.0/me/mailFolders/id-inbox/messages?"),
-                "{request}"
-            );
-            assert!(
-                request.contains("%24filter=receivedDateTime+ge+2026-10-11T10%3A00%3A00Z"),
-                "{request}"
-            );
-            assert!(
-                request.contains("%24orderby=receivedDateTime+desc"),
-                "{request}"
-            );
-            assert!(request.contains("%24top=512"), "{request}");
-        }
-        assert!(requests[0].contains("%24expand="), "{}", requests[0]);
-        assert!(!requests[1].contains("%24expand="), "{}", requests[1]);
-        assert!(!requests[2].contains("%24expand="), "{}", requests[2]);
+        assert!(drafts_only("Drafts", "id-drafts", "id-drafts").is_ok());
     }
 
-    /// Every read naming a member selects its header fields (STORAGE A.1).
+    /// Mail folders are listed at every depth, a `/` in a folder's own name
+    /// escaped.
     ///
-    /// A band page, a listing by arrival, a whole-folder delta, a summary
-    /// batch and a summary read by id; the pass closing a round under a scope
-    /// names none, and selects none.
+    /// So a top-level `A/B` and the child `B` of `A` stay two collections.
+    /// Listed two levels deep, `Inbox/Projects/2026` was never synced.
     #[test]
-    fn every_read_naming_a_member_selects_its_header_fields() {
-        let vector = &VECTORS[0];
-        let page = || Step::ok(serde_json::json!({ "value": [] }));
-        let delta = || {
-            Step::ok(serde_json::json!({
-                "value": [],
-                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/id-inbox/messages/delta?$deltatoken=a",
-            }))
+    fn mail_folders_are_listed_at_every_depth() {
+        let page = |folders: serde_json::Value| -> Vec<MsgraphMailFolder> {
+            serde_json::from_value(folders).unwrap()
         };
-        let batch = Step::ok(serde_json::json!({ "responses": [
-            { "id": "0", "status": 200, "body": headed_row(&vector.fields()) },
-        ]}));
-        let (mut client, server) = session(vec![vec![
-            page(),
-            page(),
-            delta(),
-            delta(),
-            batch,
-            Step::ok(headed_row(&vector.fields())),
-        ]]);
-        client
-            .folders
-            .insert(String::from("Inbox"), String::from("id-inbox"));
+        let children = |id: &str| match id {
+            "inbox" => {
+                json!([{ "id": "projects", "displayName": "Projects", "childFolderCount": 1 }])
+            }
+            "a" => json!([{ "id": "b", "displayName": "B", "childFolderCount": 0 }]),
+            "projects" => json!([{ "id": "y2026", "displayName": "2026", "childFolderCount": 0 }]),
+            id => panic!("{id} holds no child folder"),
+        };
 
-        use mail::MailWire;
-        client
-            .band_first("Inbox", &PimdirScope::unbounded())
-            .unwrap();
-        client
-            .received_first("Inbox", "2026-10-11T10:00:00Z")
-            .unwrap();
-        client.delta_first("Inbox", mail::SUMMARY_SELECT).unwrap();
-        client.delta_first("Inbox", mail::IDS_SELECT).unwrap();
-        let read = client.metas(&["m1"]).unwrap();
-        let fetched = client.fetch_summaries("Inbox", &["m1"]).unwrap();
-
-        let requests = server.requests().remove(0);
-        assert_eq!(requests.len(), 6);
-        for request in &requests[..3] {
-            assert!(request.contains("internetMessageHeaders"), "{request}");
+        let mut walk = FolderWalk::default();
+        walk.fold(
+            None,
+            &page(json!([
+                { "id": "inbox", "displayName": "Inbox", "childFolderCount": 1 },
+                { "id": "a", "displayName": "A", "childFolderCount": 1 },
+                { "id": "a-slash-b", "displayName": "A/B", "childFolderCount": 0 },
+            ])),
+        );
+        let mut asked = Vec::new();
+        while let Some((name, id)) = walk.parents.pop_front() {
+            walk.fold(Some(&name), &page(children(&id)));
+            asked.push(id);
         }
-        assert!(
-            !requests[3].contains("internetMessageHeaders"),
-            "{}",
-            requests[3]
+
+        assert_eq!(asked, ["inbox", "a", "projects"], "breadth first");
+        let folders: HashMap<String, String> = walk.entries.iter().cloned().collect();
+        let mut ids: Vec<&str> = folders.keys().map(String::as_str).collect();
+        ids.sort();
+        assert_eq!(
+            ids,
+            [
+                "A",
+                "A%2FB",
+                "A/B",
+                "Inbox",
+                "Inbox/Projects",
+                "Inbox/Projects/2026"
+            ]
+        );
+        assert_eq!(folder_display("A%2FB"), "A/B");
+        assert_eq!(lookup_folder(&folders, "A%2FB").unwrap(), "a-slash-b");
+        assert_eq!(lookup_folder(&folders, "a/b").unwrap(), "b");
+        assert_eq!(
+            lookup_folder(&folders, "Inbox/Projects/2026").unwrap(),
+            "y2026"
+        );
+    }
+
+    /// An invitation's failed delete parks as 1.0.0 parked it: a status
+    /// naming the request, not a stale base.
+    #[test]
+    fn an_invitation_failure_parks_by_its_status_through_the_host() {
+        let cases = [
+            (400, "ErrorInvalidRequest", true),
+            (403, "ErrorAccessDenied", true),
+            (412, "ErrorIrresolvableConflict", false),
+        ];
+
+        for (status, code, parks) in cases {
+            let err = written(api(status, code), "Delete event c1 error");
+            let err = deleted_or_gone(Err(err), "event c1").unwrap_err();
+            let failure = invitation::Failure::classify(err);
+            assert_eq!(failure.parks(), parks, "{status} {code}");
+        }
+    }
+
+    /// A push removing `\Flagged` patches the follow-up status alone.
+    ///
+    /// pimdir SYNC §4: another client marking the message unread after the
+    /// listing keeps it unread.
+    #[test]
+    fn a_flag_push_patches_only_what_it_changes() {
+        let flagged = Flag::from_iana(IanaFlag::Flagged);
+        let patch = flags_delta(&[], &[flagged]).unwrap();
+        let patch = serde_json::to_value(&patch).unwrap();
+        assert_eq!(patch, json!({ "flag": { "flagStatus": "notFlagged" } }));
+
+        let seen = Flag::from_iana(IanaFlag::Seen);
+        let patch = flags_delta(&[seen], &[]).unwrap();
+        assert_eq!(
+            serde_json::to_value(&patch).unwrap(),
+            json!({ "isRead": true })
+        );
+    }
+
+    /// A push naming no flag Graph maps patches nothing, so sends nothing.
+    #[test]
+    fn a_flag_push_naming_nothing_graph_maps_sends_nothing() {
+        assert!(flags_delta(&[Flag::from_raw("$Work")], &[]).is_none());
+        assert!(flags_delta(&[], &[Flag::from_iana(IanaFlag::Draft)]).is_none());
+    }
+
+    /// A 404 tells a message gone, so a flag set or a delete counts as
+    /// done; nothing else does.
+    #[test]
+    fn a_write_on_a_message_gone_counts_as_done_but_a_copy() {
+        assert!(is_not_found(&api(404, "ErrorItemNotFound")));
+        assert!(!is_not_found(&api(403, "ErrorAccessDenied")));
+        assert!(!is_not_found(&api(410, "SyncStateNotFound")));
+
+        let net = MsgraphSendError::Send(HttpSendError::Net(NetError::Eof));
+        assert!(!is_not_found(&net));
+
+        let gone = written(
+            api(404, "ErrorItemNotFound"),
+            "Copy message m4 to Archive error",
+        );
+        assert!(chain_not_found(&gone));
+        assert!(format!("{gone:#}").contains("404"), "{gone:#}");
+    }
+
+    /// A move answered 404 counts as done only when a read of the message
+    /// answers 404 too: one still there names a destination gone, an error.
+    #[test]
+    fn a_move_to_a_folder_gone_stays_an_error() {
+        let read: Result<(), MsgraphSendError> = Ok(());
+        assert!(!gone_read(read).unwrap());
+        assert!(gone_read::<()>(Err(api(404, "ErrorItemNotFound"))).unwrap());
+        assert!(gone_read::<()>(Err(api(403, "ErrorAccessDenied"))).is_err());
+    }
+
+    /// A contact or an event gone from the server is deleted already,
+    /// whether the delete or the read checking its revision meets the 404.
+    #[test]
+    fn a_contact_or_an_event_gone_counts_as_deleted() {
+        for what in ["contact", "event"] {
+            let deleted = written(
+                api(404, "ErrorItemNotFound"),
+                &format!("Delete {what} c1 error"),
+            );
+            deleted_or_gone(Err(deleted), what).unwrap();
+
+            let read = written(
+                api(404, "ErrorItemNotFound"),
+                &format!("Get {what} c2 error"),
+            );
+            deleted_or_gone(Err(read), what).unwrap();
+
+            let stale = written(api(412, "ErrorIrresolvableConflict"), "Delete error");
+            assert!(deleted_or_gone(Err(stale), what).is_err());
+            deleted_or_gone(Ok(()), what).unwrap();
+        }
+    }
+
+    /// The sizes the listing stated plan the batches, each serving once.
+    ///
+    /// A message of no stated size is read alone, as one past a mebibyte.
+    #[test]
+    fn bodies_follow_the_sizes_the_listing_stated() {
+        let hints = SizeHints::default();
+        hints.note([
+            (String::from("m0"), 2_000),
+            (String::from("big"), 5_000_000),
+            (String::from("m1"), 3_000),
+        ]);
+        let ids = ["m0", "big", "m1", "m2"];
+
+        let (sizes, unstated) = known_sizes(&ids, &hints, &|_| None);
+        assert_eq!(unstated, ["m2"]);
+        assert_eq!(
+            plan(&ids, |id| sizes.get(id).copied()),
+            [
+                Fetch::Alone("big"),
+                Fetch::Alone("m2"),
+                Fetch::Batch(vec!["m0", "m1"]),
+            ]
+        );
+        assert!(hints.take("m0").is_none(), "a size serves once");
+    }
+
+    /// Messages of no stated size are asked theirs, the MAPI size expanded;
+    /// one Graph states none for is left out, to be read alone.
+    #[test]
+    fn sizes_unstated_are_asked_before_the_bodies() {
+        let url = batch_url(
+            "me/messages/m0",
+            &[("$select", "id"), ("$expand", SIZE_EXPAND)],
         );
         assert_eq!(
-            requests[5],
-            format!(
-                "GET /v1.0/me/messages/m1?%24select={}&%24expand=singleValueExtendedProperties%28%24filter%3Did+eq+%27Integer+0x0E08%27%29",
-                mail::SUMMARY_SELECT.replace(',', "%2C")
-            )
+            url,
+            "/me/messages/m0?%24select=id&%24expand=singleValueExtendedProperties%28%24filter%3Did+eq+%27Integer+0x0E08%27%29"
         );
 
-        let written = server.written(0);
-        let batched = written
-            .split("POST /v1.0/$batch")
-            .nth(1)
-            .and_then(|batch| batch.split("GET /v1.0/me/messages/m1").next())
-            .unwrap_or_default();
-        assert!(batched.contains("internetMessageHeaders"), "{batched}");
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({ "responses": [
+            { "id": "0", "status": 200, "body": size_row("m0", 100) },
+            { "id": "1", "status": 200, "body": size_row("m1", 3_000_000) },
+            { "id": "2", "status": 200, "body": { "id": "m2" } },
+            { "id": "3", "status": 200, "body": size_row("m3", 200) },
+        ]}))
+        .unwrap();
+        let mut sizes = HashMap::new();
+        let ids = ["m0", "m1", "m2", "m3"];
+        read_responses(&ids, responses, size_body, &mut |id, size| {
+            sizes.insert(id, size);
+            Ok(())
+        })
+        .unwrap();
 
-        assert_eq!(read.len(), 1);
-        vector.assert_named(&message_meta(&read[0]));
-        assert_eq!(fetched.len(), 1);
-        vector.assert_named(&fetched[0].1);
+        let expected = HashMap::from([("m0", 100), ("m1", 3_000_000), ("m3", 200)]);
+        assert_eq!(sizes, expected);
     }
 
-    const SEND_MAIL: &str = "POST /v1.0/me/sendMail";
-
-    fn accepted() -> Step {
-        Step::Reply(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n".to_vec())
-    }
-
-    fn send_mail(client: &mut GraphClient) -> Result<(), SendMimeFailure> {
-        client.send_mime(b"Subject: hi\r\n\r\nhi")
-    }
-
-    /// A send answered, whatever the status, carries its verdict.
+    /// The sizes the store records plan a resumed hydration: none is left
+    /// to ask, a zero standing for none.
     #[test]
-    fn a_send_answered_is_settled_whatever_the_status() {
-        let (mut client, _) = session(vec![vec![accepted()]]);
-        send_mail(&mut client).unwrap();
+    fn the_sizes_the_store_records_spare_the_size_batch() {
+        let stored = |id: &str| match id {
+            "m0" => Some(100),
+            "m1" => Some(200),
+            _ => Some(0),
+        };
 
-        let (mut client, server) = session(vec![vec![Step::error(503, "ServiceUnavailable")]]);
-        let failure = send_mail(&mut client).unwrap_err();
-        let err = &failure.error;
-        assert_eq!(err.status(), Some(503));
-        assert!(!failure.unanswered, "a status answers the request");
-        assert_eq!(lines(&server), [vec![SEND_MAIL]], "a 503 is not sent again");
+        let (sizes, unstated) = known_sizes(&["m0", "m1"], &SizeHints::default(), &stored);
+        assert_eq!(sizes, HashMap::from([("m0", 100), ("m1", 200)]));
+        assert!(unstated.is_empty());
+
+        let (_, unstated) = known_sizes(&["m2"], &SizeHints::default(), &stored);
+        assert_eq!(unstated, ["m2"]);
     }
 
-    /// A send written whole, then cut off unanswered, may have been taken.
-    ///
-    /// The connection ends with no answer or one cut short: never sent
-    /// again, and told unanswered.
+    /// A message Graph answers 404 in a batch is answered gone, and the
+    /// batch goes on.
     #[test]
-    fn a_send_written_whole_and_not_answered_whole_is_unanswered() {
-        let cut = Step::Reply(b"HTTP/1.1 202 Acc".to_vec());
-        for (dead, after) in [
-            (Step::EndUnseen, vec![]),
-            (Step::ResetUnseen, vec![]),
-            (Step::Timeout, vec![]),
-            (cut, vec![Step::Close]),
-        ] {
-            let mut script = vec![inbox(), dead];
-            script.extend(after);
-            let (mut client, server) = session(vec![script, vec![accepted()]]);
+    fn a_message_gone_is_answered_gone() {
+        let missing = json!({ "error": { "code": "ErrorItemNotFound" } });
+        let responses: MsgraphBatchResponses = serde_json::from_value(json!({ "responses": [
+            { "id": "0", "status": 200, "body": STANDARD.encode(b"Subject: m3\r\n\r\nm3") },
+            { "id": "1", "status": 404, "body": missing },
+            { "id": "2", "status": 200, "body": STANDARD.encode(b"Subject: m2\r\n\r\nm2") },
+        ]}))
+        .unwrap();
 
-            get_inbox(&mut client).unwrap();
-            let failure = send_mail(&mut client).unwrap_err();
-            assert!(failure.unanswered, "{failure:?}");
-            assert_eq!(
-                lines(&server),
-                [vec![GET_INBOX, SEND_MAIL]],
-                "a send is never sent again on a new connection"
-            );
+        let (bodies, answer) = read_raw_responses(&["m3", "m1", "m2"], responses);
+        assert_eq!(answer.gone, ["m1"]);
+        let mut read: Vec<&str> = bodies.keys().copied().collect();
+        read.sort();
+        assert_eq!(read, ["m2", "m3"]);
+    }
+
+    /// A message read alone and answered 404 is [`Gone`]; another refusal
+    /// is not.
+    #[test]
+    fn a_message_read_alone_and_gone_is_gone() {
+        let err = written(api(404, "ErrorItemNotFound"), "Get raw message m1 error");
+        assert!(Gone::is(&gone(err, "m1")));
+
+        let err = written(api(403, "ErrorAccessDenied"), "Get raw message m1 error");
+        assert!(!Gone::is(&gone(err, "m1")));
+    }
+
+    /// A write Graph refuses is coded by its `error.code`, then by its
+    /// status; any other refusal is left uncoded.
+    #[test]
+    fn a_refused_write_is_coded_by_its_error_code_and_status() {
+        let cases = [
+            (403, "ErrorAccessDenied", Some(ErrorCode::PermissionDenied)),
+            (403, "ErrorQuotaExceeded", Some(ErrorCode::QuotaExceeded)),
+            (507, "ErrorStorageFull", Some(ErrorCode::QuotaExceeded)),
+            (429, "TooManyRequests", Some(ErrorCode::RateLimited)),
+            (400, "ErrorInvalidRequest", None),
+        ];
+
+        for (status, code, expected) in cases {
+            let err = written(api(status, code), "Update flags of m1 error");
+
+            let failure = Failure::of(&err);
+            assert_eq!(failure.code, expected, "{status} {code}: {err:#}");
+            assert_eq!(failure.error, "Update flags of m1 error", "{err:#}");
         }
     }
 
-    /// A send refused before any request went nowhere, whatever the
-    /// exchange before it wrote.
+    /// A write answered 400, or 403 for rights, is refused as it stands.
+    ///
+    /// On mail, contacts and events alike; a stale base (409, 412) and a
+    /// quota (`ErrorQuotaExceeded`) stay rejected (pimdir SYNC §4).
     #[test]
-    fn a_send_refused_before_any_request_is_answered_as_never_sent() {
-        let (mut client, server) = session(vec![vec![inbox(), accepted()]]);
+    fn a_write_refused_as_it_stands_is_told_by_its_status() {
+        let cases = [
+            (400, "ErrorInvalidRequest", true),
+            (403, "ErrorAccessDenied", true),
+            (409, "ErrorIrresolvableConflict", false),
+            (412, "ErrorIrresolvableConflict", false),
+            (403, "ErrorQuotaExceeded", false),
+        ];
+        let contexts = [
+            "Update flags of m1 error",
+            "Delete contact c1 error",
+            "Delete event c1 error",
+        ];
 
-        get_inbox(&mut client).unwrap();
-        client.host.session.user_id = String::from("..");
-        let failure = send_mail(&mut client).unwrap_err();
-
-        assert!(!failure.unanswered, "{failure:?}");
-        assert_eq!(lines(&server), [vec![GET_INBOX]], "nothing sent");
+        for (status, code, refused) in cases {
+            for context in contexts {
+                let err = written(api(status, code), context);
+                let reason = refusal(&err);
+                assert_eq!(reason.is_some(), refused, "{context} {status} {code}");
+            }
+        }
     }
 
-    /// A send whose request could not be written went nowhere.
+    /// Each throttled get of a batch waits its own `Retry-After`, else
+    /// doubles from a second.
     #[test]
-    fn a_send_not_written_whole_is_answered_as_never_sent() {
-        let (mut client, _) = session(vec![vec![inbox(), Step::Broken], vec![accepted()]]);
+    fn a_throttled_get_waits_its_own_retry_after() {
+        let max = MAX_WAIT;
+        let mut sent = 0;
+        let now = reschedule(&mut sent, Some(Duration::ZERO), max);
+        assert_eq!(now, Reschedule::After(Duration::ZERO));
+        assert_eq!(sent, 1);
 
-        get_inbox(&mut client).unwrap();
-        let failure = send_mail(&mut client).unwrap_err();
-        assert!(!failure.unanswered, "{failure:?}");
+        let mut sent = 0;
+        let second = Some(Duration::from_secs(1));
+        assert_eq!(
+            reschedule(&mut sent, second, max),
+            Reschedule::After(Duration::from_secs(1))
+        );
+
+        let mut sent = 2;
+        assert_eq!(
+            reschedule(&mut sent, None, max),
+            Reschedule::After(Duration::from_secs(4))
+        );
+    }
+
+    /// A get asking to wait longer than the run does, or throttled past the
+    /// rounds, is given up: the source gives up until the wait is over.
+    #[test]
+    fn a_throttled_get_asking_too_long_a_wait_gives_the_source_up() {
+        let max = Duration::from_secs(600);
+        let hour = Duration::from_secs(3600);
+        let mut sent = 0;
+        assert_eq!(
+            reschedule(&mut sent, Some(hour), max),
+            Reschedule::GiveUp(hour)
+        );
+
+        let mut sent = BATCH_RETRY_ROUNDS;
+        let wait = Some(Duration::from_secs(1));
+        assert_eq!(
+            reschedule(&mut sent, wait, max),
+            Reschedule::GiveUp(Duration::from_secs(1))
+        );
     }
 }

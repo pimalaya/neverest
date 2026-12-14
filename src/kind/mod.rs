@@ -313,7 +313,7 @@ fn wrapped_in(body: &[u8], component: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::kind::*;
 
     #[test]
     fn an_ordinary_key_is_its_own_hint_and_mints_nothing() {

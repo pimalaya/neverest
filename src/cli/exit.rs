@@ -75,8 +75,9 @@ impl From<Exit> for ExitCode {
 #[cfg(test)]
 mod tests {
     use anyhow::anyhow;
+    use serde_json::json;
 
-    use super::*;
+    use crate::cli::exit::*;
     use crate::{
         error::Failure,
         sync::{
@@ -265,10 +266,10 @@ mod tests {
         assert_eq!(ExitCode::from(Exit::Conflicted), ExitCode::from(3));
 
         let json = serde_json::to_value(&report).unwrap();
-        assert_eq!(json["submitted"], serde_json::json!([]));
+        assert_eq!(json["submitted"], json!([]));
         assert_eq!(
             json["errors"],
-            serde_json::json!([{
+            json!([{
                 "id": null,
                 "code": null,
                 "error": "unconfirmed: Reached unexpected EOF",
@@ -309,7 +310,7 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(
             json["throttled"],
-            serde_json::json!([{ "source": "gmail", "until": "2026-10-07T10:00:00Z" }])
+            json!([{ "source": "gmail", "until": "2026-10-07T10:00:00Z" }])
         );
     }
 
@@ -337,7 +338,7 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(
             json["coverage"],
-            serde_json::json!([{
+            json!([{
                 "source": "imap",
                 "collection": "INBOX",
                 "since": "2026-09-07T00:00:00Z",
@@ -348,7 +349,7 @@ mod tests {
         );
         assert_eq!(
             json["downloaded"],
-            serde_json::json!([{ "source": "imap", "bytes": 2048 }])
+            json!([{ "source": "imap", "bytes": 2048 }])
         );
 
         report.coverage[0].round = Some(OpenRound {
@@ -360,7 +361,7 @@ mod tests {
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(
             json["coverage"][0]["round"],
-            serde_json::json!({
+            json!({
                 "since": "2025-10-07T00:00:00Z",
                 "until": null,
                 "startedAt": "2026-10-07T10:05:00Z",
@@ -400,7 +401,7 @@ mod tests {
         assert_eq!(Exit::from(&report), Exit::Conflicted);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["absences"],
-            serde_json::json!([{
+            json!([{
                 "side": "imap",
                 "collection": "INBOX",
                 "absent": 24,
@@ -445,7 +446,7 @@ mod tests {
         assert_eq!(Exit::from(&report), Exit::Conflicted);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["unreadable"],
-            serde_json::json!([{ "side": "caldav", "collection": "work", "count": 2 }])
+            json!([{ "side": "caldav", "collection": "work", "count": 2 }])
         );
     }
 
@@ -467,7 +468,7 @@ mod tests {
         assert_eq!(Exit::from(&report), Exit::Success);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["overruled"],
-            serde_json::json!([{
+            json!([{
                 "side": null,
                 "collection": "work",
                 "id": null,
@@ -500,7 +501,7 @@ mod tests {
         assert_eq!(Exit::from(&report), Exit::Success);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["clipped"],
-            serde_json::json!([{
+            json!([{
                 "side": "msgraph-calendar",
                 "collection": "cal",
                 "id": "S",
@@ -531,7 +532,7 @@ mod tests {
         assert_eq!(Exit::from(&report), Exit::Incomplete);
         assert_eq!(
             serde_json::to_value(&report).unwrap()["unanswered"],
-            serde_json::json!([{ "side": "caldav", "collection": "work", "count": 3 }])
+            json!([{ "side": "caldav", "collection": "work", "count": 3 }])
         );
         assert!(report.to_string().contains("got no answer from the server"));
     }

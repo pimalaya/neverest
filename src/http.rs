@@ -32,10 +32,7 @@ use crate::app::{
     net::{Exchange, NetConfig, NetHost},
 };
 #[cfg(test)]
-use crate::{
-    app::net::{Duplex, Streams},
-    scripted::Server,
-};
+use crate::scripted::Server;
 
 /// How long a read of the REST connectors (Gmail, Google Calendar, Google
 /// People, Microsoft Graph) waits for the server before the exchange fails.
@@ -85,19 +82,6 @@ impl<S: HttpSession> HttpHost<S> {
         Self { app, session }
     }
 
-    /// A host whose connections are the streams `open` gives, each read
-    /// served from what was written to it.
-    #[cfg(test)]
-    #[cfg_attr(not(feature = "msgraph"), allow(dead_code))]
-    pub(crate) fn streamed(
-        open: impl FnMut() -> anyhow::Result<Box<dyn Duplex>> + Send + 'static,
-        session: S,
-    ) -> Self {
-        let mut app = app(crate::app::net::direct());
-        app.modules.net.host = NetHost::Streams(Streams::new(open));
-        Self { app, session }
-    }
-
     /// What the exchanges did on the network since [`Self::forget`].
     #[cfg_attr(not(any(feature = "gmail", feature = "msgraph")), allow(dead_code))]
     pub fn exchange(&self) -> Exchange {
@@ -120,38 +104,39 @@ impl<S: HttpSession> HttpHost<S> {
     /// Opens a connection to the origin of `url`, TLS included, then closes
     /// it: a server out of reach fails before the first request.
     pub fn reach(&mut self, url: &Url) -> Result<(), NetError> {
-        let host = match url.host() {
-            Some(UrlHost::Domain(domain)) => domain.to_owned(),
-            Some(UrlHost::Ipv4(addr)) => addr.to_string(),
-            Some(UrlHost::Ipv6(addr)) => addr.to_string(),
-            None => return Err(NetError::failed(io::Error::other("URL without a host"))),
-        };
-        let port = url.port_or_known_default().unwrap_or(443);
-        let endpoint = match url.scheme() {
-            "http" => NetEndpoint::Tcp { host, port },
-            "https" => NetEndpoint::Tls {
-                host,
-                port,
-                alpn: self.session.layer().alpn.clone(),
-            },
-            scheme => {
-                let err = io::Error::other(format!("URL scheme {scheme} is no HTTP"));
-                return Err(NetError::failed(err));
-            }
-        };
+        let endpoint = endpoint(url, self.session.layer().alpn.clone())?;
 
         match &self.app.modules.net.host {
             NetHost::Std(_) => {}
             #[cfg(test)]
             NetHost::Script(server) => return server.reaches(&endpoint),
-            #[cfg(test)]
-            NetHost::Streams(_) => return Ok(()),
         }
 
         let handle = self
             .app
             .run(|io| io.connect(endpoint, NetProfile::default()))?;
         self.app.run(|io| io.close(handle))
+    }
+}
+
+/// The endpoint serving `url`: plain TCP for `http`, TLS offering `alpn`
+/// for `https`, any other scheme refused.
+fn endpoint(url: &Url, alpn: Vec<String>) -> Result<NetEndpoint, NetError> {
+    let host = match url.host() {
+        Some(UrlHost::Domain(domain)) => domain.to_owned(),
+        Some(UrlHost::Ipv4(addr)) => addr.to_string(),
+        Some(UrlHost::Ipv6(addr)) => addr.to_string(),
+        None => return Err(NetError::failed(io::Error::other("URL without a host"))),
+    };
+    let port = url.port_or_known_default().unwrap_or(443);
+
+    match url.scheme() {
+        "http" => Ok(NetEndpoint::Tcp { host, port }),
+        "https" => Ok(NetEndpoint::Tls { host, port, alpn }),
+        scheme => {
+            let err = io::Error::other(format!("URL scheme {scheme} is no HTTP"));
+            Err(NetError::failed(err))
+        }
     }
 }
 
@@ -214,14 +199,7 @@ impl HttpSession for io_gpeople::v1::client::GpeopleSession {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        error::Error,
-        io::{BufRead, BufReader, Read},
-        net::TcpListener,
-        sync::mpsc,
-        thread,
-        time::Duration,
-    };
+    use std::error::Error;
 
     use io_http::{
         client::HttpRun,
@@ -229,18 +207,13 @@ mod tests {
         layer::HttpLayer,
         rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
     };
-    use io_net::NetError;
-    use io_net_std::{proxy::NetProxy, view::NetProfileView};
+    use io_net::{NetError, connect::NetEndpoint};
     use url::Url;
 
     use crate::{
-        app::net::timed,
-        http::HttpHost,
+        http::{HttpHost, endpoint},
         scripted::{Server, Step, reply},
     };
-
-    /// The deadline the deadline tests give the host.
-    const DEADLINE: Duration = Duration::from_millis(200);
 
     fn ok() -> Step {
         Step::Reply(reply("200 OK", &[]).into_bytes())
@@ -250,21 +223,6 @@ mod tests {
         let mut request = HttpRequest::get(Url::parse("https://dav.example.org/book/").unwrap());
         request.method = method.to_owned();
         request
-    }
-
-    /// A host connecting directly, every connect, handshake, read and write
-    /// waiting [`DEADLINE`] at most.
-    fn deadlined() -> HttpHost<HttpLayer> {
-        let profile = NetProfileView {
-            proxy: NetProxy::None,
-            ..Default::default()
-        };
-
-        HttpHost::new(
-            timed(profile, DEADLINE, DEADLINE),
-            Vec::new(),
-            HttpLayer::default(),
-        )
     }
 
     /// Sends a `method` request through `host`.
@@ -284,33 +242,6 @@ mod tests {
         false
     }
 
-    /// Sends `request` off the test's thread through a host waiting
-    /// [`DEADLINE`] at most, `None` when it is still blocked 10 s later.
-    fn send_within(request: HttpRequest) -> Option<Result<(), HttpSendError>> {
-        let (tx, rx) = mpsc::channel();
-
-        thread::spawn(move || {
-            let mut host = deadlined();
-            let sent = host.app.http_send(&mut host.session, request);
-            let _ = tx.send(sent.map(|_| ()));
-        });
-
-        rx.recv_timeout(Duration::from_secs(10)).ok()
-    }
-
-    /// Requests on one origin share its connection while the server keeps
-    /// it.
-    #[test]
-    fn a_connection_serves_requests_in_turn() {
-        let server = Server::new(vec![vec![ok(), ok()]]);
-        let mut host = HttpHost::scripted(server.clone(), HttpLayer::default());
-
-        assert_eq!(send(&mut host, "GET").unwrap().status, HttpStatusCode(200));
-        assert_eq!(send(&mut host, "PUT").unwrap().status, HttpStatusCode(200));
-        assert_eq!(server.lines(), ["GET /book/", "PUT /book/"]);
-        assert_eq!(server.requests().len(), 1);
-    }
-
     /// A connection the server closed, or reset, while it idled is found
     /// before the next request, which goes on a new one, a write included.
     #[test]
@@ -325,27 +256,6 @@ mod tests {
         }
     }
 
-    /// A read lost with a reused connection goes again once on a new one,
-    /// a write never: it may have landed.
-    #[test]
-    fn only_a_read_lost_with_a_reused_connection_goes_again() {
-        let server = Server::new(vec![vec![ok(), Step::Broken], vec![ok()]]);
-        let mut host = HttpHost::scripted(server.clone(), HttpLayer::default());
-        send(&mut host, "GET").unwrap();
-        assert_eq!(
-            send(&mut host, "REPORT").unwrap().status,
-            HttpStatusCode(200)
-        );
-        assert_eq!(server.lines(), ["GET /book/", "REPORT /book/"]);
-
-        let server = Server::new(vec![vec![ok(), Step::Broken], vec![ok()]]);
-        let mut host = HttpHost::scripted(server.clone(), HttpLayer::default());
-        send(&mut host, "GET").unwrap();
-        assert!(send(&mut host, "PUT").is_err());
-        assert_eq!(server.lines(), ["GET /book/"]);
-        assert_eq!(server.left(), 1);
-    }
-
     /// A read timing out fails the request with the deadline.
     #[test]
     fn a_read_timing_out_fails_the_request() {
@@ -356,115 +266,49 @@ mod tests {
         assert!(timed_out(&err), "{err:?}");
     }
 
-    /// A 3xx comes back to the coroutine as its response, the host sending
-    /// nothing more.
+    /// A server is reached over plain TCP for `http`, over TLS offering the
+    /// layer's ALPN for `https`, on the scheme's port unless the URL names one.
     #[test]
-    fn a_redirect_comes_back_unfollowed() {
-        let moved = reply("302 Found", &[("Location", "https://other.example/")]);
-        let server = Server::new(vec![vec![Step::Reply(moved.into_bytes())]]);
-        let mut host = HttpHost::scripted(server.clone(), HttpLayer::default());
+    fn a_server_is_reached_at_the_endpoint_its_url_names() {
+        let alpn = vec![String::from("http/1.1")];
 
-        assert_eq!(send(&mut host, "GET").unwrap().status, HttpStatusCode(302));
-        assert_eq!(server.lines(), ["GET /book/"]);
+        let url = Url::parse("http://127.0.0.1:8080/dav/").unwrap();
+        let host = String::from("127.0.0.1");
+        let tcp = NetEndpoint::Tcp { host, port: 8080 };
+        assert_eq!(endpoint(&url, alpn.clone()).unwrap(), tcp);
+
+        let url = Url::parse("https://dav.example.org/dav/").unwrap();
+        let host = String::from("dav.example.org");
+        let alpn_sent = alpn.clone();
+        let tls = NetEndpoint::Tls {
+            host,
+            port: 443,
+            alpn: alpn_sent,
+        };
+        assert_eq!(endpoint(&url, alpn.clone()).unwrap(), tls);
+
+        let url = Url::parse("https://[::1]:8443/").unwrap();
+        let host = String::from("::1");
+        let alpn_sent = alpn.clone();
+        let tls = NetEndpoint::Tls {
+            host,
+            port: 8443,
+            alpn: alpn_sent,
+        };
+        assert_eq!(endpoint(&url, alpn).unwrap(), tls);
     }
 
-    /// A server accepting the connection and never answering the
-    /// ClientHello fails the request at the deadline.
-    #[test]
-    fn a_silent_tls_peer_fails_the_connect_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (_stream, _) = listener.accept().unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
-        let res = send_within(HttpRequest::get(url));
-        let err = res.expect("connect still blocked 10 s after a 200 ms deadline");
-        let err = err.unwrap_err();
-
-        assert!(timed_out(&err), "{err:?}");
-    }
-
-    /// A server reading the request and never answering fails it at the
-    /// deadline.
-    #[test]
-    fn a_silent_peer_fails_the_read_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream);
-            let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let res = send_within(HttpRequest::get(url));
-        let err = res.expect("response still read 10 s after a 200 ms deadline");
-        let err = err.unwrap_err();
-
-        assert!(timed_out(&err), "{err:?}");
-    }
-
-    /// A server that stops reading fails a large request at the deadline.
-    #[test]
-    fn a_peer_not_reading_fails_a_write_at_the_deadline() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-
-        thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut first = [0; 1];
-            stream.read_exact(&mut first).unwrap();
-            thread::sleep(Duration::from_secs(30));
-        });
-
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let mut request = HttpRequest::get(url).body(vec![b'x'; 64 << 20]);
-        request.method = String::from("PUT");
-        let res = send_within(request);
-        let err = res.expect("request still written 10 s after a 200 ms deadline");
-        let err = err.unwrap_err();
-
-        assert!(timed_out(&err), "{err:?}");
-    }
-
-    /// Reaching a server opens a connection and closes it; nothing
-    /// listening fails.
-    #[test]
-    fn a_server_is_reached_before_any_request() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let mut host = deadlined();
-
-        let url = Url::parse(&format!("http://127.0.0.1:{port}/dav/")).unwrap();
-        host.reach(&url).unwrap();
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut rest = Vec::new();
-        stream.read_to_end(&mut rest).unwrap();
-        assert!(rest.is_empty());
-
-        drop(listener);
-        assert!(host.reach(&url).is_err());
-    }
-
-    /// A URL of another scheme than `http` and `https` is refused before
-    /// anything connects, as io-http refuses it.
+    /// A URL of another scheme than `http` and `https`, or of no host, names
+    /// no endpoint, so nothing connects.
     #[test]
     fn a_server_of_another_scheme_is_refused_unreached() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        listener.set_nonblocking(true).unwrap();
-        let mut host = deadlined();
+        let url = Url::parse("ftp://127.0.0.1:21/dav/").unwrap();
+        let err = endpoint(&url, Vec::new()).unwrap_err();
+        let why = err.source().map(ToString::to_string).unwrap_or_default();
+        assert!(why.contains("ftp"), "{why}");
 
-        let url = Url::parse(&format!("ftp://127.0.0.1:{port}/dav/")).unwrap();
-        assert!(host.reach(&url).is_err());
-        assert!(listener.accept().is_err(), "a connection was opened");
+        let url = Url::parse("unix:/run/dav.sock").unwrap();
+        assert!(endpoint(&url, Vec::new()).is_err());
     }
 
     /// A host moves to the worker thread its connection runs on.

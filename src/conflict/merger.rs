@@ -218,7 +218,7 @@ fn quote(path: &Path) -> String {
 mod tests {
     use std::sync::PoisonError;
 
-    use super::*;
+    use crate::conflict::merger::*;
 
     /// The three bodies every merger test hands over.
     fn sides() -> Sides {

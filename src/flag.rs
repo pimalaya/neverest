@@ -195,7 +195,7 @@ pub enum FlagOp {
 mod tests {
     use std::collections::BTreeSet;
 
-    use super::*;
+    use crate::flag::*;
 
     #[test]
     fn classify_strips_prefix_and_is_case_insensitive() {

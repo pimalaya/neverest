@@ -49,8 +49,8 @@ pub fn registry() -> JsonSchemaRegistry {
 mod tests {
     use clap::CommandFactory;
 
-    use super::registry;
     use crate::cli::main::Cli;
+    use crate::json_schema::registry;
 
     /// The commands printing nothing a schema could describe: a bare
     /// `neverest` shows the help.

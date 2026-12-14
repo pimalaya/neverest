@@ -202,11 +202,7 @@ impl GcalClient {
         let mut page_token: Option<String> = None;
 
         loop {
-            let params = GcalCalendarListEntryListParams {
-                page_token: page_token.as_deref(),
-                show_hidden: true,
-                ..Default::default()
-            };
+            let params = calendar_list_params(page_token.as_deref());
             let page = self
                 .op(|gcal| {
                     gcal.app
@@ -262,37 +258,8 @@ impl GcalClient {
             },
         };
 
-        let mut series: BTreeMap<String, Vec<GcalEvent>> = BTreeMap::new();
-        let mut vanished = Vec::new();
-        for event in events {
-            let Some(id) = event.id.clone().filter(|id| !id.is_empty()) else {
-                continue;
-            };
-            match event.recurring_event_id.clone() {
-                Some(master) => series.entry(master).or_default().push(event),
-                None if is_cancelled(&event) => vanished.push(id),
-                None => series.entry(id).or_default().insert(0, event),
-            }
-        }
-
-        let mut whole = HashMap::new();
-        let items = series
-            .into_iter()
-            .filter(|(id, _)| !vanished.contains(id))
-            .map(|(id, events)| {
-                let entry =
-                    EnumEntry::bare(id.clone(), Default::default(), Some(revision(&events)));
-                if is_whole(&events, complete) {
-                    whole.insert(id, events);
-                }
-                entry
-            })
-            .collect();
+        let (items, whole, vanished) = group_listing(events, complete);
         self.listed().insert(calendar.to_owned(), whole);
-
-        if complete {
-            vanished.clear();
-        }
 
         Ok(Enumeration {
             items,
@@ -319,13 +286,7 @@ impl GcalClient {
         let mut events = Vec::new();
         let mut page_token: Option<String> = None;
         loop {
-            let params = GcalEventListParams {
-                max_results: Some(PAGE_SIZE),
-                page_token: page_token.as_deref(),
-                show_deleted: true,
-                sync_token: token,
-                ..Default::default()
-            };
+            let params = event_list_params(page_token.as_deref(), token);
             let page = self
                 .op(|gcal| {
                     gcal.app
@@ -474,46 +435,48 @@ impl GcalClient {
         let has_uid = event.ical_uid.as_deref().is_some_and(|uid| !uid.is_empty());
         let invites = has_uid && calendar::scheduled(&ical) && self.organises(calendar, &event)?;
         let meets = !invites && meeting && has_uid && self.organises(calendar, &event)?;
-        let quiet = invites && !occurrences.overrides.is_empty();
+        let plan = write_plan(has_uid, invites, meets, !occurrences.overrides.is_empty());
+        let quiet = plan.quiet;
         let attendees = match quiet {
             true => mem::take(&mut event.attendees),
             false => Vec::new(),
         };
-        let created = if invites || meets {
-            event.organizer = None;
-            let params = GcalEventInsertParams {
-                send_updates: Some(match quiet || meets {
-                    true => GcalSendUpdates::None,
-                    false => GcalSendUpdates::All,
-                }),
-                conference_data_version: CONFERENCE_DATA_VERSION,
-                ..Default::default()
-            };
-            self.create(|gcal| {
-                gcal.app
-                    .gcal_event_insert(&mut gcal.session, calendar, &event, &params)
-            })
-            .with_context(|| format!("Insert scheduled event into {calendar} error"))?
-        } else if has_uid {
-            let params = GcalEventImportParams {
-                conference_data_version: CONFERENCE_DATA_VERSION,
-                ..Default::default()
-            };
-            self.create(|gcal| {
-                gcal.app
-                    .gcal_event_import(&mut gcal.session, calendar, &event, &params)
-            })
-            .with_context(|| format!("Import event into {calendar} error"))?
-        } else {
-            let params = GcalEventInsertParams {
-                conference_data_version: CONFERENCE_DATA_VERSION,
-                ..Default::default()
-            };
-            self.create(|gcal| {
-                gcal.app
-                    .gcal_event_insert(&mut gcal.session, calendar, &event, &params)
-            })
-            .with_context(|| format!("Insert event into {calendar} error"))?
+        let created = match plan.create {
+            CreateWrite::Schedule(send_updates) => {
+                event.organizer = None;
+                let params = GcalEventInsertParams {
+                    send_updates: Some(send_updates),
+                    conference_data_version: CONFERENCE_DATA_VERSION,
+                    ..Default::default()
+                };
+                self.create(|gcal| {
+                    gcal.app
+                        .gcal_event_insert(&mut gcal.session, calendar, &event, &params)
+                })
+                .with_context(|| format!("Insert scheduled event into {calendar} error"))?
+            }
+            CreateWrite::Import => {
+                let params = GcalEventImportParams {
+                    conference_data_version: CONFERENCE_DATA_VERSION,
+                    ..Default::default()
+                };
+                self.create(|gcal| {
+                    gcal.app
+                        .gcal_event_import(&mut gcal.session, calendar, &event, &params)
+                })
+                .with_context(|| format!("Import event into {calendar} error"))?
+            }
+            CreateWrite::Insert => {
+                let params = GcalEventInsertParams {
+                    conference_data_version: CONFERENCE_DATA_VERSION,
+                    ..Default::default()
+                };
+                self.create(|gcal| {
+                    gcal.app
+                        .gcal_event_insert(&mut gcal.session, calendar, &event, &params)
+                })
+                .with_context(|| format!("Insert event into {calendar} error"))?
+            }
         };
 
         let mut written = Some(revision(std::slice::from_ref(&created)));
@@ -577,20 +540,12 @@ impl GcalClient {
                     .gcal_calendar_list_entry_get(&mut gcal.session, calendar)
             })
             .with_context(|| format!("Get the Google calendar {calendar} error"))?;
-        let zone = match entry.time_zone.filter(|zone| !zone.is_empty()) {
-            Some(zone) => {
-                debug!("floating time of an event of {calendar} anchored in {zone}");
-                zone
-            }
-            None => {
-                let zone = self.floating_zone;
-                warn!("Google states no zone for {calendar}: floating time anchored in {zone}");
-                zone.to_owned()
-            }
-        };
-        let zone = (zone != UTC).then_some(zone.as_str());
+        let zone = anchor_zone(calendar, entry.time_zone, self.floating_zone);
 
-        Ok((crate::calendar::anchor_floating(&ical, zone)?, true))
+        Ok((
+            crate::calendar::anchor_floating(&ical, zone.as_deref())?,
+            true,
+        ))
     }
 
     /// Whether the account organises a new event: it names no organizer,
@@ -702,7 +657,7 @@ impl GcalClient {
 
     fn delete_item_once(&mut self, calendar: &str, id: &str, if_match: Option<&str>) -> Result<()> {
         let events = self.series(calendar, id)?;
-        if events.first().is_some_and(is_cancelled) {
+        if !delete_needed(&events) {
             debug!("event {id} of {calendar} cancelled already, its delete counts as done");
             return Ok(());
         }
@@ -776,16 +731,10 @@ impl GcalClient {
 
         for occurrence in &occurrences.overrides {
             let recurrence_id = &occurrence.recurrence_id;
-            let instance = match self.instance(calendar, id, recurrence_id)? {
-                Some(instance) => instance,
-                None if occurrence.cancelled => continue,
-                None => {
-                    let message = format!(
-                        "Google Calendar has no occurrence {recurrence_id} of series {id} \
-                         to override"
-                    );
-                    return Err(CodedError::new(ErrorCode::Unsupported, message).into());
-                }
+            let found = self.instance(calendar, id, recurrence_id)?;
+            let Some(instance) = override_target(found, occurrence.cancelled, id, recurrence_id)?
+            else {
+                continue;
             };
             let Some(instance_id) = instance.id.clone() else {
                 continue;
@@ -955,6 +904,159 @@ impl GcalClient {
     pub fn update_flags(&mut self, _ids: &[&str], _add: &[Flag], _remove: &[Flag]) -> Result<()> {
         bail!("Google calendar events have no flags (store not supported)")
     }
+}
+
+/// How a new event is created on Google.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CreateWrite {
+    /// Inserted with its UID as `iCalUID`, attendees told as the policy says:
+    /// an event the account organises, scheduled or asking a Meet.
+    Schedule(GcalSendUpdates),
+    /// Imported, telling nobody: any other event stating a UID.
+    Import,
+    /// Inserted: an event stating no UID.
+    Insert,
+}
+
+/// How a new event and the occurrences it overrides are written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WritePlan {
+    /// The write creating the event.
+    create: CreateWrite,
+    /// Whether every write tells nobody, attendees held back and invited by one
+    /// last patch: a meeting series with overrides, invited once whole.
+    quiet: bool,
+}
+
+/// The plan writing a new event that:
+/// - `has_uid`: states a UID
+/// - `invites`: the account invites to as its organiser
+/// - `meets`: asks a Meet with nobody to tell
+/// - `has_overrides`: overrides occurrences
+fn write_plan(has_uid: bool, invites: bool, meets: bool, has_overrides: bool) -> WritePlan {
+    let quiet = invites && has_overrides;
+    let create = match (invites || meets, has_uid) {
+        (true, _) if quiet || meets => CreateWrite::Schedule(GcalSendUpdates::None),
+        (true, _) => CreateWrite::Schedule(GcalSendUpdates::All),
+        (false, true) => CreateWrite::Import,
+        (false, false) => CreateWrite::Insert,
+    };
+
+    WritePlan { create, quiet }
+}
+
+/// The instance an override of `recurrence_id` of series `id` is written on:
+/// `found`; if lacking, none for a cancelled occurrence, else `unsupported`.
+fn override_target(
+    found: Option<GcalEvent>,
+    cancelled: bool,
+    id: &str,
+    recurrence_id: &OccurrenceId,
+) -> Result<Option<GcalEvent>> {
+    match found {
+        Some(instance) => Ok(Some(instance)),
+        None if cancelled => Ok(None),
+        None => {
+            let message = format!(
+                "Google Calendar has no occurrence {recurrence_id} of series {id} to override"
+            );
+            Err(CodedError::new(ErrorCode::Unsupported, message).into())
+        }
+    }
+}
+
+/// The zone floating times of `calendar` anchor in: Google's `stated` one, else
+/// the user's `floating` one; `None` for UTC.
+fn anchor_zone(calendar: &str, stated: Option<String>, floating: &str) -> Option<String> {
+    let zone = match stated.filter(|zone| !zone.is_empty()) {
+        Some(zone) => {
+            debug!("floating time of an event of {calendar} anchored in {zone}");
+            zone
+        }
+        None => {
+            warn!("Google states no zone for {calendar}: floating time anchored in {floating}");
+            floating.to_owned()
+        }
+    };
+
+    (zone != UTC).then_some(zone)
+}
+
+/// The parameters of one page of the calendar list from `page_token`.
+///
+/// Hidden calendars are listed too: still the account's, left out they
+/// would read as deleted.
+fn calendar_list_params(page_token: Option<&str>) -> GcalCalendarListEntryListParams<'_> {
+    GcalCalendarListEntryListParams {
+        page_token,
+        show_hidden: true,
+        ..Default::default()
+    }
+}
+
+/// The parameters of one page of a calendar's events from `page_token`,
+/// resumed from `sync_token` when given.
+///
+/// A resumed listing asks what the listing that issued its token asked, so
+/// a token Google refuses is the calendar's doing.
+fn event_list_params<'a>(
+    page_token: Option<&'a str>,
+    sync_token: Option<&'a str>,
+) -> GcalEventListParams<'a> {
+    GcalEventListParams {
+        max_results: Some(PAGE_SIZE),
+        page_token,
+        show_deleted: true,
+        sync_token,
+        ..Default::default()
+    }
+}
+
+/// Groups a listing of `events` into:
+/// - the series it names, by id, with their revisions
+/// - the series it returned whole ([`is_whole`]), read later with no request
+/// - the ids it names cancelled; none when `complete` (removals by absence)
+fn group_listing(
+    events: Vec<GcalEvent>,
+    complete: bool,
+) -> (Vec<EnumEntry>, HashMap<String, Vec<GcalEvent>>, Vec<String>) {
+    let mut series: BTreeMap<String, Vec<GcalEvent>> = BTreeMap::new();
+    let mut vanished = Vec::new();
+    for event in events {
+        let Some(id) = event.id.clone().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        match event.recurring_event_id.clone() {
+            Some(master) => series.entry(master).or_default().push(event),
+            None if is_cancelled(&event) => vanished.push(id),
+            None => series.entry(id).or_default().insert(0, event),
+        }
+    }
+
+    let mut whole = HashMap::new();
+    let items = series
+        .into_iter()
+        .filter(|(id, _)| !vanished.contains(id))
+        .map(|(id, events)| {
+            let entry = EnumEntry::bare(id.clone(), Default::default(), Some(revision(&events)));
+            if is_whole(&events, complete) {
+                whole.insert(id, events);
+            }
+            entry
+        })
+        .collect();
+
+    if complete {
+        vanished.clear();
+    }
+
+    (items, whole, vanished)
+}
+
+/// Whether a series read for its delete is still to delete: one Google
+/// holds cancelled already counts as deleted.
+fn delete_needed(events: &[GcalEvent]) -> bool {
+    !events.first().is_some_and(is_cancelled)
 }
 
 /// The patch answering an invitation: the attendee list with the account's
@@ -1172,13 +1274,13 @@ impl GoogleError for GcalSendError {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use io_gcal::v3::rest::events::{GcalEventAttendee, GcalEventDateTime};
-    use secrecy::SecretString;
 
-    use super::*;
-    use crate::scripted::{Server, Step, json};
+    use crate::{
+        error::{self, Failure},
+        gcal::client::*,
+        sync::invitation,
+    };
 
     /// An instance whose original start is `original`, of a series in
     /// `zone`.
@@ -1323,17 +1425,10 @@ mod tests {
         assert_eq!(revision(&[event("lunch", None, "\"7\"")]), "\"7\"");
     }
 
-    /// A session over the connections `server` opens, backing off by
-    /// `throttle`.
-    fn over(server: &Server, throttle: Throttle) -> GcalClient {
-        let context = GcalSession::new(SecretString::from("Bearer token"));
-        GcalClient {
-            host: HttpHost::scripted(server.clone(), context),
-            throttle: Arc::new(throttle),
-            owner: None,
-            floating_zone: UTC,
-            listed: Listed::default(),
-        }
+    /// The error Calendar answers `status` with `body`, its JSON error
+    /// envelope.
+    fn api(status: u16, body: &str) -> GcalSendError {
+        GcalSendError::Api(Box::new(GcalApiError::parse(status, body.as_bytes())))
     }
 
     /// An event Google refuses as it stands (its 400 on a time it cannot
@@ -1343,34 +1438,18 @@ mod tests {
     /// §4).
     #[test]
     fn an_event_refused_as_it_stands_is_told_by_its_status() {
-        const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
-                             UID:e1\r\nDTSTAMP:20261101T000000Z\r\n\
-                             DTSTART:20261124T130000Z\r\nDTEND:20261124T140000Z\r\n\
-                             SUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let floating = r#"{"error":{"code":400,"message":"Missing time zone definition for start time.","errors":[{"reason":"timeRangeEmpty"}]}}"#;
         let duplicate = r#"{"error":{"code":409,"message":"The requested identifier already exists.","errors":[{"reason":"duplicate"}]}}"#;
         let limited = r#"{"error":{"code":429,"message":"Rate Limit Exceeded","errors":[{"reason":"rateLimitExceeded"}]}}"#;
-        let cases = [
-            ("400 Bad Request", floating, true),
-            ("409 Conflict", duplicate, false),
-            ("429 Too Many Requests", limited, false),
-        ];
 
-        for (status, body, refused) in cases {
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(
-                &Server::replying([answer]),
-                Throttle::new("gcal").waiting(Duration::ZERO),
-            );
+        for (status, body, refused) in [
+            (400, floating, true),
+            (409, duplicate, false),
+            (429, limited, false),
+        ] {
+            let err = anyhow::Error::new(api(status, body)).context("Import event into c1 error");
 
-            let err = client
-                .add_item_stream("c1", EVENT.as_bytes())
-                .expect_err("refused");
-
-            let reason = crate::error::refusal(&err);
+            let reason = error::refusal(&err);
             assert_eq!(reason.is_some(), refused, "{status}: {err:#}");
             if let Some(reason) = reason {
                 assert!(reason.contains("Missing time zone definition"), "{reason}");
@@ -1378,44 +1457,28 @@ mod tests {
         }
     }
 
-    /// A refusal read off the host carries the code 1.0.0 gave it: rights
-    /// refused, a rate limit, none for a request it names.
+    /// A refusal carries the code 1.0.0 gave it: rights refused, a rate
+    /// limit, none for a request it names; only a 429 is tried again.
     #[test]
     fn a_refusal_carries_its_code_through_the_host() {
-        const EVENT: &str = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n\
-                             UID:e1\r\nDTSTAMP:20261101T000000Z\r\n\
-                             DTSTART:20261124T130000Z\r\nDTEND:20261124T140000Z\r\n\
-                             SUMMARY:Lunch\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         let denied = r#"{"error":{"code":403,"message":"Insufficient Permission","errors":[{"reason":"insufficientPermissions"}]}}"#;
         let limited = r#"{"error":{"code":403,"message":"Rate Limit Exceeded","errors":[{"reason":"rateLimitExceeded"}]}}"#;
         let many = r#"{"error":{"code":429,"message":"Too Many Requests","errors":[{"reason":"rateLimitExceeded"}]}}"#;
         let invalid =
             r#"{"error":{"code":400,"message":"Invalid value","errors":[{"reason":"invalid"}]}}"#;
         let cases = [
-            ("403 Forbidden", denied, Some(ErrorCode::PermissionDenied)),
-            ("403 Forbidden", limited, Some(ErrorCode::RateLimited)),
-            ("429 Too Many Requests", many, Some(ErrorCode::RateLimited)),
-            ("400 Bad Request", invalid, None),
+            (403, denied, Some(ErrorCode::PermissionDenied)),
+            (403, limited, Some(ErrorCode::RateLimited)),
+            (429, many, Some(ErrorCode::RateLimited)),
+            (400, invalid, None),
         ];
 
         for (status, body, code) in cases {
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(
-                &Server::replying([answer]),
-                Throttle::new("gcal").waiting(Duration::ZERO),
-            );
+            let err = anyhow::Error::new(api(status, body)).context("Import event into c1 error");
 
-            let err = client
-                .add_item_stream("c1", EVENT.as_bytes())
-                .expect_err("refused");
-
-            assert_eq!(crate::error::code(&err), code, "{status} {body}: {err:#}");
-            let parks = !status.starts_with("429");
-            let failure = crate::sync::invitation::Failure::classify(err);
-            assert_eq!(failure.parks(), parks, "{status} {body}");
+            assert_eq!(error::code(&err), code, "{status} {body}: {err:#}");
+            let failure = invitation::Failure::classify(err);
+            assert_eq!(failure.parks(), status != 429, "{status} {body}");
         }
     }
 
@@ -1423,486 +1486,227 @@ mod tests {
     /// left out of the listing, it would read as deleted.
     #[test]
     fn the_calendar_list_names_hidden_calendars() {
-        let body = r#"{"items":[{"id":"c1","summary":"Hidden","hidden":true}]}"#;
-        let answer = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-            body.len()
-        );
-        let server = Server::replying([answer]);
-        let mut client = over(&server, Throttle::new("gcal"));
+        assert!(calendar_list_params(None).show_hidden);
 
-        let calendars = client.list_collections().unwrap();
-
-        assert_eq!(calendars.len(), 1);
-        let request = server.lines()[0].clone();
-        assert!(request.contains("showHidden=true"), "{request}");
+        let next = calendar_list_params(Some("p2"));
+        assert!(next.show_hidden);
+        assert_eq!(next.page_token, Some("p2"));
     }
 
-    /// A stream an exchange failed on is in no state to carry the next one:
-    /// the next request goes over a new connection.
-    #[test]
-    fn a_stream_that_failed_mid_exchange_is_reopened() {
-        let body = r#"{"items":[{"id":"c1","summary":"Work"}]}"#;
-        let server = Server::new(vec![
-            vec![Step::Reset],
-            vec![Step::Reply(json("200 OK", body))],
-        ]);
-        let mut client = over(&server, Throttle::new("gcal"));
-
-        client.list_collections().expect_err("the stream reset");
-        let calendars = client.list_collections().expect("a new connection");
-
-        assert_eq!(calendars.len(), 1);
-        assert_eq!(server.requests().len(), 2, "{:?}", server.requests());
-    }
-
-    /// An event deleted between its listing and its read is gone.
+    /// An event deleted between its listing and its read is gone, a 404 or
+    /// a 410 alike.
     ///
     /// Failing instead, it would fail the fetch of its calendar in every run
     /// until a listing took it away.
     #[test]
     fn an_event_missing_from_its_read_is_gone() {
-        for status in ["404 Not Found", "410 Gone"] {
-            let body = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(&Server::replying([answer]), Throttle::new("gcal"));
+        let missing = r#"{"error":{"code":404,"message":"Not Found"}}"#;
+        let gone = r#"{"error":{"code":410,"message":"Gone"}}"#;
 
-            let err = client
-                .get_item_stream("c1", "e1", Vec::new())
-                .expect_err("no event to read");
-
-            assert!(Gone::is(&err), "{status}: {err:#}");
+        for (status, body) in [(404, missing), (410, gone)] {
+            let err = anyhow::Error::new(api(status, body)).context("Get event e1 of c1 error");
+            assert!(is_missing(&err), "{status}: {err:#}");
         }
+        let err = anyhow::Error::new(api(409, "{}"));
+        assert!(!is_missing(&err), "{err:#}");
     }
 
-    /// An event deleted on Google before its delete is pushed counts as
-    /// deleted, missing or kept as a cancelled tombstone.
-    ///
-    /// No delete is sent for it. Failing instead, the delete would be held
-    /// as refused for good.
+    /// An event deleted on Google before its delete is pushed, missing or a
+    /// cancelled tombstone, counts as deleted: no delete is sent for it.
     #[test]
     fn a_delete_of_an_event_gone_already_counts_as_done() {
-        let missing = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-        let cancelled = r#"{"id":"e1","status":"cancelled","etag":"\"1\""}"#;
-        for (status, body) in [
-            ("404 Not Found", missing),
-            ("410 Gone", missing),
-            ("200 OK", cancelled),
-        ] {
-            let server = Server::replying([json(status, body)]);
-            let mut client = over(&server, Throttle::new("gcal"));
+        let cancelled = GcalEvent {
+            status: Some(GcalEventStatus::Cancelled),
+            ..event("e1", None, "\"1\"")
+        };
+        assert!(!delete_needed(&[cancelled]));
+        assert!(delete_needed(&[event("e1", None, "\"1\"")]));
 
-            client
-                .delete_item("c1", "e1", None)
-                .unwrap_or_else(|err| panic!("{status}: {err:#}"));
+        let err = anyhow::Error::new(api(404, "{}")).context("Get event e1 of c1 error");
+        assert!(is_missing(&err));
+    }
 
-            assert_eq!(
-                server.requests().len(),
-                1,
-                "{status}: {:?}",
-                server.requests()
-            );
-        }
+    /// The events of a series: its master, recurring by `rule` when given,
+    /// then one modified instance.
+    fn series(rule: Option<&str>) -> Vec<GcalEvent> {
+        let master = GcalEvent {
+            recurrence: rule.map(String::from).into_iter().collect(),
+            ..event("s1", None, "\"1\"")
+        };
+        vec![master, event("s1_20261203T100000Z", Some("s1"), "\"2\"")]
     }
 
     /// A full listing returns every event whole, so their bodies are read
     /// from it with no request.
     ///
     /// A series a resumed listing returns without its instances is read
-    /// again, and so is any event of a calendar written since.
+    /// again; a lone event is whole either way.
     #[test]
     fn the_bodies_of_a_full_listing_cost_no_request() {
-        let full = r#"{"items":[
-            {"id":"s1","iCalUID":"u1","etag":"\"1\"","status":"confirmed",
-             "start":{"dateTime":"2026-11-26T10:00:00Z"},"end":{"dateTime":"2026-11-26T11:00:00Z"},
-             "recurrence":["RRULE:FREQ=WEEKLY;COUNT=4"]},
-            {"id":"s1_20261203T100000Z","iCalUID":"u1","etag":"\"2\"","status":"confirmed",
-             "recurringEventId":"s1","originalStartTime":{"dateTime":"2026-12-03T10:00:00Z"},
-             "start":{"dateTime":"2026-12-03T11:00:00Z"},"end":{"dateTime":"2026-12-03T12:00:00Z"}},
-            {"id":"e1","iCalUID":"u2","etag":"\"3\"","status":"confirmed",
-             "start":{"dateTime":"2026-11-27T10:00:00Z"},"end":{"dateTime":"2026-11-27T11:00:00Z"}}
-        ],"nextSyncToken":"t1"}"#;
-        let resumed = r#"{"items":[
-            {"id":"s1","iCalUID":"u1","etag":"\"4\"","status":"confirmed",
-             "start":{"dateTime":"2026-11-26T10:00:00Z"},"end":{"dateTime":"2026-11-26T11:00:00Z"},
-             "recurrence":["RRULE:FREQ=WEEKLY;COUNT=5"]}
-        ],"nextSyncToken":"t2"}"#;
-        let server = Server::replying([json("200 OK", full), json("200 OK", resumed)]);
-        let mut client = over(&server, Throttle::new("gcal"));
+        let mut listed = series(Some("RRULE:FREQ=WEEKLY;COUNT=4"));
+        listed.push(event("e1", None, "\"3\""));
 
-        let listed = client.enumerate("c1", None).unwrap();
-        let mut bodies = BTreeMap::new();
-        for entry in &listed.items {
-            let mut body = Vec::new();
-            let revision = client.get_item_stream("c1", &entry.id, &mut body).unwrap();
-            assert_eq!(revision, entry.revision, "{}", entry.id);
-            bodies.insert(entry.id.clone(), String::from_utf8(body).unwrap());
-        }
-        assert_eq!(
-            server.requests().concat().len(),
-            1,
-            "{:?}",
-            server.requests()
-        );
-        assert!(
-            bodies["s1"].contains("RRULE:FREQ=WEEKLY;COUNT=4"),
-            "{}",
-            bodies["s1"]
-        );
-        assert!(bodies["s1"].contains("RECURRENCE-ID"), "{}", bodies["s1"]);
-        assert!(bodies["e1"].contains("UID:u2"), "{}", bodies["e1"]);
+        let (items, whole, vanished) = group_listing(listed, true);
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["e1", "s1"]);
+        assert_eq!(items[1].revision.as_deref(), Some("\"1\" \"2\""));
+        assert_eq!(whole["s1"].len(), 2);
+        assert!(whole.contains_key("e1"));
+        assert!(vanished.is_empty());
 
-        client.enumerate("c1", Some(b"t1")).unwrap();
-        client
-            .get_item_stream("c1", "s1", Vec::new())
-            .expect_err("no answer left: the series is read again");
-        assert_eq!(
-            server.requests().concat().len(),
-            3,
-            "{:?}",
-            server.requests()
-        );
+        let master = series(Some("RRULE:FREQ=WEEKLY;COUNT=5")).remove(0);
+        let gone = GcalEvent {
+            status: Some(GcalEventStatus::Cancelled),
+            ..event("e2", None, "\"4\"")
+        };
+        let (items, whole, vanished) =
+            group_listing(vec![master, event("e1", None, "\"5\""), gone], false);
+        assert_eq!(items.len(), 2);
+        assert!(!whole.contains_key("s1"), "read again with its instances");
+        assert!(whole.contains_key("e1"));
+        assert_eq!(vanished, ["e2"]);
     }
 
-    /// A resumed listing asks what the listing that issued its token asked.
-    ///
-    /// So a token Google refuses is the calendar's doing: the calendar is
-    /// listed whole again.
+    /// A resumed listing asks what issued its token, so a token Google refuses
+    /// (410) is the calendar's doing: the calendar is listed whole again.
     #[test]
     fn a_resumed_listing_asks_what_issued_its_token() {
-        let answer = |status: &str, body: &str| {
-            format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-        };
-        let answers = [
-            answer("200 OK", r#"{"items":[],"nextSyncToken":"t1"}"#),
-            answer("410 Gone", r#"{"error":{"code":410,"message":"Gone"}}"#),
-            answer("200 OK", r#"{"items":[],"nextSyncToken":"t2"}"#),
-        ];
-        let server = Server::replying(answers);
-        let mut client = over(&server, Throttle::new("gcal"));
-
-        client.enumerate("c1", None).unwrap();
-        let listed = client.enumerate("c1", Some(b"t1")).unwrap();
-
-        assert!(listed.complete, "listed whole again");
-        assert_eq!(listed.checkpoint.as_deref(), Some(&b"t2"[..]));
-        let requests: Vec<String> = server
-            .lines()
-            .into_iter()
-            .filter(|line| line.starts_with("GET "))
-            .collect();
-        assert_eq!(requests.len(), 3, "{requests:?}");
+        let whole = event_list_params(Some("p2"), None);
+        let resumed = event_list_params(Some("p2"), Some("t1"));
+        assert_eq!(resumed.sync_token, Some("t1"));
         assert_eq!(
-            requests[1].replace("&syncToken=t1", ""),
-            requests[0],
-            "{requests:?}"
+            GcalEventListParams {
+                sync_token: None,
+                ..resumed
+            },
+            whole
         );
-        assert_eq!(requests[2], requests[0], "{requests:?}");
+        assert!(whole.show_deleted);
+
+        let expired = r#"{"error":{"code":410,"message":"Gone"}}"#;
+        let err = anyhow::Error::new(api(410, expired)).context("List events of c1 error");
+        assert!(is_expired(&err));
+        assert!(!is_expired(&anyhow::Error::new(api(404, "{}"))));
     }
 
-    /// A session answering `answers` in order, each a status and a JSON
-    /// body, and what it was sent.
-    fn answering(answers: &[(&str, &str)]) -> (GcalClient, Server) {
-        let answers = answers.iter().map(|(status, body)| {
-            let headers = match body.is_empty() {
-                true => String::new(),
-                false => format!(
-                    "Content-Type: application/json\r\nContent-Length: {}\r\n",
-                    body.len()
-                ),
-            };
-            format!("HTTP/1.1 {status}\r\n{headers}\r\n{body}").into_bytes()
-        });
-        let server = Server::replying(answers);
-        (over(&server, Throttle::new("gcal")), server)
+    /// The instance Google lists for the occurrence 2026-11-24 13:00 UTC of
+    /// a daily series.
+    fn instance() -> GcalEvent {
+        GcalEvent {
+            original_start_time: Some(GcalEventDateTime {
+                date_time: Some("2026-11-24T13:00:00Z".into()),
+                ..Default::default()
+            }),
+            ..event("S_20261124T130000Z", Some("S"), "\"2\"")
+        }
     }
 
-    /// A daily series of four from 2026-11-23 at 13:00 UTC, the second
-    /// occurrence moved to 15:00.
-    const SERIES: &str = "BEGIN:VCALENDAR\r\n\
-        VERSION:2.0\r\n\
-        BEGIN:VEVENT\r\n\
-        UID:series\r\n\
-        DTSTART:20261123T130000Z\r\n\
-        DTEND:20261123T140000Z\r\n\
-        RRULE:FREQ=DAILY;COUNT=4\r\n\
-        EXDATE:20261125T130000Z\r\n\
-        SUMMARY:Daily\r\n\
-        END:VEVENT\r\n\
-        BEGIN:VEVENT\r\n\
-        UID:series\r\n\
-        RECURRENCE-ID:20261124T130000Z\r\n\
-        DTSTART:20261124T150000Z\r\n\
-        DTEND:20261124T160000Z\r\n\
-        SUMMARY:Daily\r\n\
-        END:VEVENT\r\n\
-        END:VCALENDAR\r\n";
-
-    const INSTANCE: &str = r#"{"items":[{"id":"S_20261124T130000Z","recurringEventId":"S","originalStartTime":{"dateTime":"2026-11-24T13:00:00Z"},"etag":"\"2\"","start":{"dateTime":"2026-11-24T13:00:00Z"},"end":{"dateTime":"2026-11-24T14:00:00Z"}}]}"#;
+    /// The occurrence a `RECURRENCE-ID` of `value` in `zone` names.
+    fn occurrence(value: &str, zone: Option<&str>) -> OccurrenceId {
+        OccurrenceId {
+            value: value.into(),
+            zone: zone.map(String::from),
+        }
+    }
 
     /// A series imported with a moved occurrence lands on Google whole: the
-    /// import, then the instance updated with the override.
+    /// import, telling nobody, then the instance its override names updated.
     #[test]
     fn a_series_lands_with_its_moved_occurrence() {
-        let master = r#"{"id":"S","etag":"\"1\"","iCalUID":"series","recurrence":["RRULE:FREQ=DAILY;COUNT=4"]}"#;
-        let (mut client, server) = answering(&[
-            ("200 OK", master),
-            ("200 OK", INSTANCE),
-            (
-                "200 OK",
-                r#"{"id":"S_20261124T130000Z","recurringEventId":"S","etag":"\"3\""}"#,
-            ),
-            ("200 OK", master),
-            (
-                "200 OK",
-                r#"{"items":[{"id":"S_20261124T130000Z","recurringEventId":"S","etag":"\"3\""}]}"#,
-            ),
-        ]);
+        let plan = write_plan(true, false, false, true);
+        assert_eq!(plan.create, CreateWrite::Import);
+        assert!(!plan.quiet);
 
-        let created = client.add_item_stream("c1", SERIES.as_bytes()).unwrap();
-
-        assert_eq!(created.id, "S");
-        assert_eq!(created.revision.as_deref(), Some(r#""1" "3""#));
-        let requests = server.lines();
-        let methods: Vec<&str> = requests
-            .iter()
-            .map(|request| request.split_once(' ').unwrap().0)
-            .collect();
+        let moved = occurrence("20261124T130000Z", None);
+        assert!(names_occurrence(&instance(), &moved));
+        assert!(!names_occurrence(
+            &instance(),
+            &occurrence("20261125T130000Z", None)
+        ));
+        let target = override_target(Some(instance()), false, "S", &moved).unwrap();
         assert_eq!(
-            methods,
-            ["POST", "GET", "PUT", "GET", "GET"],
-            "{requests:#?}"
+            target.and_then(|target| target.id).as_deref(),
+            Some("S_20261124T130000Z")
         );
-        assert!(requests[0].contains("/events/import"), "{}", requests[0]);
-        assert!(
-            requests[2].contains("/events/S_20261124T130000Z"),
-            "{}",
-            requests[2]
-        );
-        let written = server.written(0);
-        let update = &written[written.find("PUT ").unwrap()..];
-        assert!(update.contains("2026-11-24T15:00:00"), "{update}");
     }
 
     /// An override in a zoned series names the instance Google lists in
     /// UTC: 10:00 in Paris on 2026-12-21 is the 09:00Z instance.
     #[test]
     fn a_zoned_override_names_the_instance_google_lists_in_utc() {
-        let series = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:weekly\r\n\
-            DTSTART;TZID=Europe/Paris:20261207T100000\r\n\
-            DTEND;TZID=Europe/Paris:20261207T110000\r\n\
-            RRULE:FREQ=WEEKLY;COUNT=4\r\n\
-            EXDATE;TZID=Europe/Paris:20261214T100000\r\n\
-            SUMMARY:Weekly\r\n\
-            END:VEVENT\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:weekly\r\n\
-            RECURRENCE-ID;TZID=Europe/Paris:20261221T100000\r\n\
-            DTSTART;TZID=Europe/Paris:20261221T140000\r\n\
-            DTEND;TZID=Europe/Paris:20261221T150000\r\n\
-            SUMMARY:Weekly\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let master = r#"{"id":"S","etag":"\"1\"","iCalUID":"weekly"}"#;
-        let instance = r#"{"items":[{"id":"S_20261221T090000Z","recurringEventId":"S","originalStartTime":{"dateTime":"2026-12-21T09:00:00Z"},"etag":"\"2\"","start":{"dateTime":"2026-12-21T09:00:00Z"},"end":{"dateTime":"2026-12-21T10:00:00Z"}}]}"#;
-        let (mut client, server) = answering(&[
-            ("200 OK", master),
-            ("200 OK", instance),
-            (
-                "200 OK",
-                r#"{"id":"S_20261221T090000Z","recurringEventId":"S","etag":"\"3\""}"#,
-            ),
-            ("200 OK", master),
-            ("200 OK", r#"{"items":[]}"#),
-        ]);
+        let listed = GcalEvent {
+            original_start_time: Some(GcalEventDateTime {
+                date_time: Some("2026-12-21T09:00:00Z".into()),
+                ..Default::default()
+            }),
+            ..event("S_20261221T090000Z", Some("S"), "\"2\"")
+        };
 
-        let created = client.add_item_stream("c1", series.as_bytes()).unwrap();
-
-        assert_eq!(created.id, "S");
-        let requests = server.lines();
-        assert!(
-            requests[2].starts_with("PUT ") && requests[2].contains("/events/S_20261221T090000Z"),
-            "{requests:#?}"
-        );
+        let paris = occurrence("20261221T100000", Some("Europe/Paris"));
+        assert!(names_occurrence(&listed, &paris));
+        let earlier = occurrence("20261221T090000", Some("Europe/Paris"));
+        assert!(!names_occurrence(&listed, &earlier));
     }
 
-    /// A meeting series is written telling nobody, its attendees added last
-    /// with `sendUpdates=all`.
-    ///
-    /// One taken back for an override that did not land so told nobody,
-    /// rather than an invitation and a cancellation.
+    /// A meeting series is written quietly, its attendees told by one last
+    /// patch; with no override, told at once; only asking a Meet, told nothing.
     #[test]
     fn a_meeting_series_invites_its_attendees_once_whole() {
-        let meeting = SERIES.replace(
-            "SUMMARY:Daily\r\n",
-            "SUMMARY:Daily\r\nORGANIZER:mailto:c1\r\nATTENDEE:mailto:ann@example.org\r\n",
-        );
-        let master = r#"{"id":"S","etag":"\"1\"","iCalUID":"series","recurrence":["RRULE:FREQ=DAILY;COUNT=4"]}"#;
-        let (mut client, server) = answering(&[
-            ("200 OK", master),
-            ("200 OK", INSTANCE),
-            (
-                "200 OK",
-                r#"{"id":"S_20261124T130000Z","recurringEventId":"S","etag":"\"3\""}"#,
-            ),
-            ("200 OK", master),
-            ("200 OK", master),
-            ("200 OK", r#"{"items":[]}"#),
-        ]);
+        let silent = CreateWrite::Schedule(GcalSendUpdates::None);
 
-        client.add_item_stream("c1", meeting.as_bytes()).unwrap();
+        let series = write_plan(true, true, false, true);
+        assert_eq!(series.create, silent);
+        assert!(series.quiet, "the attendees wait for the last patch");
 
-        let requests = server.lines();
-        let methods: Vec<&str> = requests
-            .iter()
-            .map(|request| request.split_once(' ').unwrap().0)
-            .collect();
+        let lone = write_plan(true, true, false, false);
+        assert_eq!(lone.create, CreateWrite::Schedule(GcalSendUpdates::All));
+        assert!(!lone.quiet);
+
+        let meet = write_plan(true, false, true, false);
+        assert_eq!(meet.create, silent);
+        assert!(!meet.quiet);
+
         assert_eq!(
-            methods[..4],
-            ["POST", "GET", "PUT", "PATCH"],
-            "{requests:#?}"
+            write_plan(false, false, false, false).create,
+            CreateWrite::Insert
         );
-        assert!(requests[0].contains("sendUpdates=none"), "{}", requests[0]);
-        assert!(requests[2].contains("sendUpdates=none"), "{}", requests[2]);
-        assert!(requests[3].contains("sendUpdates=all"), "{}", requests[3]);
-        let written = server.written(0);
-        let (silent, invite) = written.split_at(written.find("PATCH ").unwrap());
-        assert!(!silent.contains("ann@example.org"), "{silent}");
-        assert!(invite.contains("ann@example.org"), "{invite}");
-
-        let (mut client, server) = answering(&[
-            ("200 OK", r#"{"id":"S","etag":"\"1\""}"#),
-            ("200 OK", r#"{"items":[]}"#),
-            ("204 No Content", ""),
-        ]);
-
-        client
-            .add_item_stream("c1", meeting.as_bytes())
-            .unwrap_err();
-
-        let last = server.lines().pop().unwrap();
-        assert!(last.contains("sendUpdates=none"), "{last}");
-        assert!(!server.written(0).contains("ann@example.org"));
     }
 
-    /// An override of an occurrence the series does not have takes the
-    /// series back, coded `unsupported`.
+    /// An override of an occurrence the series lacks takes the series back,
+    /// coded `unsupported`; one cancelling such an occurrence is done.
     #[test]
     fn a_series_whose_override_finds_no_occurrence_is_taken_back() {
-        let (mut client, server) = answering(&[
-            ("200 OK", r#"{"id":"S","etag":"\"1\""}"#),
-            ("200 OK", r#"{"items":[]}"#),
-            ("204 No Content", ""),
-        ]);
+        let missing = occurrence("20261124T130000Z", None);
 
-        let err = client.add_item_stream("c1", SERIES.as_bytes()).unwrap_err();
-
-        let failure = crate::error::Failure::of(&err);
+        let err = override_target(None, false, "S", &missing).unwrap_err();
+        let failure = Failure::of(&err);
         assert_eq!(failure.code, Some(ErrorCode::Unsupported), "{err:#}");
-        let requests = server.lines();
-        let last = requests.last().unwrap();
         assert!(
-            last.starts_with("DELETE ") && last.contains("/events/S"),
-            "{requests:#?}"
+            override_target(None, true, "S", &missing)
+                .unwrap()
+                .is_none()
         );
     }
 
     /// A floating time, which Google cannot store, is anchored in the zone
-    /// the calendar states.
-    ///
-    /// The write reports no revision, so the next sync reads it back.
+    /// the calendar states; UTC anchors with no zone named.
     #[test]
     fn a_floating_time_is_anchored_in_the_calendars_zone() {
-        let floating = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:floating\r\n\
-            DTSTART:20261126T100000\r\n\
-            DTEND:20261126T110000\r\n\
-            SUMMARY:Floating\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let (mut client, server) = answering(&[
-            ("200 OK", r#"{"id":"c1","timeZone":"Europe/Paris"}"#),
-            ("200 OK", r#"{"id":"F","etag":"\"1\""}"#),
-        ]);
-
-        let created = client.add_item_stream("c1", floating.as_bytes()).unwrap();
-
-        assert_eq!(created.revision, None);
-        let written = server.written(0);
-        let import = &written[written.find("POST ").unwrap()..];
-        assert!(import.contains("2026-11-26T10:00:00"), "{import}");
-        assert!(import.contains("Europe/Paris"), "{import}");
-    }
-
-    /// An event asking a Google Meet with no attendee to tell is inserted
-    /// telling nobody.
-    ///
-    /// It was imported, and an import leaves the Meet's request pending.
-    #[test]
-    fn an_event_asking_a_meet_is_inserted_quietly() {
-        let asking = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:meet\r\n\
-            DTSTAMP:20260101T000000Z\r\n\
-            DTSTART:20261126T100000Z\r\n\
-            DTEND:20261126T110000Z\r\n\
-            SUMMARY:Meet\r\n\
-            X-PIMDIR-ONLINE-MEETING:TRUE\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let (mut client, server) = answering(&[("200 OK", r#"{"id":"M","etag":"\"1\""}"#)]);
-
-        let created = client.add_item_stream("c1", asking.as_bytes()).unwrap();
-
-        assert_eq!(created.revision, None);
-        let written = server.written(0);
-        let line = written.lines().next().unwrap();
-        assert!(
-            line.starts_with("POST /calendar/v3/calendars/c1/events?"),
-            "{line}"
+        let paris = anchor_zone("c1", Some(String::from("Europe/Paris")), "America/New_York");
+        assert_eq!(paris.as_deref(), Some("Europe/Paris"));
+        assert_eq!(
+            anchor_zone("c1", Some(String::from(UTC)), "Europe/Paris"),
+            None
         );
-        assert!(line.contains("sendUpdates=none"), "{line}");
-        assert!(line.contains("conferenceDataVersion=1"), "{line}");
-        assert!(written.contains("\"iCalUID\":\"meet\""), "{written}");
-        assert!(written.contains("hangoutsMeet"), "{written}");
     }
 
     /// A calendar stating no zone anchors a floating time in the user's.
     #[test]
     fn a_floating_time_is_anchored_in_the_users_zone_without_the_calendars() {
-        let floating = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:floating\r\n\
-            DTSTART:20261126T100000\r\n\
-            DTEND:20261126T110000\r\n\
-            SUMMARY:Floating\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let (mut client, server) = answering(&[
-            ("200 OK", r#"{"id":"c1"}"#),
-            ("200 OK", r#"{"id":"F","etag":"\"1\""}"#),
-        ]);
-        client.floating_zone = "America/New_York";
-
-        let created = client.add_item_stream("c1", floating.as_bytes()).unwrap();
-
-        assert_eq!(created.revision, None);
-        let written = server.written(0);
-        let import = &written[written.find("POST ").unwrap()..];
-        assert!(import.contains("2026-11-26T10:00:00"), "{import}");
-        assert!(import.contains("America/New_York"), "{import}");
+        for stated in [None, Some(String::new())] {
+            let zone = anchor_zone("c1", stated, "America/New_York");
+            assert_eq!(zone.as_deref(), Some("America/New_York"));
+        }
+        assert_eq!(anchor_zone("c1", None, UTC), None);
     }
 }

@@ -3,10 +3,11 @@
 //! End-to-end submission test against a local Stalwart (server A: IMAP on
 //! :143, SMTP on :2525), spawned via tests/stalwart2.sh. Ignored by default.
 //!
-//! The unit tests drive `send_one` against an in-process sink, so the SMTP
-//! dialogue, the envelope and the acknowledgement releasing the body's pin
-//! are proven here. The recipient is the account itself, so one server
-//! closes the loop: out through SMTP, back in through IMAP.
+//! The unit tests judge the SMTP failures io-smtp gives when driven by hand,
+//! so the dialogue, the envelope, the refusals and the acknowledgement
+//! releasing the body's pin are proven here. The recipient is the account
+//! itself, so one server closes the loop: out through SMTP, back in through
+//! IMAP.
 //!
 //! Start the servers and run with:
 //! ```sh
@@ -337,6 +338,103 @@ fn intents_only_sends_and_the_next_sync_files_the_copy() {
     );
     neverest(&["sync", "-a", "submit"], &config, &state);
     assert!(search(&folder, &marker), "the next sync files the copy");
+}
+
+/// A recipient the server refuses parks its intent, coded as refused: it is
+/// never sent again by any run.
+#[test]
+#[ignore = "requires a Stalwart instance (./tests/stalwart2.sh) on :143/:2525 and --ignored"]
+fn a_refused_recipient_parks_its_intent() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    let state = root.join("state");
+    let config = root.join("config.toml");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "[accounts.submit]\n\
+             imap.server = \"{IMAP_ROOT}\"\n\
+             imap.starttls = false\n\
+             imap.sasl.plain.username = \"{USER}\"\n\
+             imap.sasl.plain.password.raw = \"{PASS}\"\n\
+             smtp.server = \"{SMTP}\"\n",
+        ),
+    )
+    .unwrap();
+    neverest(&["init", "-a", "submit"], &config, &state);
+    neverest(&["sync", "-a", "submit"], &config, &state);
+
+    let store = state.join("neverest");
+    let marker = marker();
+    let body = message(&marker);
+    let mut producer = PimdirProducer::open(&store, "neverest-tests").expect("open producer");
+    let submit = PimdirSubmit {
+        source: String::from("submit/imap"),
+        from: String::from(USER),
+        rcpts: vec![format!("nobody-{marker}@pimalaya.org")],
+        subject: Some(marker.clone()),
+        copy: None,
+    };
+    let id = producer
+        .enqueue_with_body("submit/imap/INBOX", &body, |object| {
+            submit.to_action(object).unwrap()
+        })
+        .expect("enqueue the intent")
+        .handle
+        .id;
+    drop(producer);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_neverest"))
+        .args(["-c", &config.to_string_lossy()])
+        .args(["--json", "sync", "-a", "submit", "--intents-only"])
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .expect("spawn neverest");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report = json_report(&stdout);
+    let error = &report["errors"][0];
+
+    assert!(!output.status.success(), "{stdout}");
+    assert_eq!(error["kind"], "submitted", "{report}");
+    assert_eq!(error["row"], id, "{report}");
+    assert_eq!(error["code"], "recipient-refused", "{report}");
+    assert_eq!(error["parked"], true, "{report}");
+}
+
+/// `check` fails a source whose password the IMAP server refuses.
+#[test]
+#[ignore = "requires a Stalwart instance (./tests/stalwart2.sh) on :143 and --ignored"]
+fn check_fails_a_source_whose_password_is_refused() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let state = tmp.path().join("state");
+    let config = tmp.path().join("config.toml");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        &config,
+        format!(
+            "[accounts.refused]\n\
+             imap.server = \"{IMAP_ROOT}\"\n\
+             imap.starttls = false\n\
+             imap.sasl.plain.username = \"{USER}\"\n\
+             imap.sasl.plain.password.raw = \"not-{PASS}\"\n",
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_neverest"))
+        .args(["-c", &config.to_string_lossy(), "check", "-a", "refused"])
+        .env("XDG_STATE_HOME", &state)
+        .output()
+        .expect("spawn neverest");
+    let printed = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    assert!(!output.status.success(), "{printed}");
+    assert!(printed.contains("failed ("), "{printed}");
 }
 
 /// Whether the account's `mailbox` (URL-encoded) holds the marker.

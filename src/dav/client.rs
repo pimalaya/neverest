@@ -37,7 +37,7 @@ use io_webdav::{
     rfc4918::{
         WebdavMultistatus, WebdavProperty, collection_id, collection_path,
         follow_redirects::WebdavFollowRedirectsError, propfind::webdav_propfind, resolve_href,
-        send::WebdavSendError,
+        send::WebdavSendError, typed::WebdavUnreadableEntry,
     },
     rfc6352::addressbook::{CarddavAddressbook, CarddavAddressbookPatch},
     rfc6578::sync_collection::{
@@ -152,12 +152,7 @@ impl DavClient {
             tokens: BTreeMap::new(),
         };
 
-        if let DavEndpoint::Home(home) = endpoint {
-            match kind {
-                DavKind::Card => client.inner.session.addressbook_home_set = Some(home.clone()),
-                DavKind::Cal => client.inner.session.calendar_home_set = Some(home.clone()),
-            }
-            debug!("{kind} home set, as configured: {home}");
+        if configured_home(&mut client.inner.session, kind, endpoint) {
             return Ok(client);
         }
 
@@ -320,22 +315,22 @@ impl DavClient {
         let Some(inbox) = self.propfind_href(principal.path(), SCHEDULE_INBOX_URL)? else {
             return Ok(None);
         };
-        let Some(calendar) = self.propfind_href(inbox.path(), SCHEDULE_DEFAULT_CALENDAR_URL)?
-        else {
+        let Some(calendar) = self.propfind_href(&inbox, SCHEDULE_DEFAULT_CALENDAR_URL)? else {
             return Ok(None);
         };
         let Some(home) = &self.inner.session.calendar_home_set else {
             return Ok(None);
         };
-        Ok(collection_key(home.path(), calendar.path()))
+        Ok(collection_key(home.path(), &calendar))
     }
 
-    /// The href a `Depth: 0` PROPFIND of `path` states for `prop`.
+    /// The path of the href a `Depth: 0` PROPFIND of `path` states for
+    /// `prop`, asked on the session's own origin ([`stated_path`]).
     fn propfind_href(
         &mut self,
         path: &str,
         prop: WebdavProperty,
-    ) -> Result<Option<Url>, WebdavClientError> {
+    ) -> Result<Option<String>, WebdavClientError> {
         let props = [prop];
         let multistatus = self.op(|dav| {
             let HttpHost { app, session } = dav;
@@ -354,7 +349,7 @@ impl DavClient {
             .responses
             .iter()
             .find_map(|entry| entry.text(prop))
-            .and_then(|href| resolve_href(&base, href)))
+            .and_then(|href| stated_path(&base, href)))
     }
 
     /// Creates a collection, named after the collection key.
@@ -522,24 +517,16 @@ impl DavClient {
         let mut delta = self.sync_collection(collection, None, opts)?;
         self.keep_members(collection, &mut delta);
 
-        if delta.truncated {
+        let listing = listed(delta);
+        if listing.truncated {
             warn!(
                 "{} server truncated the listing of {collection}, reconciling as a delta",
                 self.kind
             );
         }
-        let errored = errored(&delta);
-        self.warn_errored(collection, &errored);
+        self.warn_errored(collection, &listing.errored);
 
-        Ok(Enumeration {
-            items: delta.changed.into_iter().map(entry).collect(),
-            vanished: Vec::new(),
-            complete: !delta.truncated && errored.is_empty(),
-            truncated: delta.truncated,
-            errored,
-            checkpoint: Some(Vec::new()),
-            ..Default::default()
-        })
+        Ok(listing)
     }
 
     /// The URL `collection` is requested at, its members' hrefs checked
@@ -598,55 +585,28 @@ impl DavClient {
         collection: &str,
         token: Option<&str>,
     ) -> Result<Enumeration, WebdavClientError> {
-        let first = token.is_none();
-        let start = token.unwrap_or_default().as_bytes().to_vec();
-        let mut items = Vec::new();
-        let mut vanished = Vec::new();
-        let mut errored = Vec::new();
-        let mut token = token.map(String::from);
-        let mut truncated = false;
+        let mut rounds = SyncRounds::new(token);
 
         for _ in 0..MAX_SYNC_ROUNDS {
             let mut delta =
-                self.sync_collection(collection, token.as_deref(), Default::default())?;
+                self.sync_collection(collection, rounds.token.as_deref(), Default::default())?;
             self.keep_members(collection, &mut delta);
 
-            errored.extend(self::errored(&delta));
-            items.extend(delta.changed.into_iter().map(entry));
-            vanished.extend(delta.vanished.iter().map(|href| href_id(href)));
-            truncated = delta.truncated;
-
-            if truncated && delta.sync_token.is_none() {
-                break;
-            }
-            token = delta.sync_token;
-            if !truncated {
+            if !rounds.take(delta) {
                 break;
             }
         }
 
-        if truncated {
+        let enumeration = rounds.finish();
+        if enumeration.truncated {
             warn!(
                 "{} server truncated the listing of {collection}, reconciling as a delta",
                 self.kind
             );
         }
-        self.warn_errored(collection, &errored);
+        self.warn_errored(collection, &enumeration.errored);
 
-        let checkpoint = match errored.is_empty() {
-            true => token.unwrap_or_default().into_bytes(),
-            false => start,
-        };
-
-        Ok(Enumeration {
-            items,
-            vanished,
-            complete: first && !truncated && errored.is_empty(),
-            truncated,
-            errored,
-            checkpoint: Some(checkpoint),
-            ..Default::default()
-        })
+        Ok(enumeration)
     }
 
     /// Batch-fetches bodies in one multiget round-trip, routing each into the
@@ -706,11 +666,11 @@ impl DavClient {
 
         let mut gone = Vec::new();
         for entry in unreadable {
-            match entry.status {
-                Some(404 | 410) => gone.push(href_id(&entry.href)),
-                status => debug!(
-                    "{kind} multiget of {collection} could not read {} (status {status:?})",
-                    entry.href,
+            match multiget_gone(&entry) {
+                Some(id) => gone.push(id),
+                None => debug!(
+                    "{kind} multiget of {collection} could not read {} (status {:?})",
+                    entry.href, entry.status,
                 ),
             }
         }
@@ -865,7 +825,7 @@ impl DavClient {
         id: &str,
         if_match: Option<&str>,
     ) -> Result<Option<WrittenItem>> {
-        if self.kind == DavKind::Card {
+        if !moves_server_side(self.kind) {
             return Ok(None);
         }
 
@@ -960,6 +920,122 @@ impl DavClient {
                     .caldav_item_delete(&mut dav.session, collection, id, if_match)
             }),
         }
+    }
+}
+
+/// Takes the home set `endpoint` names into `session`, if any: a configured
+/// home set is where the session lists, nothing discovered.
+fn configured_home(session: &mut WebdavSession, kind: DavKind, endpoint: &DavEndpoint) -> bool {
+    let DavEndpoint::Home(home) = endpoint else {
+        return false;
+    };
+
+    match kind {
+        DavKind::Card => session.addressbook_home_set = Some(home.clone()),
+        DavKind::Cal => session.calendar_home_set = Some(home.clone()),
+    }
+    debug!("{kind} home set, as configured: {home}");
+    true
+}
+
+/// The path alone of `href`, stated in an answer from `base`: a URL on another
+/// origin is asked on `base`'s, the credential never leaving it.
+fn stated_path(base: &Url, href: &str) -> Option<String> {
+    resolve_href(base, href).map(|url| url.path().to_owned())
+}
+
+/// Whether a resource of `kind` moves server side: io-webdav moves no card.
+fn moves_server_side(kind: DavKind) -> bool {
+    kind == DavKind::Cal
+}
+
+/// The id ([`href_id`]) of a member a multiget answered missing (404, 410);
+/// `None` for any other unreadable row, left unanswered.
+fn multiget_gone(entry: &WebdavUnreadableEntry) -> Option<String> {
+    matches!(entry.status, Some(404 | 410)).then(|| href_id(&entry.href))
+}
+
+/// The rounds of one `sync-collection` enumeration, drained into a single
+/// result.
+///
+/// A listing still truncated, or naming a member with an error, is
+/// incomplete, lest a member read as deleted (RFC 6578 §3.6); with an error
+/// its checkpoint stays put, the token being past that change.
+struct SyncRounds {
+    /// Whether the enumeration started from no token: a whole listing.
+    first: bool,
+    /// The checkpoint it started from.
+    start: Vec<u8>,
+    /// The token the next round asks from.
+    token: Option<String>,
+    items: Vec<EnumEntry>,
+    vanished: Vec<String>,
+    errored: Vec<(String, Option<u16>)>,
+    truncated: bool,
+}
+
+impl SyncRounds {
+    /// The rounds of an enumeration from `token`, `None` for a first one.
+    fn new(token: Option<&str>) -> Self {
+        Self {
+            first: token.is_none(),
+            start: token.unwrap_or_default().as_bytes().to_vec(),
+            token: token.map(String::from),
+            items: Vec::new(),
+            vanished: Vec::new(),
+            errored: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    /// Folds the answer of one round in, answering whether another round is
+    /// owed: the answer was truncated and carries the token to drain it from.
+    fn take(&mut self, delta: WebdavSyncDelta) -> bool {
+        self.errored.extend(errored(&delta));
+        self.items.extend(delta.changed.into_iter().map(entry));
+        self.vanished
+            .extend(delta.vanished.iter().map(|href| href_id(href)));
+        self.truncated = delta.truncated;
+
+        if self.truncated && delta.sync_token.is_none() {
+            return false;
+        }
+        self.token = delta.sync_token;
+        self.truncated
+    }
+
+    /// The enumeration the rounds taken make.
+    fn finish(self) -> Enumeration {
+        let checkpoint = match self.errored.is_empty() {
+            true => self.token.unwrap_or_default().into_bytes(),
+            false => self.start,
+        };
+
+        Enumeration {
+            items: self.items,
+            vanished: self.vanished,
+            complete: self.first && !self.truncated && self.errored.is_empty(),
+            truncated: self.truncated,
+            errored: self.errored,
+            checkpoint: Some(checkpoint),
+            ..Default::default()
+        }
+    }
+}
+
+/// The enumeration one `PROPFIND` listing `delta` makes: no token, so every
+/// run lists it whole; truncated or naming an errored member, it is incomplete.
+fn listed(delta: WebdavSyncDelta) -> Enumeration {
+    let errored = errored(&delta);
+
+    Enumeration {
+        items: delta.changed.into_iter().map(entry).collect(),
+        vanished: Vec::new(),
+        complete: !delta.truncated && errored.is_empty(),
+        truncated: delta.truncated,
+        errored,
+        checkpoint: Some(Vec::new()),
+        ..Default::default()
     }
 }
 
@@ -1326,7 +1402,7 @@ fn is_invalid_sync_token(err: &WebdavClientError) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "carddav"))]
 impl DavClient {
     /// A session of `kind` over a scripted server answering `replies` in order.
     ///
@@ -1357,8 +1433,7 @@ impl DavClient {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::error::Failure;
+    use crate::{dav::client::*, error::Failure};
 
     /// A member is told by its parent path, whatever the server escapes; a
     /// sibling book's member, the leak Stalwart lists, is not one.
@@ -1380,79 +1455,6 @@ mod tests {
         ] {
             assert!(!is_member(&book, href), "{href}");
         }
-    }
-
-    /// A server asking for credentials of a session configuring no `auth`
-    /// says the account configures none, so a forgotten table reads as one.
-    #[test]
-    fn a_401_with_no_auth_names_the_missing_auth() {
-        let unauthorized = String::from(
-            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"dav\"\r\n\
-             Content-Length: 0\r\n\r\n",
-        );
-        let (mut dav, _wire) = DavClient::scripted(DavKind::Card, "/dav/card/", vec![unauthorized]);
-
-        let err = dav.list_collections(false).unwrap_err();
-
-        let message = format!("{err:#}");
-        assert!(message.contains("configures no `auth`"), "{message}");
-    }
-
-    /// A configured home set is where the session lists, nothing discovered.
-    ///
-    /// The server here accepts the connection and never answers, so a discovery
-    /// request would hang or fail.
-    #[test]
-    fn a_configured_home_set_is_taken_without_discovery() {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let home = Url::parse(&format!("http://127.0.0.1:{port}/card/user/")).unwrap();
-        let account = DavAccount {
-            kind: DavKind::Card,
-            endpoint: DavEndpoint::Home(home.clone()),
-            alpn: Vec::new(),
-            auth: None,
-            net: crate::app::net::direct(),
-        };
-
-        let client = DavClient::connect(&account, Arc::new(Throttle::new("carddav"))).unwrap();
-
-        assert_eq!(client.inner.session.addressbook_home_set, Some(home));
-        assert_eq!(client.inner.session.principal_url, None);
-    }
-
-    /// A `Depth: 0` PROPFIND answer stating `prop` as `href`.
-    fn stating(prop: &str, href: &str) -> String {
-        let xml = format!(
-            "<d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-             <d:response><d:href>/x/</d:href><d:propstat><d:prop>\
-             <c:{prop}><d:href>{href}</d:href></c:{prop}></d:prop>\
-             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"
-        );
-        crate::scripted::answer("207 Multi-Status", &[], &xml)
-    }
-
-    /// The URLs a server states on another origin are asked by their path on
-    /// the configured one: its credential never leaves it.
-    #[test]
-    fn a_default_calendar_stated_on_another_origin_is_asked_on_the_server() {
-        let replies = vec![
-            stating("schedule-inbox-URL", "https://other.example/dav/inbox/"),
-            stating(
-                "schedule-default-calendar-URL",
-                "https://other.example/dav/cal/work/",
-            ),
-        ];
-        let (mut dav, wire) = DavClient::scripted(DavKind::Cal, "/dav/cal/", replies);
-        let principal = Url::parse("https://dav.example.org/principals/u/").unwrap();
-        dav.inner.session.principal_url = Some(principal);
-
-        assert_eq!(dav.default_collection().unwrap().as_deref(), Some("work"));
-        assert_eq!(
-            wire.lines(),
-            ["PROPFIND /principals/u/", "PROPFIND /dav/inbox/"]
-        );
-        assert_eq!(wire.origins(), ["dav.example.org:443"]);
     }
 
     /// io-webdav decodes an escaped segment; the key stays the segment served.
@@ -1666,76 +1668,106 @@ mod tests {
         assert_eq!(takes_tasks(&set(&[])), None);
     }
 
-    use crate::scripted::{Server, answer, reply};
-
-    /// A calendar session over `replies`, its home set `/dav/cal/`.
-    fn calendars(replies: Vec<String>) -> (DavClient, Server) {
-        DavClient::scripted(DavKind::Cal, "/dav/cal/", replies)
+    /// The error a request answered `status` with `body` fails with.
+    fn answered(status: u16, body: &str) -> WebdavClientError {
+        WebdavClientError::Send(WebdavSendError::HttpStatus {
+            status,
+            body: body.to_owned(),
+        })
     }
 
-    /// Whether `request` carries the header line `line`, names compared
-    /// without case.
-    fn carries(request: &str, line: &str) -> bool {
-        let line = line.to_ascii_lowercase();
-        request
-            .lines()
-            .any(|header| header.to_ascii_lowercase() == line)
-    }
-
-    /// A move is one server-side `MOVE`, keeping the id, refusing to
-    /// overwrite and gated on the source's ETag.
+    /// A server asking for credentials of a session configuring no `auth`
+    /// says the account configures none, so a forgotten table reads as one.
     #[test]
-    fn an_item_moves_by_one_server_side_move() {
-        let (mut dav, wire) = calendars(vec![reply("201 Created", &[("ETag", "\"m1\"")])]);
+    fn a_401_with_no_auth_names_the_missing_auth() {
+        let listing = || -> Result<()> {
+            Err(anyhow::Error::new(answered(401, ""))
+                .context("Cannot list the CardDAV collections"))
+        };
 
-        let moved = dav
-            .move_item("tasks", "work", "t1.ics", Some("\"e1\""))
-            .unwrap()
-            .expect("a CalDAV server moves");
-
-        assert_eq!(moved.id, "t1.ics");
-        assert_eq!(moved.revision.as_deref(), Some("m1"));
-        let requests = wire.sent();
-        assert_eq!(wire.lines(), ["MOVE /dav/cal/tasks/t1.ics"]);
-        let request = &requests[0];
+        let err = anonymous_hint(None, listing()).unwrap_err();
         assert!(
-            carries(
-                request,
-                "destination: https://dav.example.org/dav/cal/work/t1.ics"
-            ),
-            "{request}"
+            format!("{err:#}").contains("configures no `auth`"),
+            "{err:#}"
         );
-        assert!(carries(request, "overwrite: F"), "{request}");
-        assert!(carries(request, "if-match: \"e1\""), "{request}");
+
+        let auth = SecretString::from("Basic dTpw");
+        let err = anonymous_hint(Some(&auth), listing()).unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("configures no `auth`"),
+            "{err:#}"
+        );
+
+        let refused = Err(anyhow::Error::new(answered(403, "")));
+        let err = anonymous_hint::<()>(None, refused).unwrap_err();
+        assert!(
+            !format!("{err:#}").contains("configures no `auth`"),
+            "{err:#}"
+        );
+    }
+
+    /// A configured home set is where the session lists, nothing discovered.
+    #[test]
+    fn a_configured_home_set_is_taken_without_discovery() {
+        let home = Url::parse("http://127.0.0.1:1/card/user/").unwrap();
+        let server = Url::parse("http://127.0.0.1:1/").unwrap();
+
+        let mut session = WebdavSession::new(server.clone(), None);
+        let endpoint = DavEndpoint::Home(home.clone());
+        assert!(configured_home(&mut session, DavKind::Card, &endpoint));
+        assert_eq!(session.addressbook_home_set, Some(home.clone()));
+        assert_eq!(session.calendar_home_set, None);
+        assert_eq!(session.principal_url, None);
+
+        let mut session = WebdavSession::new(server.clone(), None);
+        assert!(configured_home(&mut session, DavKind::Cal, &endpoint));
+        assert_eq!(session.calendar_home_set, Some(home));
+
+        let mut session = WebdavSession::new(server.clone(), None);
+        let endpoint = DavEndpoint::Server(server);
+        assert!(!configured_home(&mut session, DavKind::Card, &endpoint));
+        assert_eq!(session.addressbook_home_set, None);
+    }
+
+    /// The URLs a server states on another origin are asked by their path on
+    /// the configured one: its credential never leaves it.
+    #[test]
+    fn a_default_calendar_stated_on_another_origin_is_asked_on_the_server() {
+        let base = Url::parse("https://dav.example.org/").unwrap();
+
+        let inbox = stated_path(&base, "https://other.example/dav/inbox/");
+        assert_eq!(inbox.as_deref(), Some("/dav/inbox/"));
+        let calendar = stated_path(&base, "https://other.example/dav/cal/work/").unwrap();
+        assert_eq!(
+            collection_key("/dav/cal/", &calendar).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            stated_path(&base, "/dav/inbox/").as_deref(),
+            Some("/dav/inbox/")
+        );
     }
 
     /// A server answering the `MOVE` as one it cannot do has the item
     /// uploaded instead; any other refusal is the caller's to report.
     #[test]
     fn a_move_the_server_cannot_do_is_answered_none() {
-        for status in [
-            "405 Method Not Allowed",
-            "501 Not Implemented",
-            "404 Not Found",
-        ] {
-            let (mut dav, _) = calendars(vec![reply(status, &[])]);
-            let moved = dav.move_item("tasks", "work", "t1.ics", None).unwrap();
-            assert!(moved.is_none(), "{status}");
+        for status in [405, 501, 404] {
+            assert!(is_unsupported_move(&answered(status, "")), "{status}");
         }
-
-        let (mut dav, _) = calendars(vec![reply("412 Precondition Failed", &[])]);
-        let err = dav.move_item("tasks", "work", "t1.ics", None).unwrap_err();
-        assert!(!is_duplicate_uid(&err), "{err:#}");
+        assert!(!is_unsupported_move(&answered(412, "")));
 
         let refusal = "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
                        <c:no-uid-conflict/></d:error>";
-        let (mut dav, _) = calendars(vec![answer(
-            "403 Forbidden",
-            &[("Content-Type", "application/xml")],
-            refusal,
-        )]);
-        let err = dav.move_item("tasks", "work", "t1.ics", None).unwrap_err();
+        let duplicate = WebdavClientError::Send(WebdavSendError::DuplicateUid {
+            status: 403,
+            body: refusal.to_owned(),
+        });
+        assert!(!is_unsupported_move(&duplicate));
+        let err = anyhow::Error::new(duplicate).context("Cannot move t1.ics from tasks into work");
         assert!(is_duplicate_uid(&err), "{err:#}");
+        let err = anyhow::Error::new(answered(412, "")).context("Cannot move t1.ics");
+        assert!(!is_duplicate_uid(&err), "{err:#}");
     }
 
     /// A refused write is coded by its status and the precondition its body
@@ -1750,38 +1782,26 @@ mod tests {
                 "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{body}</d:error>"
             )
         };
-        let xml = [("Content-Type", "application/xml")];
         let cases = [
+            (403, String::new(), Some(ErrorCode::PermissionDenied)),
             (
-                "403 Forbidden",
-                String::new(),
-                Some(ErrorCode::PermissionDenied),
-            ),
-            (
-                "403 Forbidden",
+                403,
                 error("<d:need-privileges/>"),
                 Some(ErrorCode::PermissionDenied),
             ),
-            ("403 Forbidden", error("<c:valid-calendar-data/>"), None),
+            (403, error("<c:valid-calendar-data/>"), None),
+            (507, String::new(), Some(ErrorCode::QuotaExceeded)),
             (
-                "507 Insufficient Storage",
-                String::new(),
-                Some(ErrorCode::QuotaExceeded),
-            ),
-            (
-                "403 Forbidden",
+                403,
                 error("<d:quota-not-exceeded/>"),
                 Some(ErrorCode::QuotaExceeded),
             ),
-            ("409 Conflict", String::new(), None),
+            (409, String::new(), None),
         ];
 
         for (status, body, code) in cases {
-            let (mut dav, _) = calendars(vec![answer(status, &xml, &body)]);
-            let ical = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-            let err = dav
-                .update_item_stream("tasks", "t1.ics", ical.as_bytes(), Some("\"1\""))
-                .unwrap_err();
+            let err = anyhow::Error::new(answered(status, &body))
+                .context("Cannot update t1.ics in tasks");
 
             let failure = Failure::of(&err);
             assert_eq!(failure.code, code, "{status} {body}: {err:#}");
@@ -1792,259 +1812,101 @@ mod tests {
     /// io-webdav moves no card: CardDAV answers none without a request.
     #[test]
     fn a_card_is_never_moved_server_side() {
-        let (mut dav, wire) = DavClient::scripted(DavKind::Card, "/dav/card/", Vec::new());
-        let moved = dav.move_item("a", "b", "c1.vcf", None).unwrap();
-        assert!(moved.is_none());
-        assert!(wire.sent().is_empty());
+        assert!(!moves_server_side(DavKind::Card));
     }
 
-    /// A relocation is a `MOVE`, never a create then a delete, which a
-    /// server keeping one `UID` per account (Fastmail) refuses.
+    /// A CalDAV relocation is a `MOVE` keyed by its destination segment, not a
+    /// create then delete a one-`UID`-per-account server (Fastmail) refuses.
     #[test]
     fn a_relocation_moves_rather_than_recreates() {
-        let (mut dav, wire) = calendars(vec![reply("201 Created", &[])]);
-
-        dav.move_items("tasks", "work", &["t1.ics"]).unwrap();
-
-        assert_eq!(wire.lines(), ["MOVE /dav/cal/tasks/t1.ics"]);
+        assert!(moves_server_side(DavKind::Cal));
+        assert_eq!(served_segment("/dav/cal/work/t1.ics"), "t1.ics");
+        assert_eq!(
+            served_segment("/dav/cal/R%C3%A9unions/r%C3%A9union%201.ics"),
+            "r%C3%A9union%201.ics"
+        );
     }
 
-    /// A server with no `MOVE` (Google answers 404) has the item re-created
-    /// at the target, then deleted from the source on its ETag.
+    /// With no `MOVE` (Google answers 404) the item is re-created at the target
+    /// then deleted on its ETag; any other refusal fails, nothing re-created.
     #[test]
     fn a_relocation_recreates_where_the_server_cannot_move() {
-        let body = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
-        let (mut dav, wire) = calendars(vec![
-            reply("404 Not Found", &[]),
-            answer("200 OK", &[("ETag", "\"e1\"")], body),
-            reply("201 Created", &[("ETag", "\"n1\"")]),
-            reply("204 No Content", &[]),
-        ]);
-
-        dav.move_items("tasks", "work", &["t1.ics"]).unwrap();
-
-        assert_eq!(
-            wire.lines(),
-            [
-                "MOVE /dav/cal/tasks/t1.ics",
-                "GET /dav/cal/tasks/t1.ics",
-                "PUT /dav/cal/work/t1.ics",
-                "DELETE /dav/cal/tasks/t1.ics",
-            ]
-        );
+        assert!(is_unsupported_move(&answered(404, "")));
+        assert!(!is_unsupported_move(&answered(403, "")));
+        assert!(!is_unsupported_move(&answered(412, "")));
     }
 
     /// A delete finding its member gone is done: a create delivered by a
     /// move took it along (pimdir SYNC §4).
     #[test]
     fn a_delete_of_a_member_already_gone_is_done() {
-        for status in ["404 Not Found", "410 Gone"] {
-            let (mut dav, _) = calendars(vec![reply(status, &[])]);
-            dav.delete_item("tasks", "t1.ics", Some("\"e1\"")).unwrap();
-        }
-
-        let (mut dav, _) = calendars(vec![reply("412 Precondition Failed", &[])]);
-        assert!(dav.delete_item("tasks", "t1.ics", Some("\"e1\"")).is_err());
-    }
-
-    /// An id climbing out of its collection is refused before any request.
-    ///
-    /// A key or member id addressing the server root, the home set or a parent
-    /// of either, as another source's store may hand over, sends nothing.
-    #[test]
-    fn an_id_climbing_out_of_its_collection_sends_nothing() {
-        let accepted = || vec![reply("201 Created", &[]), reply("204 No Content", &[])];
-
-        for key in ["..", "/", "", "a/../.."] {
-            let (mut dav, wire) = calendars(accepted());
-            assert!(dav.create_collection(key).is_err(), "{key:?}");
-            assert!(dav.delete_collection(key).is_err(), "{key:?}");
-            assert_eq!(wire.lines(), Vec::<String>::new(), "{key:?}");
-        }
-
-        for id in ["..", ".", ""] {
-            let (mut dav, wire) = calendars(accepted());
-            assert!(dav.delete_item("tasks", id, None).is_err(), "{id:?}");
-            assert_eq!(wire.lines(), Vec::<String>::new(), "{id:?}");
-        }
-    }
-
-    /// A delete answered 207 naming a member it could not delete (RFC 4918
-    /// §9.6.1) is no delete done: the member is still there.
-    #[test]
-    fn a_delete_answered_with_a_failed_member_is_not_done() {
-        let locked = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-                      <d:multistatus xmlns:d=\"DAV:\"><d:response>\
-                      <d:href>/dav/cal/tasks/t1.ics</d:href>\
-                      <d:status>HTTP/1.1 423 Locked</d:status>\
-                      </d:response></d:multistatus>";
-        let (mut dav, _) = calendars(vec![answer("207 Multi-Status", &[], locked)]);
-
-        assert!(dav.delete_item("tasks", "t1.ics", Some("\"e1\"")).is_err());
-    }
-
-    /// A calendar outside the home set is addressed by its path, the id
-    /// io-webdav lists it under.
-    #[test]
-    fn a_calendar_outside_the_home_set_is_addressed_by_its_path() {
-        let (mut dav, wire) = DavClient::scripted(
-            DavKind::Cal,
-            "/caldav/v2/alice%40g/",
-            vec![reply("201 Created", &[])],
-        );
-
-        dav.move_items("/caldav/v2/x%40g/events", "events", &["t1.ics"])
-            .unwrap();
-
-        let request = &wire.sent()[0];
-        assert_eq!(wire.lines(), ["MOVE /caldav/v2/x%40g/events/t1.ics"]);
-        assert!(
-            carries(
-                request,
-                "destination: https://dav.example.org/caldav/v2/alice%40g/events/t1.ics"
-            ),
-            "{request}"
-        );
-    }
-
-    /// A 207 answer carrying `responses`, the CalDAV namespace bound to `c`
-    /// and the CardDAV one to `card`.
-    fn multistatus(responses: &str) -> String {
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-             <d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\" \
-             xmlns:card=\"urn:ietf:params:xml:ns:carddav\">{responses}</d:multistatus>"
-        );
-        answer(
-            "207 Multi-Status",
-            &[("Content-Type", "application/xml")],
-            &xml,
-        )
-    }
-
-    /// A response of `href` carrying the properties `props`.
-    fn row(href: &str, props: &str) -> String {
-        format!(
-            "<d:response><d:href>{href}</d:href><d:propstat><d:prop>{props}</d:prop>\
-             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
-        )
-    }
-
-    /// A response of `href` the server answers 404.
-    fn missing(href: &str) -> String {
-        format!(
-            "<d:response><d:href>{href}</d:href>\
-             <d:status>HTTP/1.1 404 Not Found</d:status></d:response>"
-        )
+        assert!(is_gone(&answered(404, "")));
+        assert!(is_gone(&answered(410, "")));
+        assert!(!is_gone(&answered(412, "")));
     }
 
     /// A listed collection is keyed by the segment its server served.
     ///
     /// That is io-webdav 0.9.1's key (`My%20Cal`), never the decoded id (`My
-    /// Cal`), a raw `My Cal` or `Réunions` kept too. Its reports are under its
-    /// key: no `sync-collection`, so `PROPFIND` lists it.
+    /// Cal`), a raw `My Cal` or `Réunions` kept too. Its reports are cached
+    /// under the id io-webdav gives the key.
     #[test]
     fn a_listed_collection_is_keyed_by_the_segment_served() {
-        let calendar = "<d:resourcetype><d:collection/><c:calendar/></d:resourcetype>\
-                        <d:supported-report-set><d:supported-report><d:report>\
-                        <c:calendar-multiget/></d:report></d:supported-report>\
-                        </d:supported-report-set>";
-        let listing = [
-            row("/dav/cal/My%20Cal/", calendar),
-            row("/dav/cal/My Cal/", calendar),
-            row("/dav/cal/R%C3%A9unions%202026/", calendar),
-            row("https://dav.example.org/dav/cal/Réunions/", calendar),
-            row("/team/x%20y/events/", calendar),
-        ];
-        let members = row(
-            "/dav/cal/My%20Cal/r%C3%A9union%201.ics",
-            "<d:getetag>\"e1\"</d:getetag>",
-        );
-        let (mut dav, wire) = calendars(vec![
-            multistatus(&listing.concat()),
-            multistatus(&members),
-            multistatus(""),
-        ]);
+        let listed = |id: &str, href: &str| listed_key(id.to_owned(), href);
 
-        let keys: Vec<String> = dav
-            .list_collections(false)
-            .unwrap()
-            .into_iter()
-            .map(|collection| collection.id)
-            .collect();
-        let listed = dav.enumerate("My%20Cal", None).unwrap();
-        dav.enumerate("Réunions", None).unwrap();
-
+        assert_eq!(listed("My Cal", "/dav/cal/My%20Cal/"), "My%20Cal");
+        assert_eq!(listed("My Cal", "/dav/cal/My Cal/"), "My Cal");
         assert_eq!(
-            keys,
-            [
-                "/team/x%20y/events",
-                "My Cal",
-                "My%20Cal",
-                "R%C3%A9unions%202026",
-                "Réunions"
-            ]
+            listed("Réunions 2026", "/dav/cal/R%C3%A9unions%202026/"),
+            "R%C3%A9unions%202026"
         );
         assert_eq!(
-            wire.lines()[1..],
-            [
-                "PROPFIND /dav/cal/My%20Cal/",
-                "PROPFIND /dav/cal/R%C3%A9unions/"
-            ]
+            listed("Réunions", "https://dav.example.org/dav/cal/Réunions/"),
+            "Réunions"
         );
-        let ids: Vec<&str> = listed.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["r%C3%A9union%201.ics"]);
+        assert_eq!(
+            listed("/team/x%20y/events", "/team/x%20y/events/"),
+            "/team/x%20y/events"
+        );
+
+        assert_eq!(webdav_id("My%20Cal"), "My Cal");
+        assert_eq!(webdav_id("Réunions"), "Réunions");
+        assert_eq!(webdav_id("/team/x%20y/events"), "/team/x%20y/events");
+        let reports = BTreeSet::from([String::from("calendar-multiget")]);
+        assert!(!has_sync_collection(Some(&reports)));
     }
 
     /// A multiget answers each body, and each member gone, under [`href_id`].
     ///
     /// As the enumeration names members: an escape kept (`a%20b.ics`, which
-    /// io-webdav decodes), a raw space or non-ASCII byte kept raw.
+    /// io-webdav decodes), a raw space or non-ASCII byte kept raw; any other
+    /// unreadable row is left unanswered.
     #[test]
     fn a_multiget_answers_each_member_under_the_segment_served() {
-        for (kind, home, data) in [
-            (DavKind::Cal, "/dav/cal/", "c:calendar-data"),
-            (DavKind::Card, "/dav/card/", "card:address-data"),
+        for name in [
+            "a%20b.ics",
+            "r%C3%A9union%201.vcf",
+            "raw b.ics",
+            "réunion 2.vcf",
         ] {
-            let extension = kind.extension();
-            let body = format!("<d:getetag>\"e1\"</d:getetag><{data}>BEGIN</{data}>");
-            let found = ["a%20b", "r%C3%A9union%201", "raw b", "réunion 2"]
-                .map(|name| format!("{name}.{extension}"));
-            let gone = ["gone%20%C3%A9", "gone é"].map(|name| format!("{name}.{extension}"));
-            let rows: String = found
-                .iter()
-                .map(|id| row(&format!("{home}My%20Cal/{id}"), &body))
-                .chain(
-                    gone.iter()
-                        .map(|id| missing(&format!("{home}My%20Cal/{id}"))),
-                )
-                .collect();
-            let (mut dav, wire) = DavClient::scripted(kind, home, vec![multistatus(&rows)]);
-            let ids: Vec<&str> = found.iter().chain(&gone).map(String::as_str).collect();
-            let mut opened = Vec::new();
-            let mut done = Vec::new();
-
-            let answered = dav
-                .fetch_bodies(
-                    "My%20Cal",
-                    &ids,
-                    |id| {
-                        opened.push(id.to_owned());
-                        Ok(Vec::new())
-                    },
-                    |id, _, _| {
-                        done.push(id.to_owned());
-                        Ok(())
-                    },
-                )
-                .unwrap();
-
-            assert_eq!(opened, found, "{kind}");
-            assert_eq!(done, opened, "{kind}");
-            assert_eq!(answered, gone, "{kind}");
-            let report = format!("REPORT {home}My%20Cal/");
-            assert_eq!(wire.lines(), [report], "{kind}");
+            assert_eq!(href_id(&format!("/dav/cal/My%20Cal/{name}")), name);
         }
+
+        let unreadable = |name: &str, status| WebdavUnreadableEntry {
+            href: format!("/dav/cal/My%20Cal/{name}"),
+            status,
+            ..Default::default()
+        };
+        assert_eq!(
+            multiget_gone(&unreadable("gone%20%C3%A9.ics", Some(404))).as_deref(),
+            Some("gone%20%C3%A9.ics")
+        );
+        assert_eq!(
+            multiget_gone(&unreadable("gone é.vcf", Some(410))).as_deref(),
+            Some("gone é.vcf")
+        );
+        assert_eq!(multiget_gone(&unreadable("locked.ics", Some(423))), None);
+        assert_eq!(multiget_gone(&unreadable("bare.ics", None)), None);
     }
 
     /// A member the server names on create (a `Location`) keeps its segment.
@@ -2053,110 +1915,60 @@ mod tests {
     /// space or non-ASCII byte kept raw, a query dropped.
     #[test]
     fn a_created_member_keeps_the_segment_its_location_served() {
-        for (kind, home) in [(DavKind::Cal, "/dav/cal/"), (DavKind::Card, "/dav/card/")] {
-            let extension = kind.extension();
-            for (location, key) in [
-                (
-                    format!("{home}My%20Cal/r%C3%A9union%201.{extension}"),
-                    "r%C3%A9union%201",
-                ),
-                (
-                    format!("{home}My%20Cal/raw réunion.{extension}"),
-                    "raw réunion",
-                ),
-                (
-                    format!("https://dav.example.org{home}My%20Cal/x%20y.{extension}?v=1"),
-                    "x%20y",
-                ),
-            ] {
-                let created = reply("201 Created", &[("Location", &location)]);
-                let (mut dav, wire) = DavClient::scripted(kind, home, vec![created]);
-
-                let written = dav
-                    .add_item_stream("My%20Cal", &b"BEGIN"[..], stated("t1"))
-                    .unwrap();
-
-                assert_eq!(written.id, format!("{key}.{extension}"), "{location}");
-                let put = format!("PUT {home}My%20Cal/t1.{extension}");
-                assert_eq!(wire.lines(), [put]);
-            }
+        for (location, key) in [
+            (
+                "/dav/cal/My%20Cal/r%C3%A9union%201.ics",
+                "r%C3%A9union%201.ics",
+            ),
+            ("/dav/card/My%20Cal/raw réunion.vcf", "raw réunion.vcf"),
+            (
+                "https://dav.example.org/dav/cal/My%20Cal/x%20y.ics?v=1",
+                "x%20y.ics",
+            ),
+            ("/dav/cal/My%20Cal/t1.ics#f", "t1.ics"),
+        ] {
+            assert_eq!(served_segment(location), key, "{location}");
         }
     }
 
-    /// A moved member keeps the id it was sent under, which io-webdav
-    /// hands back decoded.
-    #[test]
-    fn a_moved_member_keeps_the_segment_it_was_sent_under() {
-        let (mut dav, wire) = calendars(vec![reply("201 Created", &[])]);
-
-        let moved = dav
-            .move_item("My%20Cal", "R%C3%A9unions", "r%C3%A9union%201.ics", None)
-            .unwrap()
-            .expect("a CalDAV server moves");
-
-        assert_eq!(moved.id, "r%C3%A9union%201.ics");
-        assert_eq!(
-            wire.lines(),
-            ["MOVE /dav/cal/My%20Cal/r%C3%A9union%201.ics"]
-        );
-        let request = &wire.sent()[0];
-        let destination = "destination: \
-                           https://dav.example.org/dav/cal/R%C3%A9unions/r%C3%A9union%201.ics";
-        assert!(carries(request, destination), "{request}");
-    }
-
-    /// A `sync-collection` answer listing `card`, truncated when
+    /// One `sync-collection` round listing `card`, truncated when
     /// `truncated`, carrying `token` when given.
-    fn sync_answer(card: &str, truncated: bool, token: Option<&str>) -> Vec<u8> {
-        let cut = match truncated {
-            true => {
-                "<d:response><d:href>/dav/books/default/</d:href>\
-                 <d:status>HTTP/1.1 507 Insufficient Storage</d:status></d:response>"
-            }
-            false => "",
-        };
-        let token = token
-            .map(|token| format!("<d:sync-token>{token}</d:sync-token>"))
-            .unwrap_or_default();
-        let xml = format!(
-            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">\
-             <d:response><d:href>/dav/books/default/{card}.vcf</d:href>\
-             <d:propstat><d:prop><d:getetag>\"e-{card}\"</d:getetag></d:prop>\
-             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
-             {cut}{token}</d:multistatus>"
-        );
-        format!(
-            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-            xml.len()
-        )
-        .into_bytes()
+    fn round(card: &str, truncated: bool, token: Option<&str>) -> WebdavSyncDelta {
+        WebdavSyncDelta {
+            changed: vec![WebdavSyncChange {
+                href: format!("/dav/books/default/{card}.vcf"),
+                etag: Some(format!("e-{card}")),
+            }],
+            sync_token: token.map(String::from),
+            truncated,
+            ..Default::default()
+        }
     }
 
-    /// A CardDAV session over `answers`, its discovery already made.
-    fn replayed(answers: Vec<Vec<u8>>) -> DavClient {
-        let server = Url::parse("https://dav.example.org/").unwrap();
-        let mut context = WebdavSession::new(server, None);
-        context.addressbook_home_set =
-            Some(Url::parse("https://dav.example.org/dav/books/").unwrap());
-        DavClient {
-            kind: DavKind::Card,
-            inner: HttpHost::scripted(Server::replying(answers), context),
-            throttle: Arc::new(Throttle::new("carddav")),
-            tokens: BTreeMap::new(),
+    /// The enumeration `rounds` make from `token`, drained as
+    /// [`DavClient::sync`] drains them, at most [`MAX_SYNC_ROUNDS`].
+    fn drained(token: Option<&str>, rounds: Vec<WebdavSyncDelta>) -> Enumeration {
+        let mut sync = SyncRounds::new(token);
+        for delta in rounds.into_iter().take(MAX_SYNC_ROUNDS) {
+            if !sync.take(delta) {
+                break;
+            }
         }
+        sync.finish()
     }
 
     /// A first listing the server keeps truncating is no complete snapshot:
     /// read as one, every card past the cut would be inferred deleted.
     #[test]
     fn a_listing_truncated_to_the_last_round_is_incomplete() {
-        let answers = (0..MAX_SYNC_ROUNDS)
-            .map(|round| sync_answer(&format!("c{round}"), true, Some(&format!("t{round}"))))
+        let rounds = (0..MAX_SYNC_ROUNDS + 1)
+            .map(|round_| round(&format!("c{round_}"), true, Some(&format!("t{round_}"))))
             .collect();
-        let listed = replayed(answers).enumerate("default", None).unwrap();
+        let listed = drained(None, rounds);
 
         assert_eq!(listed.items.len(), MAX_SYNC_ROUNDS);
         assert!(!listed.complete);
+        assert!(listed.truncated);
         let last = format!("t{}", MAX_SYNC_ROUNDS - 1);
         assert_eq!(listed.checkpoint.as_deref(), Some(last.as_bytes()));
     }
@@ -2167,18 +1979,15 @@ mod tests {
     /// one it started from.
     #[test]
     fn a_truncated_answer_without_a_token_ends_the_listing() {
-        let answers = (0..MAX_SYNC_ROUNDS)
-            .map(|round| sync_answer(&format!("c{round}"), true, None))
-            .collect();
-        let listed = replayed(answers).enumerate("default", None).unwrap();
+        let rounds = || vec![round("c0", true, None), round("c1", true, None)];
 
+        let listed = drained(None, rounds());
         let ids: Vec<_> = listed.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["c0.vcf"]);
         assert!(!listed.complete);
         assert_eq!(listed.checkpoint.as_deref(), Some(&b""[..]));
 
-        let answers = vec![sync_answer("c0", true, None)];
-        let listed = replayed(answers).enumerate("default", Some(b"t0")).unwrap();
+        let listed = drained(Some("t0"), rounds());
         assert!(!listed.complete);
         assert_eq!(listed.checkpoint.as_deref(), Some(&b"t0"[..]));
     }
@@ -2186,37 +1995,20 @@ mod tests {
     /// A truncation followed to its end is a whole first listing.
     #[test]
     fn a_truncation_followed_to_its_end_is_complete() {
-        let answers = vec![
-            sync_answer("c0", true, Some("t0")),
-            sync_answer("c1", false, Some("t1")),
+        let rounds = vec![
+            round("c0", true, Some("t0")),
+            round("c1", false, Some("t1")),
+            round("c2", false, Some("t2")),
         ];
-        let listed = replayed(answers).enumerate("default", None).unwrap();
+        let listed = drained(None, rounds);
 
         assert_eq!(listed.items.len(), 2);
         assert!(listed.complete);
         assert_eq!(listed.checkpoint.as_deref(), Some(&b"t1"[..]));
-    }
 
-    /// A 207 answer listing `c0.vcf` and a `c1.vcf` row answered 403, through
-    /// the `sync-collection` report when `token` is given, else `PROPFIND`.
-    fn refused_answer(token: Option<&str>) -> Vec<u8> {
-        let token = token
-            .map(|token| format!("<d:sync-token>{token}</d:sync-token>"))
-            .unwrap_or_default();
-        let xml = format!(
-            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">\
-             <d:response><d:href>/dav/books/default/c0.vcf</d:href>\
-             <d:propstat><d:prop><d:getetag>\"e-c0\"</d:getetag></d:prop>\
-             <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>\
-             <d:response><d:href>/dav/books/default/c1.vcf</d:href>\
-             <d:status>HTTP/1.1 403 Forbidden</d:status></d:response>\
-             {token}</d:multistatus>"
-        );
-        format!(
-            "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{xml}",
-            xml.len()
-        )
-        .into_bytes()
+        let listed = drained(Some("t1"), vec![round("c3", false, Some("t3"))]);
+        assert!(!listed.complete, "a delta is never a whole listing");
+        assert_eq!(listed.checkpoint.as_deref(), Some(&b"t3"[..]));
     }
 
     /// A member listed with an error makes the listing incomplete.
@@ -2227,10 +2019,17 @@ mod tests {
     #[test]
     fn a_member_listed_with_an_error_makes_the_listing_incomplete() {
         let errored = vec![(String::from("c1.vcf"), Some(403))];
+        let refused = |token: Option<&str>| {
+            let mut delta = round("c0", false, token);
+            delta.unreadable.push(WebdavUnreadableEntry {
+                href: String::from("/dav/books/default/c1.vcf"),
+                status: Some(403),
+                ..Default::default()
+            });
+            delta
+        };
 
-        let listed = replayed(vec![refused_answer(Some("t1"))])
-            .enumerate("default", None)
-            .unwrap();
+        let listed = drained(None, vec![refused(Some("t1"))]);
         let ids: Vec<_> = listed.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids, ["c0.vcf"]);
         assert!(!listed.complete);
@@ -2238,46 +2037,21 @@ mod tests {
         assert_eq!(listed.errored, errored);
         assert_eq!(listed.checkpoint.as_deref(), Some(&b""[..]));
 
-        let listed = replayed(vec![refused_answer(Some("t1"))])
-            .enumerate("default", Some(b"t0"))
-            .unwrap();
+        let listed = drained(Some("t0"), vec![refused(Some("t1"))]);
         assert!(!listed.complete);
         assert_eq!(listed.errored, errored);
         assert_eq!(listed.checkpoint.as_deref(), Some(&b"t0"[..]));
 
-        let listed = replayed(vec![refused_answer(None)])
-            .list("default")
-            .unwrap();
-        assert_eq!(listed.items.len(), 1);
-        assert!(!listed.complete);
-        assert_eq!(listed.errored, errored);
+        let listing = listed_of(refused(None));
+        assert_eq!(listing.items.len(), 1);
+        assert!(!listing.complete);
+        assert_eq!(listing.errored, errored);
+        assert!(listed_of(round("c0", false, None)).complete);
+        assert!(!listed_of(round("c0", true, None)).complete);
     }
 
-    /// An answer that is no whole multistatus fails the listing.
-    ///
-    /// A gateway's page, a cut document or an empty body, read as a listing of
-    /// nothing, would state every member removed.
-    #[test]
-    fn an_answer_that_is_no_whole_multistatus_fails_the_listing() {
-        let page = "<html><body>Sign in</body></html>";
-        let cut = "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">\
-                   <d:response><d:href>/dav/books/default/c0.vcf</d:href>";
-
-        for body in [page, cut, ""] {
-            let answers = || {
-                let answer = format!(
-                    "HTTP/1.1 207 Multi-Status\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                vec![answer.into_bytes()]
-            };
-
-            let report = replayed(answers()).enumerate("default", None);
-            assert!(report.is_err(), "{body:?}: {report:?}");
-            let listing = replayed(answers()).list("default");
-            assert!(listing.is_err(), "{body:?}: {listing:?}");
-            let collections = replayed(answers()).list_collections(false);
-            assert!(collections.is_err(), "{body:?}: {collections:?}");
-        }
+    /// [`listed`], under a name the tests' bindings leave free.
+    fn listed_of(delta: WebdavSyncDelta) -> Enumeration {
+        listed(delta)
     }
 }

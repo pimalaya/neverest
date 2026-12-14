@@ -605,8 +605,8 @@ fn msgraph_calendar(name: &str, _smtp: bool) -> Support {
 mod tests {
     use io_pimdir::capability::{CALENDAR_ITEM_ADD, MAIL_MESSAGE_COPY, MAIL_MESSAGE_MOVE};
 
-    use super::*;
     use crate::config::AccountConfig;
+    use crate::sync::capability::*;
 
     fn source(toml: &str, name: &str) -> SourceConfig {
         let account: AccountConfig = toml::from_str(toml).unwrap();
@@ -836,19 +836,16 @@ mod tests {
              imap.sasl.plain.password.raw = \"pw\"",
             "imap",
         );
-        let declaration = declaration(
+        let imap_rows = declaration(
             &imap,
             false,
             false,
             &["imap/INBOX".into()],
             &BTreeSet::new(),
         );
+        assert_eq!(support(&imap_rows, COLLECTION_CREATE), PimdirSupport::None);
         assert_eq!(
-            support(&declaration, COLLECTION_CREATE),
-            PimdirSupport::None
-        );
-        assert_eq!(
-            row(&declaration, COLLECTION_CREATE, Some("imap/INBOX")).support,
+            row(&imap_rows, COLLECTION_CREATE, Some("imap/INBOX")).support,
             PimdirSupport::Full
         );
 
@@ -861,7 +858,7 @@ mod tests {
         let account: AccountConfig =
             toml::from_str("msgraph.auth.token.raw = \"token\"\nmsgraph.mail = true").unwrap();
         let graph = account.sources().unwrap().remove("msgraph-mail").unwrap();
-        let graph_rows = super::declaration(
+        let graph_rows = declaration(
             &graph,
             false,
             false,
@@ -876,7 +873,7 @@ mod tests {
         );
         assert_eq!(
             support(
-                &super::declaration(&gcal(), false, false, &[], &BTreeSet::new()),
+                &declaration(&gcal(), false, false, &[], &BTreeSet::new()),
                 COLLECTION_CREATE
             ),
             PimdirSupport::None

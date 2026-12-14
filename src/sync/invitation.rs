@@ -293,7 +293,7 @@ pub fn pending(store: &PimdirStore) -> anyhow::Result<Vec<InvitationIntent>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::sync::invitation::*;
 
     fn intent(kind: &str, payload: &str) -> InvitationIntent {
         InvitationIntent {

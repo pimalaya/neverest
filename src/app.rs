@@ -17,7 +17,9 @@
 pub mod boot;
 pub mod net;
 
-io_free::app! {
+use io_free::app;
+
+app! {
     net: crate::app::net;
     env: io_env_std;
     random: io_random_std;

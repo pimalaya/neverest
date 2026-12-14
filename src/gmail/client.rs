@@ -37,7 +37,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::DateTime;
-use io_free::run::Run;
+use io_free::{io::Io, run::Run, vocab::Yields};
 use io_gmail::v1::{
     batch::{GmailBatchRequest, GmailBatchResponse, gmail_batch},
     client::{GmailRun as _, GmailSession},
@@ -45,14 +45,17 @@ use io_gmail::v1::{
         history::{GmailHistory, GmailHistoryType, list::GmailHistoryListParams},
         labels::{GmailLabel, GmailLabelType},
         messages::{
-            GmailInternalDateSource, GmailMessage, GmailMessageFormat, decode_raw, encode_raw,
+            GmailInternalDateSource, GmailMessage, GmailMessageFormat,
+            batch_modify::gmail_message_batch_modify, decode_raw, encode_raw,
             import::GmailMessageImportParams, list::GmailMessageListParams,
+            modify::gmail_message_modify,
         },
     },
     send::{GMAIL_API_BASE, GmailApiError, GmailSendError},
 };
+use io_http::coroutine::HttpSend;
 use io_pimdir::{
-    collection::{PimdirCheckpoint, PimdirScope},
+    collection::PimdirScope,
     remote::{PimdirEnumerate, PimdirHead, PimdirListing},
     summary::{
         PimdirDerivation,
@@ -61,21 +64,22 @@ use io_pimdir::{
 };
 use log::{debug, trace, warn};
 use pimalaya_cli::error::CodedError;
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use url::Url;
 
-use super::{
-    batch::{self, Batcher, Read as ReadAs, Sizes},
-    run::{GmailRun, History},
-};
 use crate::{
     account::GmailAccount,
+    app::net::Exchange,
     client::{
         EnumEntry, Enumeration, Gone, Held, Listed, Renamed, StoredSize, WrittenItem, floor_of,
     },
     collection::Collection,
     error::{ErrorCode, names_the_request},
     flag::{Flag, FlagOp, IanaFlag},
+    gmail::{
+        batch::{self, Batcher, Read as ReadAs, Sizes},
+        run::{GmailRun, Headed, History},
+    },
     http::HttpHost,
     sync::invitation::Refusal,
     throttle::{GoogleAnswer, GoogleError, Request, Throttle, google_code, google_send, rfc3339},
@@ -525,10 +529,11 @@ impl GmailClient {
         let label = self.label_id(collection)?;
 
         match &request.listing {
-            PimdirListing::Head(PimdirHead::Delta(checkpoint)) => {
-                self.delta_head(collection, &label, checkpoint, held)
-            }
-            PimdirListing::Head(PimdirHead::Band { .. }) => Ok(Listed::NoHead),
+            PimdirListing::Head(head) => match head_start(collection, head) {
+                HeadStart::From(start) => self.delta_head(collection, &label, &start, held),
+                HeadStart::NoHead => Ok(Listed::NoHead),
+                HeadStart::Rejected => Ok(Listed::HeadRejected),
+            },
             PimdirListing::Delta(checkpoint) => {
                 let Some(start) = decode_checkpoint(&checkpoint.0) else {
                     return Ok(Listed::CursorRejected);
@@ -537,12 +542,12 @@ impl GmailClient {
                     Ok(changes) => self
                         .delta_round(collection, &label, changes, held)
                         .map(Listed::Page),
-                    Err(err) if is_not_found(&err) => {
-                        warn!("gmail history of {collection} expired, restarting a round");
-                        Ok(Listed::CursorRejected)
-                    }
-                    Err(err) => Err(anyhow::Error::new(err)
-                        .context(format!("List history of {collection} error"))),
+                    Err(err) => history_rejected(
+                        err,
+                        Listed::CursorRejected,
+                        collection,
+                        format!("List history of {collection} error"),
+                    ),
                 }
             }
             PimdirListing::Round { cursor, band } => {
@@ -559,32 +564,23 @@ impl GmailClient {
         }
     }
 
-    /// The head of an open round (pimdir SYNC §4): the label's changes since
-    /// `checkpoint` as a delta, with the history id Gmail holds now.
+    /// The head of an open round (pimdir SYNC §4): the label's delta since the
+    /// history id `start`, with the history id Gmail holds now.
     ///
     /// What it touched is recorded, so later pages read it anew.
     fn delta_head(
         &mut self,
         collection: &str,
         label: &str,
-        checkpoint: &PimdirCheckpoint,
+        start: &str,
         held: Held<'_>,
     ) -> Result<Listed> {
         let at = Instant::now();
-        let Some(start) = decode_checkpoint(&checkpoint.0) else {
-            warn!("gmail head of {collection} asked from no history id, restarting the round");
-            return Ok(Listed::HeadRejected);
-        };
-        let changes = match self.changes(label, &start, &held) {
+        let changes = match self.changes(label, start, &held) {
             Ok(changes) => changes,
-            Err(err) if is_not_found(&err) => {
-                warn!("gmail history of {collection} expired, restarting the round");
-                return Ok(Listed::HeadRejected);
-            }
             Err(err) => {
-                return Err(
-                    anyhow::Error::new(err).context(format!("List the head of {collection} error"))
-                );
+                let context = format!("List the head of {collection} error");
+                return history_rejected(err, Listed::HeadRejected, collection, context);
             }
         };
 
@@ -656,44 +652,19 @@ impl GmailClient {
         let run = Arc::clone(&self.run);
         let head = run.head(label);
         let since = head.as_ref().map(|head| head.at);
-        let touched = |id: &str| head.as_ref().is_some_and(|head| head.touched.contains(id));
-        let mut bound = Vec::new();
-        let mut kept = Vec::new();
-        let mut fresh = Vec::new();
-        let mut labels_only = Vec::new();
-        let mut unread = Vec::new();
-        for message in page.messages {
-            let id = message.id;
-            let holds = held.holds(&id);
-            if !touched(&id) {
-                if holds {
-                    bound.push(id);
-                } else if let Some(message) = run.seen(&id, true, None) {
-                    kept.push((id, message));
-                } else {
-                    unread.push(id);
-                }
-            } else if let Some(message) = run.seen(&id, !holds, since) {
-                fresh.push((id, holds, message));
-            } else if holds {
-                labels_only.push(id);
-            } else {
-                unread.push(id);
-            }
-        }
+        let ids = page.messages.into_iter().map(|message| message.id);
+        let Buckets {
+            bound,
+            kept,
+            fresh,
+            labels_only,
+            unread,
+        } = sort_page(ids, &held, &run, head.as_ref());
 
         let mut items = Vec::with_capacity(bound.len() + kept.len() + unread.len());
         if !bound.is_empty() || !kept.is_empty() {
             let flags = self.flag_sets(label, query.as_deref(), since)?;
-            items.extend(bound.into_iter().map(|id| {
-                let flags = flags.of(&id);
-                EnumEntry::bare(id, flags, None)
-            }));
-            items.extend(kept.into_iter().map(|(id, message)| {
-                let mut entry = named_entry(&id, &message);
-                entry.flags = flags.of(&id);
-                entry
-            }));
+            items.extend(flagged_items(bound, kept, &flags));
         }
 
         let mut left = Vec::new();
@@ -727,7 +698,8 @@ impl GmailClient {
         }
 
         let narrowed = query.is_some();
-        let enumerated = match narrowed && page.next_page_token.is_none() {
+        let next = page.next_page_token.as_deref();
+        let enumerated = match enumerates_all(query.as_deref(), next) {
             true => Some(
                 self.list_ids(label, None, None)
                     .with_context(|| format!("Enumerate the ids of {collection} error"))?,
@@ -768,8 +740,7 @@ impl GmailClient {
     ) -> Result<FlagSets> {
         let key = (label.to_owned(), query.map(String::from));
         if let Some((cached, at, sets)) = &self.flag_sets
-            && *cached == key
-            && since.is_none_or(|since| *at >= since)
+            && flag_sets_fresh(cached, *at, &key, since)
         {
             return Ok(sets.clone());
         }
@@ -933,23 +904,7 @@ impl GmailClient {
                 let (records, next) = self.history(None, &start, DELTA_HISTORY)?;
                 Ok::<_, GmailSendError>(History::new(&start, at, &records, next))
             },
-            |history| -> Result<Vec<(String, String)>> {
-                let mut quiet = Vec::new();
-                for (collection, label, checkpoint) in labels {
-                    let (changed, deleted) = history.project(&label, checkpoint, |_| true);
-                    let named: Vec<String> = changed.into_iter().chain(deleted).collect();
-                    let unchanged = named.is_empty() || {
-                        let bound = held(collection, &named)?;
-                        let (changed, deleted) =
-                            history.project(&label, checkpoint, |id| bound.contains(id));
-                        changed.is_empty() && deleted.is_empty()
-                    };
-                    if unchanged {
-                        quiet.push((collection.clone(), history.next.clone()));
-                    }
-                }
-                Ok(quiet)
-            },
+            |history| quiet_of(history, &labels, &mut held),
         );
 
         match quiet {
@@ -981,18 +936,17 @@ impl GmailClient {
         );
 
         let run = Arc::clone(&self.run);
-        let mut items = Vec::new();
-        let mut vanished = changes.deleted;
-        let mut labels_only = Vec::new();
-        let mut metadata = Vec::new();
-        for id in changes.changed {
-            let bound = held.holds(&id);
-            match run.seen(&id, !bound, Some(changes.since)) {
-                Some(message) => settle(label, id, bound, &message, &mut items, &mut vanished),
-                None if bound => labels_only.push(id),
-                None => metadata.push(id),
-            }
-        }
+        let next = changes.next;
+        let mut fold = fold_changes(
+            label,
+            changes.changed,
+            changes.deleted,
+            &held,
+            &run,
+            changes.since,
+        );
+        let labels_only = std::mem::take(&mut fold.labels_only);
+        let metadata = std::mem::take(&mut fold.metadata);
 
         let shared = self.collection_ids();
         let mut bytes = 0;
@@ -1000,24 +954,26 @@ impl GmailClient {
             let at = Instant::now();
             let bound = read == ReadAs::Minimal;
             self.read_messages(read, &ids, &|_| 0, |id, message| {
-                let Some(message) = message else {
-                    vanished.push(id);
-                    return Ok(());
-                };
-                if !bound {
-                    bytes += serde_json::to_vec(&message).map_or(0, |json| json.len() as u64);
+                if let Some(message) = &message {
+                    if !bound {
+                        bytes += serde_json::to_vec(message).map_or(0, |json| json.len() as u64);
+                    }
+                    keep(&run, &shared, &id, message, !bound, at);
                 }
-                keep(&run, &shared, &id, &message, !bound, at);
-                settle(label, id, bound, &message, &mut items, &mut vanished);
+                fold.read(label, id, bound, message.as_ref());
                 Ok(())
             })
             .with_context(|| format!("Read the changes of {collection} error"))?;
         }
 
         debug!("end of gmail delta round");
-        trace!("items: {}, vanished: {}", items.len(), vanished.len());
+        trace!(
+            "items: {}, vanished: {}",
+            fold.items.len(),
+            fold.vanished.len()
+        );
 
-        let mut delta = Enumeration::delta(items, vanished, changes.next.into_bytes());
+        let mut delta = Enumeration::delta(fold.items, fold.vanished, next.into_bytes());
         delta.bytes = bytes;
         Ok(delta)
     }
@@ -1055,20 +1011,7 @@ impl GmailClient {
         mut open: impl FnMut(&str) -> std::io::Result<S>,
         mut done: impl FnMut(&str, Option<&str>, S) -> std::io::Result<()>,
     ) -> Result<Vec<String>> {
-        let run = Arc::clone(&self.run);
-        let mut sizes: HashMap<String, u64> = HashMap::with_capacity(ids.len());
-        let mut unknown = Vec::new();
-        for id in ids {
-            match run
-                .take_size(id)
-                .or_else(|| stored(id).filter(|size| *size > 0))
-            {
-                Some(size) => {
-                    sizes.insert(id.to_string(), size);
-                }
-                None => unknown.push(id.to_string()),
-            }
-        }
+        let (mut sizes, unknown) = plan_sizes(ids, &self.run, stored);
 
         let mut gone = Vec::new();
         self.read_messages(ReadAs::Minimal, &unknown, &|_| 0, |id, message| {
@@ -1123,12 +1066,7 @@ impl GmailClient {
                 .gmail_message_get(&mut client.session, id, GmailMessageFormat::Raw, &[])
         }) {
             Ok(message) => message,
-            Err(err) if is_not_found(&err) => {
-                return Err(anyhow::Error::new(err).context(Gone(id.to_owned())));
-            }
-            Err(err) => {
-                return Err(anyhow::Error::new(err).context(format!("Get raw message {id} error")));
-            }
+            Err(err) => return Err(raw_read_error(id, err)),
         };
         raw_body(id, message)
     }
@@ -1164,11 +1102,7 @@ impl GmailClient {
             Ok(sent) => return Ok(sent.id),
             Err(error) => error,
         };
-        let verdict = matches!(
-            &error,
-            GmailSendError::Api(_) | GmailSendError::UnexpectedRedirect(_)
-        );
-        let unanswered = !verdict && self.host.exchange().written;
+        let unanswered = send_unanswered(&error, &self.host.exchange());
         Err(SendRawFailure { error, unanswered })
     }
 
@@ -1176,7 +1110,7 @@ impl GmailClient {
     /// sent message is filed outside SENT, with no second message.
     pub fn label_message(&mut self, id: &str, collection: &str) -> Result<()> {
         let label = self.label_id(collection)?;
-        self.modify_one(id, &[label], &[])
+        self.modify(&[id], &[label], &[])
             .map(drop)
             .with_context(|| format!("Label message {id} with {collection} error"))
     }
@@ -1305,26 +1239,23 @@ impl GmailClient {
     pub fn delete_item(&mut self, collection: &str, id: &str) -> Result<()> {
         let label = self.label_id(collection)?;
 
-        if label == TRASH {
-            match self.op(units::MESSAGE_DELETE, |client| {
-                client.app.gmail_message_delete(&mut client.session, id)
-            }) {
-                Ok(_) => {}
-                Err(err) if is_not_found(&err) => debug!("message {id} already gone"),
-                Err(err) => {
-                    return Err(
-                        anyhow::Error::new(err).context(format!("Delete message {id} error"))
-                    );
-                }
+        match delete_action(&label) {
+            DeleteAction::Delete => {
+                let deleted = self.op(units::MESSAGE_DELETE, |client| {
+                    client.app.gmail_message_delete(&mut client.session, id)
+                });
+                deleted_or_gone(id, deleted)?;
             }
-        } else if FIXED_LABELS.contains(&label.as_str()) {
-            self.modify(&[id], &[TRASH.to_owned()], &[])
-                .map(drop)
-                .with_context(|| format!("Trash message {id} of {collection} error"))?;
-        } else {
-            self.modify(&[id], &[], &[label])
-                .map(drop)
-                .with_context(|| format!("Remove {collection} from message {id} error"))?;
+            DeleteAction::Trash => {
+                self.modify(&[id], &[TRASH.to_owned()], &[])
+                    .map(drop)
+                    .with_context(|| format!("Trash message {id} of {collection} error"))?;
+            }
+            DeleteAction::Remove => {
+                self.modify(&[id], &[], &[label])
+                    .map(drop)
+                    .with_context(|| format!("Remove {collection} from message {id} error"))?;
+            }
         }
 
         Ok(())
@@ -1344,28 +1275,17 @@ impl GmailClient {
     ) -> Result<Vec<(String, String)>> {
         let from_label = self.label_id(from)?;
         let to_label = self.label_id(to)?;
-        if from_label == to_label {
+        let Some((add, remove)) = label_move(&from_label, &to_label)? else {
             return Ok(Vec::new());
-        }
-        let moved = if FIXED_LABELS.contains(&from_label.as_str()) && to_label == TRASH {
-            self.modify(ids, &[to_label], &[])
-                .with_context(|| format!("Trash messages of {from} error"))?
-        } else {
-            if let Some(fixed) = [&from_label, &to_label]
-                .into_iter()
-                .find(|label| FIXED_LABELS.contains(&label.as_str()))
-            {
-                let message = format!(
-                    "Gmail moves no message into or out of {fixed}, only imports into it \
-                     or trashes from it"
-                );
-                return Err(CodedError::new(ErrorCode::Unsupported, message).into());
-            }
-            self.modify(ids, &[to_label], &[from_label])
-                .with_context(|| format!("Move messages from {from} to {to} error"))?
         };
+        let moved = self
+            .modify(ids, &add, &remove)
+            .with_context(|| match remove.is_empty() {
+                true => format!("Trash messages of {from} error"),
+                false => format!("Move messages from {from} to {to} error"),
+            })?;
 
-        Ok(moved.into_iter().map(|id| (id.clone(), id)).collect())
+        Ok(moved_pairs(moved))
     }
 
     /// Adds `add` and removes `remove` as `UNREAD`, `STARRED` and `IMPORTANT`
@@ -1373,10 +1293,7 @@ impl GmailClient {
     ///
     /// One modify names only the labels they map to; flags with no label drop.
     pub fn update_flags(&mut self, ids: &[&str], add: &[Flag], remove: &[Flag]) -> Result<()> {
-        let (mut labels_add, mut labels_remove) = label_patch(add, FlagOp::Add);
-        let (more_add, more_remove) = label_patch(remove, FlagOp::Remove);
-        labels_add.extend(more_add);
-        labels_remove.extend(more_remove);
+        let (labels_add, labels_remove) = flag_patch(add, remove);
         if labels_add.is_empty() && labels_remove.is_empty() {
             return Ok(());
         }
@@ -1386,60 +1303,32 @@ impl GmailClient {
             .context("Update message flags error")
     }
 
-    /// Adds and removes labels on an id set: one `modify` for one message,
-    /// `batchModify` by chunks otherwise, answering the ids it modified.
+    /// Adds and removes labels on an id set by chunks ([`gmail_modify`]),
+    /// answering the ids it modified, a message gone left out.
     ///
-    /// A message gone already has nothing left to change, which counts as
-    /// done: a single modify answered 404 succeeds, and a chunk answered
-    /// 404 is modified again one message at a time, each gone one skipped.
+    /// One chunk is one request of the throttle: a chunk of one is paced as
+    /// a `modify`, any other as a `batchModify`.
     fn modify(&mut self, ids: &[&str], add: &[String], remove: &[String]) -> Result<Vec<String>> {
         let mut done = Vec::with_capacity(ids.len());
-        if let [id] = ids {
-            if self.modify_one(id, add, remove)? {
-                done.push(id.to_string());
-            }
-            return Ok(done);
-        }
 
         for chunk in ids.chunks(BATCH_SIZE) {
             let owned: Vec<String> = chunk.iter().map(|id| id.to_string()).collect();
-            let modified = self.op(units::BATCH_MODIFY, |client| {
-                client
-                    .app
-                    .gmail_message_batch_modify(&mut client.session, &owned, add, remove)
-            });
-            match modified {
-                Ok(_) => done.extend(owned),
-                Err(err) if is_not_found(&err) => {
-                    debug!("batch modify answered 404, modifying its messages one by one");
-                    for id in chunk {
-                        if self.modify_one(id, add, remove)? {
-                            done.push(id.to_string());
-                        }
-                    }
-                }
-                Err(err) => return Err(err.into()),
-            }
+            let units = match chunk {
+                [_] => units::MESSAGE_MODIFY,
+                _ => units::BATCH_MODIFY,
+            };
+            let modified = self.op(units, |client| {
+                let HttpHost { app, session } = client;
+                app.run(|io| {
+                    session.run(io, async |http, auth, user| {
+                        gmail_modify(http, auth, user, &owned, add, remove).await
+                    })
+                })
+            })?;
+            done.extend(modified);
         }
 
         Ok(done)
-    }
-
-    /// Adds and removes labels on one message, whether it was there; gone
-    /// already counts as done.
-    fn modify_one(&mut self, id: &str, add: &[String], remove: &[String]) -> Result<bool> {
-        match self.op(units::MESSAGE_MODIFY, |client| {
-            client
-                .app
-                .gmail_message_modify(&mut client.session, id, add, remove)
-        }) {
-            Ok(_) => Ok(true),
-            Err(err) if is_not_found(&err) => {
-                debug!("message {id} already gone, nothing to modify");
-                Ok(false)
-            }
-            Err(err) => Err(err.into()),
-        }
     }
 }
 
@@ -1509,18 +1398,13 @@ impl Batcher for LiveBatcher<'_> {
 
     fn pause(&mut self, wait: Duration) -> Result<()> {
         let throttle = &self.client.throttle;
-        if let Some(until) = throttle.blocked() {
-            let message = format!(
-                "Gmail gave up after being throttled, until {}",
-                rfc3339(until)
-            );
-            return Err(CodedError::new(ErrorCode::RateLimited, message).into());
-        }
-        if !throttle.waits_in_process(wait) {
-            let until = SystemTime::now() + wait;
+        let fits = throttle.waits_in_process(wait);
+        let pause = pause_verdict(throttle.blocked(), fits, wait, SystemTime::now());
+        if let Pause::GiveUp(until) = pause {
             throttle.give_up(until);
-            let message = format!("Gmail throttled, giving up until {}", rfc3339(until));
-            return Err(CodedError::new(ErrorCode::RateLimited, message).into());
+        }
+        if let Some(refusal) = pause.refusal() {
+            return Err(refusal.into());
         }
         debug!("gmail batch paused {} ms", wait.as_millis());
         thread::sleep(wait);
@@ -1648,6 +1532,456 @@ fn settle(
     } else {
         items.push(named_entry(&id, message));
     }
+}
+
+/// Adds `add` and removes `remove` on `ids` of the mailbox of `user`:
+/// one `messages.modify` for one message, one `batchModify` for more.
+///
+/// Answers the ids modified. A message gone already counts as done
+/// ([`modify_fallback`]): a modify answered 404 succeeds, and a batch answered
+/// 404 is modified again one message at a time.
+async fn gmail_modify<V: Yields<HttpSend>>(
+    io: Io<V>,
+    auth: &SecretString,
+    user: &str,
+    ids: &[String],
+    add: &[String],
+    remove: &[String],
+) -> Result<Vec<String>, GmailSendError> {
+    let mut done = Vec::with_capacity(ids.len());
+
+    if let [id] = ids {
+        match gmail_message_modify(io, auth, user, id, add, remove).await {
+            Ok(_) => done.push(id.clone()),
+            Err(err) => match modify_fallback(&err, false) {
+                ModifyFallback::Gone => debug!("message {id} already gone, nothing to modify"),
+                ModifyFallback::OneByOne | ModifyFallback::Fail => return Err(err),
+            },
+        }
+        return Ok(done);
+    }
+
+    let err = match gmail_message_batch_modify(io, auth, user, ids, add, remove).await {
+        Ok(_) => return Ok(ids.to_vec()),
+        Err(err) => err,
+    };
+    if modify_fallback(&err, true) != ModifyFallback::OneByOne {
+        return Err(err);
+    }
+
+    debug!("batch modify answered 404, modifying its messages one by one");
+    for id in ids {
+        match gmail_message_modify(io, auth, user, id, add, remove).await {
+            Ok(_) => done.push(id.clone()),
+            Err(err) => match modify_fallback(&err, false) {
+                ModifyFallback::Gone => debug!("message {id} already gone, nothing to modify"),
+                ModifyFallback::OneByOne | ModifyFallback::Fail => return Err(err),
+            },
+        }
+    }
+
+    Ok(done)
+}
+
+/// The `labels` collections (collection, label id, checkpoint) that `history`
+/// names no change for since their checkpoint, with the mailbox's history id.
+///
+/// A change named for a message the label neither carries nor binds
+/// (`held` answers which of the named ids a collection binds) is none.
+fn quiet_of(
+    history: &History,
+    labels: &[(&String, String, &String)],
+    mut held: impl FnMut(&str, &[String]) -> Result<HashSet<String>>,
+) -> Result<Vec<(String, String)>> {
+    let mut quiet = Vec::new();
+
+    for (collection, label, checkpoint) in labels {
+        let (changed, deleted) = history.project(label, checkpoint, |_| true);
+        let named: Vec<String> = changed.into_iter().chain(deleted).collect();
+        let unchanged = named.is_empty() || {
+            let bound = held(collection, &named)?;
+            let (changed, deleted) = history.project(label, checkpoint, |id| bound.contains(id));
+            changed.is_empty() && deleted.is_empty()
+        };
+        if unchanged {
+            quiet.push((collection.to_string(), history.next.clone()));
+        }
+    }
+
+    Ok(quiet)
+}
+
+/// What a refused label change leaves to do ([`modify_fallback`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ModifyFallback {
+    /// The message is gone: nothing left to change, done without it.
+    Gone,
+    /// A message of the batch is gone: each is modified alone.
+    OneByOne,
+    /// Any other refusal fails the change.
+    Fail,
+}
+
+/// What a label change refused with `err` leaves to do, a `batch` one
+/// or one message's.
+fn modify_fallback(err: &GmailSendError, batch: bool) -> ModifyFallback {
+    match (is_not_found(err), batch) {
+        (true, true) => ModifyFallback::OneByOne,
+        (true, false) => ModifyFallback::Gone,
+        (false, _) => ModifyFallback::Fail,
+    }
+}
+
+/// How a message leaves a label it is deleted from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DeleteAction {
+    /// Out of `TRASH`: deleted for good.
+    Delete,
+    /// Out of `DRAFT` or `SENT`, which Gmail refuses in a label change:
+    /// trashed.
+    Trash,
+    /// Out of any other label: that label removed.
+    Remove,
+}
+
+/// How a message leaves `label` when deleted from it.
+fn delete_action(label: &str) -> DeleteAction {
+    if label == TRASH {
+        DeleteAction::Delete
+    } else if FIXED_LABELS.contains(&label) {
+        DeleteAction::Trash
+    } else {
+        DeleteAction::Remove
+    }
+}
+
+/// The labels a move from `from` to `to` adds and removes, `None` for a
+/// move within one label.
+///
+/// Out of `DRAFT` or `SENT` only to `TRASH`, adding it alone, and never
+/// into them: Gmail refuses either label in a change, coded `unsupported`.
+fn label_move(from: &str, to: &str) -> Result<Option<(Vec<String>, Vec<String>)>> {
+    if from == to {
+        return Ok(None);
+    }
+    if FIXED_LABELS.contains(&from) && to == TRASH {
+        return Ok(Some((vec![to.to_owned()], Vec::new())));
+    }
+    if let Some(fixed) = [from, to]
+        .into_iter()
+        .find(|label| FIXED_LABELS.contains(label))
+    {
+        let message = format!(
+            "Gmail moves no message into or out of {fixed}, only imports into it \
+             or trashes from it"
+        );
+        return Err(CodedError::new(ErrorCode::Unsupported, message).into());
+    }
+
+    Ok(Some((vec![to.to_owned()], vec![from.to_owned()])))
+}
+
+/// The moved messages paired with their ids, which a label change keeps.
+fn moved_pairs(moved: Vec<String>) -> Vec<(String, String)> {
+    moved.into_iter().map(|id| (id.clone(), id)).collect()
+}
+
+/// A delete of message `id` as Gmail answered it: gone already counts as
+/// deleted.
+fn deleted_or_gone<T>(id: &str, deleted: Result<T, GmailSendError>) -> Result<()> {
+    match deleted {
+        Ok(_) => Ok(()),
+        Err(err) if is_not_found(&err) => {
+            debug!("message {id} already gone");
+            Ok(())
+        }
+        Err(err) => Err(anyhow::Error::new(err).context(format!("Delete message {id} error"))),
+    }
+}
+
+/// The error a raw read of message `id` failed with: [`Gone`] on a 404.
+fn raw_read_error(id: &str, err: GmailSendError) -> anyhow::Error {
+    match is_not_found(&err) {
+        true => anyhow::Error::new(err).context(Gone(id.to_owned())),
+        false => anyhow::Error::new(err).context(format!("Get raw message {id} error")),
+    }
+}
+
+/// Whether a send failing with `err` ended its `exchange` written whole with no
+/// answer, so it may have been taken; a status or a redirect answered it.
+fn send_unanswered(err: &GmailSendError, exchange: &Exchange) -> bool {
+    let answered = matches!(
+        err,
+        GmailSendError::Api(_) | GmailSendError::UnexpectedRedirect(_)
+    );
+    !answered && exchange.written
+}
+
+/// What a batched read asked to wait does ([`pause_verdict`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Pause {
+    /// Sleeps the wait out.
+    Sleep,
+    /// The source gave up until then already.
+    Blocked(SystemTime),
+    /// The wait is past the longest: the source gives up until then.
+    GiveUp(SystemTime),
+}
+
+impl Pause {
+    /// The refusal a read given up fails with, coded `rate-limited`.
+    fn refusal(self) -> Option<CodedError<ErrorCode>> {
+        let message = match self {
+            Self::Sleep => return None,
+            Self::Blocked(until) => format!(
+                "Gmail gave up after being throttled, until {}",
+                rfc3339(until)
+            ),
+            Self::GiveUp(until) => format!("Gmail throttled, giving up until {}", rfc3339(until)),
+        };
+        Some(CodedError::new(ErrorCode::RateLimited, message))
+    }
+}
+
+/// What a wait of `wait` asked at `now` does, the source `blocked` until
+/// then or not, the wait `fits` the longest one or not.
+fn pause_verdict(
+    blocked: Option<SystemTime>,
+    fits: bool,
+    wait: Duration,
+    now: SystemTime,
+) -> Pause {
+    match (blocked, fits) {
+        (Some(until), _) => Pause::Blocked(until),
+        (None, false) => Pause::GiveUp(now + wait),
+        (None, true) => Pause::Sleep,
+    }
+}
+
+/// Where a head starts ([`head_start`]).
+#[derive(Debug, Eq, PartialEq)]
+enum HeadStart {
+    /// From this history id.
+    From(String),
+    /// Nowhere: Gmail lists no band head.
+    NoHead,
+    /// Nowhere: a head from no history id restarts the round.
+    Rejected,
+}
+
+/// Where `head`, of `collection`, starts.
+fn head_start(collection: &str, head: &PimdirHead) -> HeadStart {
+    let checkpoint = match head {
+        PimdirHead::Band { .. } => return HeadStart::NoHead,
+        PimdirHead::Delta(checkpoint) => checkpoint,
+    };
+    match decode_checkpoint(&checkpoint.0) {
+        Some(start) => HeadStart::From(start),
+        None => {
+            warn!("gmail head of {collection} asked from no history id, restarting the round");
+            HeadStart::Rejected
+        }
+    }
+}
+
+/// A failed history read of `collection`: `rejected` if the history expired
+/// (404), restarting the round, else `err` said by `context`.
+fn history_rejected(
+    err: GmailSendError,
+    rejected: Listed,
+    collection: &str,
+    context: String,
+) -> Result<Listed> {
+    if is_not_found(&err) {
+        warn!("gmail history of {collection} expired, restarting the round");
+        return Ok(rejected);
+    }
+    Err(anyhow::Error::new(err).context(context))
+}
+
+/// A round page's members sorted by what each needs ([`sort_page`]).
+#[derive(Debug, Default)]
+struct Buckets {
+    /// Bound members no head touched, flagged from the label's listings.
+    bound: Vec<String>,
+    /// Unbound members no head touched that the run read, named by it.
+    kept: Vec<(String, GmailMessage)>,
+    /// Members a head touched that the run read since: settled by that
+    /// read, bound or not.
+    fresh: Vec<(String, bool, GmailMessage)>,
+    /// Bound members a head touched, their labels to read again.
+    labels_only: Vec<String>,
+    /// Unbound members to read.
+    unread: Vec<String>,
+}
+
+/// Sorts the members `ids` of a round page by what each needs, as `held`
+/// binds them, `run` read them and the label's `head` touched them.
+///
+/// A member the head touched is never taken as it stood before it.
+fn sort_page(
+    ids: impl IntoIterator<Item = String>,
+    held: &Held<'_>,
+    run: &GmailRun,
+    head: Option<&Headed>,
+) -> Buckets {
+    let since = head.map(|head| head.at);
+    let touched = |id: &str| head.is_some_and(|head| head.touched.contains(id));
+    let mut buckets = Buckets::default();
+
+    for id in ids {
+        let holds = held.holds(&id);
+        if !touched(&id) {
+            if holds {
+                buckets.bound.push(id);
+            } else if let Some(message) = run.seen(&id, true, None) {
+                buckets.kept.push((id, message));
+            } else {
+                buckets.unread.push(id);
+            }
+        } else if let Some(message) = run.seen(&id, !holds, since) {
+            buckets.fresh.push((id, holds, message));
+        } else if holds {
+            buckets.labels_only.push(id);
+        } else {
+            buckets.unread.push(id);
+        }
+    }
+
+    buckets
+}
+
+/// The items of the `bound` and `kept` members of a page, flagged from
+/// the label's own `flags` listings, whatever the run read.
+fn flagged_items(
+    bound: Vec<String>,
+    kept: Vec<(String, GmailMessage)>,
+    flags: &FlagSets,
+) -> Vec<EnumEntry> {
+    let bound = bound.into_iter().map(|id| {
+        let flags = flags.of(&id);
+        EnumEntry::bare(id, flags, None)
+    });
+    let kept = kept.into_iter().map(|(id, message)| {
+        let mut entry = named_entry(&id, &message);
+        entry.flags = flags.of(&id);
+        entry
+    });
+
+    bound.chain(kept).collect()
+}
+
+/// Whether a round's last page hands every id of the label: a page of a
+/// `query` narrowed listing with no `next` page token.
+fn enumerates_all(query: Option<&str>, next: Option<&str>) -> bool {
+    query.is_some() && next.is_none()
+}
+
+/// Whether the flag sets `cached` for a label and query, read `at`, serve the
+/// listing of `key`: the same, read at or after `since`, the label's head.
+fn flag_sets_fresh(
+    cached: &(String, Option<String>),
+    at: Instant,
+    key: &(String, Option<String>),
+    since: Option<Instant>,
+) -> bool {
+    cached == key && since.is_none_or(|since| at >= since)
+}
+
+/// A label's changes folding into a delta ([`fold_changes`]).
+#[derive(Debug, Default)]
+struct ChangeFold {
+    /// The changed members still in the label.
+    items: Vec<EnumEntry>,
+    /// The members gone from the label.
+    vanished: Vec<String>,
+    /// The bound members to read the labels of.
+    labels_only: Vec<String>,
+    /// The unbound members to read the metadata of.
+    metadata: Vec<String>,
+}
+
+impl ChangeFold {
+    /// Folds the read of `id`, `bound` or not: an item while it carries
+    /// `label`, else vanished, as when gone.
+    fn read(&mut self, label: &str, id: String, bound: bool, message: Option<&GmailMessage>) {
+        match message {
+            Some(message) => settle(
+                label,
+                id,
+                bound,
+                message,
+                &mut self.items,
+                &mut self.vanished,
+            ),
+            None => self.vanished.push(id),
+        }
+    }
+}
+
+/// Folds the `changed` and `deleted` members of `label` since `since`.
+///
+/// Records are increments, not state: a changed member the run read since
+/// settles from that read, the others are left to read again, their labels
+/// when `held` binds them, else their metadata.
+fn fold_changes(
+    label: &str,
+    changed: Vec<String>,
+    deleted: Vec<String>,
+    held: &Held<'_>,
+    run: &GmailRun,
+    since: Instant,
+) -> ChangeFold {
+    let mut fold = ChangeFold {
+        vanished: deleted,
+        ..Default::default()
+    };
+
+    for id in changed {
+        let bound = held.holds(&id);
+        match run.seen(&id, !bound, Some(since)) {
+            Some(message) => fold.read(label, id, bound, Some(&message)),
+            None if bound => fold.labels_only.push(id),
+            None => fold.metadata.push(id),
+        }
+    }
+
+    fold
+}
+
+/// The known sizes of messages `ids` before their body reads, from the run's
+/// reads else the store (`stored`), and the unknown ids, to read minimal first.
+fn plan_sizes(
+    ids: &[&str],
+    run: &GmailRun,
+    stored: StoredSize<'_>,
+) -> (HashMap<String, u64>, Vec<String>) {
+    let mut sizes = HashMap::with_capacity(ids.len());
+    let mut unknown = Vec::new();
+
+    for id in ids {
+        match run
+            .take_size(id)
+            .or_else(|| stored(id).filter(|size| *size > 0))
+        {
+            Some(size) => {
+                sizes.insert(id.to_string(), size);
+            }
+            None => unknown.push(id.to_string()),
+        }
+    }
+
+    (sizes, unknown)
+}
+
+/// The labels a flag push adds and removes: `add` and `remove` mapped to
+/// `UNREAD`, `STARRED` and `IMPORTANT`, flags with no label dropped.
+fn flag_patch(add: &[Flag], remove: &[Flag]) -> (Vec<String>, Vec<String>) {
+    let (mut labels_add, mut labels_remove) = label_patch(add, FlagOp::Add);
+    let (more_add, more_remove) = label_patch(remove, FlagOp::Remove);
+    labels_add.extend(more_add);
+    labels_remove.extend(more_remove);
+    (labels_add, labels_remove)
 }
 
 /// Whether a client error is a missing resource (HTTP 404): an expired
@@ -1893,10 +2227,7 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<String> {
 /// driver's.
 #[cfg(test)]
 pub(crate) mod scripted {
-    use secrecy::SecretString;
-
-    use super::*;
-    use crate::scripted::Server;
+    use crate::{gmail::client::*, scripted::Server};
 
     /// A batch answer, its parts tagged by the index of their read.
     pub(crate) fn batch_answer(parts: &[(usize, &str, serde_json::Value)]) -> Vec<u8> {
@@ -1950,19 +2281,87 @@ pub(crate) mod scripted {
 
 #[cfg(test)]
 mod tests {
-    use io_gmail::v1::send::{GmailApiError, GmailSendError};
-    use io_http::coroutine::HttpSendError;
-    use io_net::NetError;
-    use io_pimdir::summary::PimdirSummary;
-    use secrecy::SecretString;
+    use std::{future::Future, pin::pin, slice};
 
-    use super::scripted::*;
-    use super::*;
-    use crate::{
-        error::Failure,
-        kind::mail::vectors::VECTORS,
-        scripted::{Server, Step, json, ok},
+    use io_free::{
+        buffer::ReadBufferNone,
+        pump::{Pump, PumpState},
     };
+    use io_gmail::v1::{
+        rest::messages::delete::gmail_message_delete,
+        send::{GmailApiError, GmailSendError},
+    };
+    use io_http::{
+        coroutine::{Http, HttpOutput, HttpSendError, HttpYield},
+        rfc9110::{response::HttpResponse, status::HttpStatusCode},
+    };
+    use io_net::NetError;
+    use io_pimdir::{collection::PimdirCheckpoint, summary::PimdirSummary};
+    use serde_json::json;
+
+    use crate::{
+        app::net::{Asked, record},
+        error::{Failure, refusal},
+        gmail::{
+            client::*,
+            run::{GmailSettings, History},
+        },
+        kind::mail::vectors::VECTORS,
+    };
+
+    /// The vocabulary token the coroutines run with.
+    const IO: Io<Http> = Io::new();
+
+    /// Runs `coroutine`, answering each request with the next of `replies`;
+    /// gives its output and each request's method and path, all replies asked.
+    fn script<F: Future>(coroutine: F, replies: Vec<HttpResponse>) -> (F::Output, Vec<String>) {
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Http, _, _>::new(coroutine, ReadBufferNone::default());
+        let mut replies = replies.into_iter();
+        let mut asked = Vec::new();
+
+        let output = loop {
+            match pump.resume() {
+                PumpState::Yielded { request, answer } => {
+                    let HttpYield::Send(params) = request else {
+                        panic!("a send, not another request");
+                    };
+                    let request = params.request;
+                    asked.push(format!("{} {}", request.method, request.url.path()));
+                    let reply = replies.next().expect("a reply for each request");
+                    answer.reply(HttpOutput::Send(Ok(reply)));
+                }
+                PumpState::Complete(output) => break output,
+            }
+        };
+
+        assert_eq!(replies.count(), 0, "every reply asked");
+        (output, asked)
+    }
+
+    /// A response of `status` carrying the JSON `body`.
+    fn response(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status: HttpStatusCode(status),
+            version: "HTTP/1.1".into(),
+            headers: vec![(
+                String::from("content-type"),
+                String::from("application/json"),
+            )],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    /// The error Gmail answers a request with, `status` carrying `body`, as
+    /// io-gmail reads it off the response.
+    fn refused(status: u16, body: &str) -> GmailSendError {
+        let auth = SecretString::from("Bearer token");
+        let deleted = gmail_message_delete(IO, &auth, "me", "m1");
+        let (deleted, _) = script(deleted, vec![response(status, body)]);
+        deleted.unwrap_err()
+    }
+
+    const GONE: &str = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
 
     #[test]
     fn a_created_label_nests_under_its_parent_by_name() {
@@ -2130,9 +2529,9 @@ mod tests {
             let headers: Vec<serde_json::Value> = vector
                 .fields()
                 .into_iter()
-                .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+                .map(|(name, value)| json!({ "name": name, "value": value }))
                 .collect();
-            let message: GmailMessage = serde_json::from_value(serde_json::json!({
+            let message: GmailMessage = serde_json::from_value(json!({
                 "id": "18c",
                 "labelIds": ["INBOX"],
                 "sizeEstimate": vector.body.len(),
@@ -2263,7 +2662,7 @@ mod tests {
     }
 
     fn metadata(id: &str, labels: &[&str]) -> serde_json::Value {
-        serde_json::json!({
+        json!({
             "id": id,
             "labelIds": labels,
             "sizeEstimate": 1000,
@@ -2274,33 +2673,6 @@ mod tests {
         })
     }
 
-    fn listed(ids: &[&str]) -> Vec<u8> {
-        let messages: Vec<_> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id }))
-            .collect();
-        ok(serde_json::json!({ "messages": messages }))
-    }
-
-    fn round() -> PimdirEnumerate {
-        PimdirEnumerate {
-            listing: PimdirListing::Round {
-                cursor: None,
-                band: false,
-            },
-            scope: PimdirScope::unbounded(),
-        }
-    }
-
-    fn delta(from: &str) -> PimdirEnumerate {
-        PimdirEnumerate {
-            listing: PimdirListing::Delta(io_pimdir::collection::PimdirCheckpoint(
-                from.as_bytes().to_vec(),
-            )),
-            scope: PimdirScope::unbounded(),
-        }
-    }
-
     fn held<'a>(handles: &'a HashSet<String>) -> Held<'a> {
         Held {
             handles,
@@ -2309,47 +2681,36 @@ mod tests {
         }
     }
 
-    fn page(listed: Listed) -> Enumeration {
-        match listed {
-            Listed::Page(page) => page,
-            Listed::CursorRejected | Listed::NoHead | Listed::HeadRejected | Listed::Rekey => {
-                panic!("a page")
-            }
-        }
+    fn message(value: serde_json::Value) -> GmailMessage {
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn run() -> GmailRun {
+        GmailRun::new(GmailSettings::default())
     }
 
     /// A message under two labels is read once a run.
     ///
-    /// The second label's listing names it from what the first read, its flags
+    /// The second label's page names it from what the first read, its flags
     /// from its own flag listings (another client read it since).
     #[test]
     fn a_message_under_two_labels_is_read_once() {
-        let (mut client, api, batch) = scripted();
+        let run = run();
+        let shared = HashSet::from([String::from("INBOX"), String::from("Label_1")]);
+        let m1 = message(metadata("m1", &["INBOX", "Label_1", "UNREAD"]));
+        let m2 = message(metadata("m2", &["INBOX"]));
+        keep(&run, &shared, "m1", &m1, true, Instant::now());
+        keep(&run, &shared, "m2", &m2, true, Instant::now());
         let none = HashSet::new();
 
-        api.answer(ok(
-            serde_json::json!({ "emailAddress": "user@example.org", "historyId": "500" }),
-        ));
-        api.answer(listed(&["m1", "m2"]));
-        batch.answer(batch_answer(&[
-            (0, "200 OK", metadata("m1", &["INBOX", "Label_1", "UNREAD"])),
-            (1, "200 OK", metadata("m2", &["INBOX"])),
-        ]));
-        let inbox = page(client.enumerate("INBOX", &round(), held(&none)).unwrap());
-        assert_eq!(inbox.items.len(), 2);
+        let page = sort_page([String::from("m1")], &held(&none), &run, None);
 
-        api.answer(ok(
-            serde_json::json!({ "emailAddress": "user@example.org", "historyId": "501" }),
-        ));
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&[]));
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&[]));
-        let work = page(client.enumerate("Work", &round(), held(&none)).unwrap());
-
-        assert_eq!(batch.lines().len(), 1, "one batch in all");
-        assert!(batch.lines()[0].starts_with("POST /batch/gmail/v1"));
-        let [entry] = &work.items[..] else {
+        assert!(page.unread.is_empty(), "nothing read again");
+        let flags = FlagSets {
+            starred: BTreeSet::from([String::from("m1")]),
+            ..Default::default()
+        };
+        let [entry] = &flagged_items(page.bound, page.kept, &flags)[..] else {
             panic!("one member");
         };
         assert!(entry.meta.is_some(), "named");
@@ -2361,55 +2722,8 @@ mod tests {
             ]),
             "the flags of this listing, not of the first read"
         );
-        assert_eq!(work.bytes, 0, "nothing downloaded for it");
-        assert_eq!(api.left() + batch.left(), 0);
-    }
-
-    /// The mailbox history is read once a run, with no label, and each
-    /// label takes its changes from it.
-    #[test]
-    fn the_history_is_read_once_and_projected_on_each_label() {
-        let (mut client, api, batch) = scripted();
-        let m1 = HashSet::from([String::from("m1")]);
-
-        api.answer(ok(serde_json::json!({
-            "history": [
-                { "id": "110", "labelsAdded": [{
-                    "message": { "id": "m1", "labelIds": ["INBOX", "Label_1", "STARRED"] },
-                    "labelIds": ["STARRED"]
-                }]},
-                { "id": "111", "messagesAdded": [{
-                    "message": { "id": "m3", "labelIds": ["Label_1"] }
-                }]},
-            ],
-            "historyId": "120"
-        })));
-        batch.answer(batch_answer(&[(
-            0,
-            "200 OK",
-            serde_json::json!({ "id": "m1", "labelIds": ["INBOX", "Label_1", "STARRED"] }),
-        )]));
-        let inbox = page(client.enumerate("INBOX", &delta("100"), held(&m1)).unwrap());
-        assert_eq!(inbox.checkpoint.as_deref(), Some(&b"120"[..]));
-        let ids: Vec<&str> = inbox.items.iter().map(|item| item.id.as_str()).collect();
-        assert_eq!(ids, ["m1"], "m3 is not the inbox's");
-
-        batch.answer(batch_answer(&[(0, "200 OK", metadata("m3", &["Label_1"]))]));
-        let work = page(client.enumerate("Work", &delta("100"), held(&m1)).unwrap());
-        assert_eq!(work.checkpoint.as_deref(), Some(&b"120"[..]));
-        let mut ids: Vec<&str> = work.items.iter().map(|item| item.id.as_str()).collect();
-        ids.sort();
-        assert_eq!(ids, ["m1", "m3"]);
-
-        let history: Vec<String> = api
-            .lines()
-            .into_iter()
-            .filter(|line| line.contains("/history"))
-            .collect();
-        assert_eq!(history.len(), 1, "{history:?}");
-        assert!(!history[0].contains("labelId"), "{}", history[0]);
-        assert_eq!(batch.lines().len(), 2, "m1 read once, m3 once");
-        assert_eq!(api.left() + batch.left(), 0);
+        let page = sort_page([String::from("m2")], &held(&none), &run, None);
+        assert_eq!(page.unread, ["m2"], "a message of one label is not kept");
     }
 
     /// A band round narrowed by `after:` hands every id of the label on its
@@ -2419,56 +2733,46 @@ mod tests {
     /// band would go unseen (pimdir vectors 160, 161).
     #[test]
     fn a_band_round_hands_the_label_s_ids_on_its_last_page() {
-        let (mut client, api, _) = scripted();
-        let bound = HashSet::from([String::from("m1")]);
-        let band = PimdirEnumerate {
-            listing: PimdirListing::Round {
-                cursor: None,
-                band: true,
-            },
-            scope: PimdirScope {
-                since: Some(String::from("2026-01-01T00:00:00Z")),
-                until: Some(String::from("2026-10-16T00:00:00Z")),
-            },
+        let band = PimdirScope {
+            since: Some(String::from("2026-01-01T00:00:00Z")),
+            until: Some(String::from("2026-10-16T00:00:00Z")),
         };
+        let query = scope_query(&floor_of(&band));
 
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        api.answer(listed(&["m1", "m9"]));
-        let last = page(client.enumerate("INBOX", &band, held(&bound)).unwrap());
-
-        assert!(last.narrowed);
-        let mut enumerated = last.enumerated.expect("the label's ids");
-        enumerated.sort();
-        assert_eq!(enumerated, ["m1", "m9"]);
-        let requests = api.lines();
-        let unfiltered = requests.last().expect("the enumeration");
-        assert!(!unfiltered.contains("q="), "{requests:?}");
-        assert_eq!(api.left(), 0, "{requests:?}");
+        assert!(query.is_some(), "narrowed");
+        assert!(enumerates_all(query.as_deref(), None));
+        assert!(!enumerates_all(query.as_deref(), Some("t2")), "not yet");
+        assert!(
+            !enumerates_all(None, None),
+            "an unbounded round finds absences"
+        );
+        let scoped = scope_query(&floor_of(&PimdirScope::since("2026-09-01T00:00:00Z")));
+        assert!(
+            enumerates_all(scoped.as_deref(), None),
+            "a scoped round too"
+        );
     }
 
     /// A delete Gmail refuses for rights is coded `permission-denied`, a
-    /// refused request left uncoded.
+    /// refused request left uncoded; one gone already is deleted.
     #[test]
     fn a_refused_delete_is_coded_by_its_status() {
         let denied = r#"{"error":{"code":403,"message":"Insufficient Permission","errors":[{"reason":"insufficientPermissions"}]}}"#;
         let invalid = r#"{"error":{"code":400,"message":"Invalid id value","errors":[{"reason":"invalidArgument"}]}}"#;
         let cases = [
-            ("403 Forbidden", denied, Some(ErrorCode::PermissionDenied)),
-            ("400 Bad Request", invalid, None),
+            (403, denied, Some(ErrorCode::PermissionDenied)),
+            (400, invalid, None),
         ];
 
         for (status, body, code) in cases {
-            let (mut client, api, _) = scripted();
-            api.answer(json(status, body));
-            let err = client.delete_item("TRASH", "m1").unwrap_err();
+            let deleted = Err::<(), _>(refused(status, body));
+            let err = deleted_or_gone("m1", deleted).unwrap_err();
 
             let failure = Failure::of(&err);
             assert_eq!(failure.code, code, "{status}: {err:#}");
             assert_eq!(failure.error, "Delete message m1 error", "{err:#}");
         }
+        deleted_or_gone("m1", Err::<(), _>(refused(404, GONE))).unwrap();
     }
 
     /// A write Gmail answers with a status naming the request is refused.
@@ -2485,174 +2789,97 @@ mod tests {
         let stale = r#"{"error":{"code":412,"message":"Precondition Failed","errors":[{"reason":"conditionNotMet"}]}}"#;
         let daily = r#"{"error":{"code":403,"message":"Daily Limit Exceeded","errors":[{"reason":"dailyLimitExceeded"}]}}"#;
         let cases = [
-            ("400 Bad Request", invalid, true),
-            ("403 Forbidden", denied, true),
-            ("409 Conflict", conflict, false),
-            ("412 Precondition Failed", stale, false),
-            ("403 Forbidden", daily, false),
+            (400, invalid, true),
+            (403, denied, true),
+            (409, conflict, false),
+            (412, stale, false),
+            (403, daily, false),
         ];
 
-        for (status, body, refused) in cases {
-            let (mut client, api, _) = scripted();
-            api.answer(json(status, body));
-            let err = client.delete_item("TRASH", "m1").unwrap_err();
+        for (status, body, refuses) in cases {
+            let err = deleted_or_gone("m1", Err::<(), _>(refused(status, body))).unwrap_err();
 
-            let reason = crate::error::refusal(&err);
-            assert_eq!(reason.is_some(), refused, "{status} {body}: {err:#}");
+            let reason = refusal(&err);
+            assert_eq!(reason.is_some(), refuses, "{status} {body}: {err:#}");
         }
     }
 
-    /// A send posts the raw message to `messages.send` over a new connection,
-    /// and a refusal comes back with its status readable.
-    #[test]
-    fn a_send_posts_the_raw_message_over_a_fresh_stream() {
-        let raw = b"To: b@y.org\r\nBcc: c@y.org\r\nSubject: hi\r\n\r\nhello";
-        let (mut client, _, _) = scripted();
-        let api = Server::new(vec![
-            vec![Step::Reply(json(
-                "200 OK",
-                r#"{"id":"m8","threadId":"t8"}"#,
-            ))],
-            vec![Step::Reply(json(
-                "200 OK",
-                r#"{"id":"m9","threadId":"t9"}"#,
-            ))],
-        ]);
-        client.host = scripted::host(api.clone());
-
-        client.send_raw(raw).unwrap();
-        client.fresh_stream().unwrap();
-        client.send_raw(raw).unwrap();
-
-        assert_eq!(api.requests().len(), 2, "a second connection");
-        assert_eq!(api.requests()[1], ["POST /gmail/v1/users/me/messages/send"]);
-        let sent = api.written(1);
-        assert!(sent.contains(&encode_raw(raw)), "{sent}");
-
-        let invalid = r#"{"error":{"code":400,"message":"Recipient address required","errors":[{"reason":"invalidArgument"}]}}"#;
-        api.answer(json("400 Bad Request", invalid));
-        let failure = client.send_raw(raw).unwrap_err();
-        assert!(
-            matches!(&failure.error, GmailSendError::Api(api) if api.status == 400),
-            "{:#}",
-            failure.error
-        );
-        assert!(!failure.unanswered, "a status answers the request");
+    /// The record of a send that reused a connection, then met `then`
+    /// (`Some(0)` the end, `None` a failed read).
+    fn sent(then: Option<Option<usize>>) -> Exchange {
+        let mut exchange = Exchange::default();
+        let mut wrote = false;
+        record(&mut exchange, &mut wrote, Asked::Write, Some(512));
+        if let Some(filled) = then {
+            record(&mut exchange, &mut wrote, Asked::Read, filled);
+        }
+        exchange
     }
 
     /// A send written whole, then cut off unanswered, may have been taken:
-    /// never sent again, and told unanswered.
+    /// told unanswered, whatever cut it.
     #[test]
     fn a_send_written_whole_and_not_answered_whole_is_unanswered() {
-        let raw = b"Subject: hi\r\n\r\nhi";
-        let labels = || Step::Reply(json("200 OK", r#"{"labels":[]}"#));
-        let cut = Step::Reply(b"HTTP/1.1 200 O".to_vec());
-        for (dead, after) in [
-            (Step::EndUnseen, vec![]),
-            (Step::ResetUnseen, vec![]),
-            (Step::Timeout, vec![]),
-            (cut, vec![Step::Close]),
-        ] {
-            let mut script = vec![labels(), dead];
-            script.extend(after);
-            let api = Server::new(vec![script, vec![labels()]]);
-            let (mut client, _, _) = scripted();
-            client.host = scripted::host(api.clone());
+        let eof = GmailSendError::Send(HttpSendError::Net(NetError::Eof));
+        let timed_out = GmailSendError::Send(HttpSendError::Net(NetError::TimedOut));
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let reset = GmailSendError::Send(HttpSendError::Net(NetError::failed(reset)));
 
-            client.list_labels().unwrap();
-            let failure = client.send_raw(raw).unwrap_err();
-            assert!(failure.unanswered, "{failure:?}");
-            let sends = api
-                .requests()
-                .concat()
-                .into_iter()
-                .filter(|line| line.contains("messages/send"))
-                .count();
-            assert_eq!(sends, 1, "a send is never sent again");
+        for (err, then) in [
+            (eof, Some(Some(0))),
+            (reset, Some(None)),
+            (timed_out, Some(None)),
+        ] {
+            let exchange = sent(then);
+            assert!(exchange.written, "{exchange:?}");
+            assert!(send_unanswered(&err, &exchange), "{err:?}");
         }
+
+        let cut = sent(Some(Some(14)));
+        let err = GmailSendError::Send(HttpSendError::Net(NetError::Eof));
+        assert!(send_unanswered(&err, &cut), "an answer cut short");
     }
 
-    /// A send whose request could not be written over a reused connection
-    /// went nowhere.
+    /// A send whose request could not be written went nowhere; a status
+    /// answers a send written whole.
     #[test]
     fn a_send_not_written_whole_is_answered_as_never_sent() {
-        let raw = b"Subject: hi\r\n\r\nhi";
-        let labels = Step::Reply(json("200 OK", r#"{"labels":[]}"#));
-        let api = Server::new(vec![vec![labels, Step::Broken]]);
-        let (mut client, _, _) = scripted();
-        client.host = scripted::host(api.clone());
+        let broken = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+        let broken = GmailSendError::Send(HttpSendError::Net(NetError::failed(broken)));
+        assert!(!send_unanswered(&broken, &sent(None)), "no read asked");
 
-        client.list_labels().unwrap();
-        let failure = client.send_raw(raw).unwrap_err();
-        assert!(!failure.unanswered, "{failure:?}");
+        let invalid = r#"{"error":{"code":400,"message":"Recipient address required","errors":[{"reason":"invalidArgument"}]}}"#;
+        let answered = refused(400, invalid);
+        assert!(!send_unanswered(&answered, &sent(Some(Some(200)))));
     }
 
     /// A send refused before any request went nowhere, whatever the
-    /// exchange before it wrote.
+    /// exchange before it wrote: the record is forgotten before each send.
     #[test]
     fn a_send_refused_before_any_request_is_answered_as_never_sent() {
-        let raw = b"Subject: hi\r\n\r\nhi";
-        let labels = Step::Reply(json("200 OK", r#"{"labels":[]}"#));
-        let api = Server::new(vec![vec![labels]]);
-        let (mut client, _, _) = scripted();
-        client.host = scripted::host(api.clone());
+        let refused = GmailSendError::InvalidRequest(String::from("header"));
 
-        client.list_labels().unwrap();
-        client.host.session.http_auth = SecretString::from("Bearer \n");
-        let failure = client.send_raw(raw).unwrap_err();
-        assert!(!failure.unanswered, "{failure:?}");
-        assert_eq!(api.requests().concat().len(), 1, "nothing sent");
+        assert!(!send_unanswered(&refused, &Exchange::default()));
     }
 
-    /// A fresh stream reaches the API's own origin, never another.
-    #[test]
-    fn a_fresh_stream_reaches_the_api_origin() {
-        let (mut client, _, _) = scripted();
-        client.fresh_stream().unwrap();
-
-        let elsewhere = Server::routed([("www.googleapis.com", Server::new(Vec::new()))]);
-        client.host = scripted::host(elsewhere);
-        client.fresh_stream().unwrap_err();
-    }
-
-    /// An expired history restarts a round, for that label only.
+    /// An expired history restarts a round, a head rejected; any other
+    /// failure stays one.
     #[test]
     fn an_expired_history_rejects_the_checkpoint() {
-        let (mut client, api, _) = scripted();
-        let none = HashSet::new();
-        api.answer(json(
-            "404 Not Found",
-            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
-        ));
-        let listed = client.enumerate("INBOX", &delta("1"), held(&none)).unwrap();
-        assert!(matches!(listed, Listed::CursorRejected));
-    }
+        let context = String::from("List history of INBOX error");
+        let listed = history_rejected(refused(404, GONE), Listed::CursorRejected, "INBOX", context);
+        assert!(matches!(listed, Ok(Listed::CursorRejected)), "{listed:?}");
 
-    fn head(from: &str) -> PimdirEnumerate {
-        PimdirEnumerate {
-            listing: PimdirListing::Head(PimdirHead::Delta(PimdirCheckpoint(
-                from.as_bytes().to_vec(),
-            ))),
-            scope: PimdirScope::unbounded(),
-        }
-    }
-
-    fn resumed(token: &str) -> PimdirEnumerate {
-        PimdirEnumerate {
-            listing: PimdirListing::Round {
-                cursor: Some(io_pimdir::collection::PimdirCursor(
-                    token.as_bytes().to_vec(),
-                )),
-                band: false,
-            },
-            scope: PimdirScope::unbounded(),
-        }
-    }
-
-    fn ids(page: &Enumeration) -> Vec<&str> {
-        let mut ids: Vec<&str> = page.items.iter().map(|item| item.id.as_str()).collect();
-        ids.sort();
-        ids
+        let denied = r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#;
+        let context = String::from("List history of INBOX error");
+        let err = history_rejected(
+            refused(403, denied),
+            Listed::CursorRejected,
+            "INBOX",
+            context,
+        )
+        .unwrap_err();
+        assert_eq!(format!("{err}"), "List history of INBOX error");
     }
 
     /// A delta head lists what changed in the label since the round's history
@@ -2662,435 +2889,229 @@ mod tests {
     /// history id Gmail holds now.
     #[test]
     fn a_head_lists_the_label_since_the_round_began() {
-        let (mut client, api, batch) = scripted();
+        let run = run();
         let m1 = HashSet::from([String::from("m1")]);
+        let changed = vec![String::from("m9")];
+        let deleted = vec![String::from("m1")];
 
-        api.answer(ok(serde_json::json!({
-            "history": [
-                { "id": "110", "messagesAdded": [{
-                    "message": { "id": "m9", "labelIds": ["INBOX", "UNREAD"] }
-                }]},
-                { "id": "111", "messagesDeleted": [{
-                    "message": { "id": "m1", "labelIds": ["INBOX"] }
-                }]},
-                { "id": "112", "messagesAdded": [{
-                    "message": { "id": "m8", "labelIds": ["Label_1"] }
-                }]},
-            ],
-            "historyId": "120"
-        })));
-        batch.answer(batch_answer(&[(
-            0,
-            "200 OK",
-            metadata("m9", &["INBOX", "UNREAD"]),
-        )]));
-        let head = page(client.enumerate("INBOX", &head("100"), held(&m1)).unwrap());
+        let mut fold = fold_changes("INBOX", changed, deleted, &held(&m1), &run, Instant::now());
+        assert_eq!(fold.metadata, ["m9"], "an arrival unbound, read whole");
+        assert!(fold.labels_only.is_empty());
+        let m9 = message(metadata("m9", &["INBOX", "UNREAD"]));
+        fold.read("INBOX", String::from("m9"), false, Some(&m9));
+        let head = Enumeration::delta(fold.items, fold.vanished, b"120".to_vec());
 
-        assert_eq!(ids(&head), ["m9"], "m8 is not the inbox's");
+        let ids: Vec<&str> = head.items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["m9"]);
         assert!(head.items[0].meta.is_some(), "named by its metadata");
         assert_eq!(head.vanished, ["m1"]);
         assert_eq!(head.checkpoint.as_deref(), Some(&b"120"[..]));
         assert!(!head.complete, "a head is no round page");
         assert!(head.cursor.is_none(), "and moves no cursor");
-        let history = api.lines();
-        assert!(history[0].contains("/history"), "{history:?}");
-        assert!(history[0].contains("startHistoryId=100"), "{history:?}");
-        assert_eq!(api.left() + batch.left(), 0);
     }
 
     /// A head from a history id Gmail no longer holds is rejected, so the
     /// round restarts; Gmail lists no band head.
     #[test]
     fn an_expired_history_rejects_the_head() {
-        let (mut client, api, _) = scripted();
-        let none = HashSet::new();
-        api.answer(json(
-            "404 Not Found",
-            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
-        ));
-        let listed = client.enumerate("INBOX", &head("1"), held(&none)).unwrap();
-        assert!(matches!(listed, Listed::HeadRejected), "{listed:?}");
+        let head = |from: &str| PimdirHead::Delta(PimdirCheckpoint(from.as_bytes().to_vec()));
+        let start = head_start("INBOX", &head("100"));
+        assert_eq!(start, HeadStart::From(String::from("100")));
 
-        let listed = client.enumerate("INBOX", &head(""), held(&none)).unwrap();
-        assert!(matches!(listed, Listed::HeadRejected), "no history id");
+        let context = String::from("List the head of INBOX error");
+        let listed = history_rejected(refused(404, GONE), Listed::HeadRejected, "INBOX", context);
+        assert!(matches!(listed, Ok(Listed::HeadRejected)), "{listed:?}");
 
-        let band = PimdirEnumerate {
-            listing: PimdirListing::Head(PimdirHead::Band {
-                since: String::from("2026-10-13T00:00:00Z"),
-            }),
-            scope: PimdirScope::unbounded(),
+        let start = head_start("INBOX", &head(""));
+        assert_eq!(start, HeadStart::Rejected, "no history id");
+
+        let band = PimdirHead::Band {
+            since: String::from("2026-10-13T00:00:00Z"),
         };
-        let listed = client.enumerate("INBOX", &band, held(&none)).unwrap();
-        assert!(matches!(listed, Listed::NoHead), "{listed:?}");
-        assert_eq!(api.lines().len(), 1, "only the expired history asked");
+        assert_eq!(head_start("INBOX", &band), HeadStart::NoHead);
     }
 
     /// A page after a head never lists a member as it stood before the head.
     ///
-    /// What it touched is read again unless read since (m3, read before it),
-    /// its labels deciding; m1 and m4, off the label but still in the page
-    /// token's list, are left out.
+    /// What it touched is read again unless read since (m3, read again by
+    /// it), its labels deciding; m1 and m4, off the label but still in the
+    /// page token's list, are left out.
     #[test]
     fn a_page_after_a_head_reads_what_it_touched_anew() {
-        let (mut client, api, batch) = scripted();
+        let run = run();
         let held_ids = HashSet::from([String::from("m1"), String::from("m2")]);
+        let before = Instant::now();
+        let at = before + Duration::from_millis(1);
+        let m3 = message(metadata("m3", &["INBOX", "Label_1"]));
+        run.keep(&m3, true, before);
+        let touched = ["m1", "m3", "m4"].map(String::from);
+        let head = Headed {
+            at,
+            touched: HashSet::from(touched),
+        };
 
-        let m3 = serde_json::from_value(metadata("m3", &["INBOX", "Label_1"])).unwrap();
-        client.run.keep(&m3, true, Instant::now());
+        let page = sort_page(
+            ["m1", "m2", "m3", "m4"].map(String::from),
+            &held(&held_ids),
+            &run,
+            Some(&head),
+        );
+        assert_eq!(page.bound, ["m2"]);
+        assert_eq!(page.labels_only, ["m1"]);
+        assert_eq!(page.unread, ["m3", "m4"], "m3's read predates the head");
 
-        api.answer(ok(serde_json::json!({
-            "history": [
-                { "id": "110", "labelsAdded": [{
-                    "message": { "id": "m1", "labelIds": ["INBOX", "STARRED"] },
-                    "labelIds": ["STARRED"]
-                }]},
-                { "id": "111", "labelsAdded": [{
-                    "message": { "id": "m3", "labelIds": ["INBOX", "Label_1"] },
-                    "labelIds": ["INBOX"]
-                }]},
-            ],
-            "historyId": "120"
-        })));
-        batch.answer(batch_answer(&[(
-            0,
-            "200 OK",
-            serde_json::json!({ "id": "m1", "labelIds": ["INBOX", "STARRED"] }),
-        )]));
-        batch.answer(batch_answer(&[(
-            0,
-            "200 OK",
-            metadata("m3", &["INBOX", "Label_1"]),
-        )]));
-        let head = page(
-            client
-                .enumerate("INBOX", &head("100"), held(&held_ids))
-                .unwrap(),
+        run.keep(&m3, true, at + Duration::from_millis(1));
+        let page = sort_page(
+            ["m3"].map(String::from),
+            &held(&held_ids),
+            &run,
+            Some(&head),
         );
-        assert_eq!(ids(&head), ["m1", "m3"]);
-        assert_eq!(
-            batch.lines().len(),
-            2,
-            "m3 read again: the run's read predates the history"
-        );
+        let [(id, bound, read)] = &page.fresh[..] else {
+            panic!("m3 read since the head: {page:?}");
+        };
+        assert_eq!((id.as_str(), *bound), ("m3", false));
 
-        api.answer(ok(serde_json::json!({
-            "messages": [{ "id": "m1" }, { "id": "m2" }, { "id": "m3" }, { "id": "m4" }]
-        })));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        batch.answer(batch_answer(&[(
-            0,
-            "200 OK",
-            serde_json::json!({ "id": "m1", "labelIds": ["STARRED"] }),
-        )]));
-        batch.answer(batch_answer(&[(0, "200 OK", metadata("m4", &["Label_1"]))]));
-        let page = page(
-            client
-                .enumerate("INBOX", &resumed("t2"), held(&held_ids))
-                .unwrap(),
+        let mut items = Vec::new();
+        let mut left = Vec::new();
+        settle("INBOX", id.clone(), false, read, &mut items, &mut left);
+        let m1 = message(json!({ "id": "m1", "labelIds": ["STARRED"] }));
+        settle(
+            "INBOX",
+            String::from("m1"),
+            true,
+            &m1,
+            &mut items,
+            &mut left,
         );
-
-        assert_eq!(
-            ids(&page),
-            ["m2", "m3"],
-            "m1 and m4 left out, m3 as the head read it"
+        let m4 = message(metadata("m4", &["Label_1"]));
+        settle(
+            "INBOX",
+            String::from("m4"),
+            false,
+            &m4,
+            &mut items,
+            &mut left,
         );
-        assert!(page.vanished.is_empty(), "a round page states no removal");
-        let reads = batch.lines();
-        assert_eq!(reads.len(), 4, "m1's labels and m4's metadata: {reads:?}");
-        assert_eq!(api.left() + batch.left(), 0);
+        let ids: Vec<&str> = items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids, ["m3"], "as the head read it");
+        assert_eq!(left, ["m1", "m4"]);
     }
 
     /// The flag sets a page read before the label's head are read again
     /// by the next page.
     #[test]
     fn flag_sets_read_before_a_head_are_read_again() {
-        let (mut client, api, _) = scripted();
-        let m1 = HashSet::from([String::from("m1")]);
+        let key = (String::from("INBOX"), None);
+        let read = Instant::now();
+        let head = read + Duration::from_millis(1);
 
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        let first = page(
-            client
-                .enumerate("INBOX", &resumed("t1"), held(&m1))
-                .unwrap(),
-        );
+        assert!(flag_sets_fresh(&key, read, &key, None));
+        assert!(flag_sets_fresh(&key, head, &key, Some(head)));
         assert!(
-            !first.items[0]
-                .flags
-                .contains(&Flag::from_iana(IanaFlag::Seen))
+            !flag_sets_fresh(&key, read, &key, Some(head)),
+            "read before the head"
         );
-
-        api.answer(ok(serde_json::json!({ "history": [], "historyId": "120" })));
-        client.enumerate("INBOX", &head("100"), held(&m1)).unwrap();
-
-        api.answer(listed(&["m1"]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        api.answer(listed(&[]));
-        let second = page(
-            client
-                .enumerate("INBOX", &resumed("t2"), held(&m1))
-                .unwrap(),
-        );
+        let other = (String::from("Label_1"), None);
+        assert!(!flag_sets_fresh(&key, head, &other, None), "another label");
+        let narrowed = (String::from("INBOX"), Some(String::from("after:1")));
         assert!(
-            second.items[0]
-                .flags
-                .contains(&Flag::from_iana(IanaFlag::Seen)),
-            "read since the head"
+            !flag_sets_fresh(&key, head, &narrowed, None),
+            "another query"
         );
-        assert_eq!(api.left(), 0);
     }
 
-    /// Bodies come by raw batches, sized by the run's reads, a size it did
-    /// not read asked first; a message gone is left out.
+    /// Body reads take their sizes from the run's reads, else the store's
+    /// records; the rest is asked first, a size of 0 recorded as none.
     #[test]
     fn bodies_come_by_batches_sized_by_what_the_run_read() {
-        let (mut client, _, batch) = scripted();
-        client.run.keep_size("m1", 100);
-
-        batch.answer(batch_answer(&[
-            (
-                0,
-                "200 OK",
-                serde_json::json!({ "id": "m4", "sizeEstimate": 200 }),
-            ),
-            (
-                1,
-                "404 Not Found",
-                serde_json::json!({ "error": { "code": 404 } }),
-            ),
-        ]));
-        let raw = |id: &str| {
-            let source = format!("Message-ID: <{id}@example.org>\r\n\r\nBody of {id}\r\n");
-            serde_json::json!({ "id": id, "raw": encode_raw(source.as_bytes()) })
+        let run = run();
+        run.keep_size("m1", 100);
+        run.keep_size("m2", 300);
+        let stored = |id: &str| match id {
+            "m1" | "m2" => Some(999),
+            "m3" => Some(200),
+            "m4" => Some(0),
+            _ => None,
         };
-        batch.answer(batch_answer(&[
-            (0, "200 OK", raw("m1")),
-            (1, "200 OK", raw("m4")),
-        ]));
 
-        let mut bodies = BTreeMap::new();
-        let gone = client
-            .fetch_bodies(
-                &["m1", "m4", "m5"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, sink| {
-                    bodies.insert(id.to_owned(), String::from_utf8(sink).unwrap());
-                    Ok(())
-                },
-            )
-            .unwrap();
+        let (sizes, unknown) = plan_sizes(&["m1", "m2", "m3", "m4", "m5"], &run, &stored);
 
-        assert_eq!(batch.lines().len(), 2, "the sizes, then the bodies");
-        assert_eq!(bodies.len(), 2, "m5 is gone");
-        assert_eq!(gone, ["m5"], "and answered gone");
-        assert!(bodies["m4"].ends_with("Body of m4\r\n"));
-        assert_eq!(batch.left(), 0);
-    }
-
-    fn raw(id: &str) -> serde_json::Value {
-        let source = format!("Message-ID: <{id}@example.org>\r\n\r\nBody of {id}\r\n");
-        serde_json::json!({ "id": id, "raw": encode_raw(source.as_bytes()) })
-    }
-
-    /// The batch size lives on the run: a concurrency refusal a read meets cuts
-    /// it there, and the next read of the source starts from it.
-    ///
-    /// From 2, a full batch of two doubles it to 4 and m5 alone leaves it; a
-    /// read starting at the ceiling would send all three, miss m5 and end at 2.
-    #[test]
-    fn a_refusal_cuts_the_size_the_run_shares() {
-        let (mut client, _, batch) = scripted();
-        client.run.keep_size("m1", 100);
-        client.run.keep_size("m2", 100);
-        let concurrency = serde_json::json!({ "error": {
-            "code": 429,
-            "message": "Too many concurrent requests for user",
-            "errors": [{ "domain": "global", "reason": "rateLimitExceeded" }],
-            "status": "RESOURCE_EXHAUSTED",
-        }});
-        batch.answer(batch_answer(&[
-            (0, "200 OK", raw("m1")),
-            (1, "429 Too Many Requests", concurrency),
-        ]));
-        batch.answer(batch_answer(&[(0, "200 OK", raw("m2"))]));
-        for id in ["m3", "m4", "m5"] {
-            client.run.keep_size(id, 100);
-        }
-        batch.answer(batch_answer(&[
-            (0, "200 OK", raw("m3")),
-            (1, "200 OK", raw("m4")),
-        ]));
-        batch.answer(batch_answer(&[(0, "200 OK", raw("m5"))]));
-
-        let mut bodies = Vec::new();
-        client
-            .fetch_bodies(
-                &["m1", "m2"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, _| {
-                    bodies.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(bodies.len(), 2);
-        assert_eq!(batch.lines().len(), 2, "the refused body read again alone");
+        let sizes: BTreeMap<String, u64> = sizes.into_iter().collect();
+        let known = [("m1", 100), ("m2", 300), ("m3", 200)];
+        let known = known.map(|(id, size)| (String::from(id), size));
         assert_eq!(
-            client.run.batch_size.lock().unwrap().current(),
-            2,
-            "cut to one by the refused batch of two, doubled by the full batch of one"
+            sizes,
+            BTreeMap::from(known),
+            "the run first, then the store"
         );
-
-        client
-            .fetch_bodies(
-                &["m3", "m4", "m5"],
-                &|_| None,
-                |_| Ok(Vec::new()),
-                |id, _, _| {
-                    bodies.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
-        assert_eq!(bodies.len(), 5);
-        assert_eq!(batch.lines().len(), 4);
-        assert_eq!(client.run.batch_size.lock().unwrap().current(), 4);
-        assert_eq!(batch.left(), 0);
-    }
-
-    /// A batched read refused past the waits is coded: `rate-limited` for a
-    /// quota or a wait over the longest, `permission-denied` for rights.
-    #[test]
-    fn a_batched_read_refused_past_the_waits_is_coded() {
-        let daily = serde_json::json!({ "error": {
-            "code": 403,
-            "message": "Quota exceeded for quota metric 'Queries' and limit 'Queries per day'",
-            "errors": [{ "domain": "usageLimits", "reason": "dailyLimitExceeded" }],
-        }});
-        let minute = serde_json::json!({ "error": {
-            "code": 403,
-            "message": "Quota exceeded for quota metric 'Total Query Cost' and limit 'Units per minute per user'",
-            "errors": [{ "domain": "usageLimits", "reason": "rateLimitExceeded" }],
-        }});
-        let denied = serde_json::json!({ "error": {
-            "code": 403,
-            "message": "Insufficient Permission",
-            "errors": [{ "reason": "insufficientPermissions" }],
-        }});
-        let cases = [
-            (daily, ErrorCode::RateLimited),
-            (minute, ErrorCode::RateLimited),
-            (denied, ErrorCode::PermissionDenied),
-        ];
-
-        for (body, code) in cases {
-            let (mut client, _, batch) = scripted();
-            let throttle = Throttle::new("gmail").waiting(Duration::from_secs(1));
-            client.throttle = Arc::new(throttle);
-            client.run.keep_size("m1", 100);
-            batch.answer(batch_answer(&[(0, "403 Forbidden", body.clone())]));
-
-            let err = client
-                .fetch_bodies(&["m1"], &|_| None, |_| Ok(Vec::new()), |_, _, _| Ok(()))
-                .unwrap_err();
-
-            assert_eq!(Failure::of(&err).code, Some(code), "{body}: {err:#}");
-        }
+        assert_eq!(unknown, ["m4", "m5"]);
     }
 
     /// A resumed hydration plans its batches by the sizes the store
     /// records: no minimal read asks for them first.
     #[test]
     fn the_sizes_the_store_records_spare_a_minimal_read() {
-        let (mut client, api, batch) = scripted();
-        batch.answer(batch_answer(&[
-            (0, "200 OK", raw("m1")),
-            (1, "200 OK", raw("m2")),
-        ]));
-
         let stored = |id: &str| match id {
             "m1" => Some(100),
             "m2" => Some(200),
             _ => None,
         };
-        let mut bodies = Vec::new();
-        let gone = client
-            .fetch_bodies(
-                &["m1", "m2"],
-                &stored,
-                |_| Ok(Vec::new()),
-                |id, _, _| {
-                    bodies.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
 
-        assert_eq!(bodies, ["m1", "m2"]);
-        assert!(gone.is_empty());
-        let requests = batch.lines();
-        assert_eq!(requests.len(), 1, "the bodies alone: {requests:?}");
-        assert_eq!(api.left() + batch.left(), 0);
+        let (sizes, unknown) = plan_sizes(&["m1", "m2"], &run(), &stored);
+
+        assert_eq!(sizes.len(), 2);
+        assert!(unknown.is_empty(), "no minimal read");
     }
 
-    /// A size the store records past what a batch holds reads that
-    /// message alone, without asking Gmail its size.
+    /// A size the store records past what a batch holds is planned as recorded,
+    /// so its message is read alone ([`batch::ALONE_BYTES`]), not asking Gmail.
     #[test]
     fn a_large_size_the_store_records_reads_its_message_alone() {
-        let (mut client, api, batch) = scripted();
-        api.answer(ok(raw("big")));
-        batch.answer(batch_answer(&[(0, "200 OK", raw("small"))]));
-
         let stored = |id: &str| match id {
             "big" => Some(batch::ALONE_BYTES + 1),
             _ => Some(10),
         };
-        let mut bodies = Vec::new();
-        client
-            .fetch_bodies(
-                &["big", "small"],
-                &stored,
-                |_| Ok(Vec::new()),
-                |id, _, _| {
-                    bodies.push(id.to_owned());
-                    Ok(())
-                },
-            )
-            .unwrap();
 
-        assert_eq!(bodies, ["big", "small"]);
-        let alone = api.lines();
-        assert_eq!(alone.len(), 1, "{alone:?}");
-        assert!(alone[0].contains("/messages/big"), "{alone:?}");
-        assert!(alone[0].contains("format=RAW"), "{alone:?}");
-        assert_eq!(batch.lines().len(), 1, "the small one by a batch");
-        assert_eq!(api.left() + batch.left(), 0);
+        let (sizes, unknown) = plan_sizes(&["big", "small"], &run(), &stored);
+
+        assert_eq!(sizes["big"], batch::ALONE_BYTES + 1);
+        assert!(unknown.is_empty());
+    }
+
+    /// A batched read refused past the waits is coded `rate-limited`: a source
+    /// given up already, or a wait over the longest, giving it up until then.
+    #[test]
+    fn a_batched_read_refused_past_the_waits_is_coded() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let wait = Duration::from_secs(90);
+
+        assert_eq!(pause_verdict(None, true, wait, now), Pause::Sleep);
+        assert!(Pause::Sleep.refusal().is_none());
+        let until = now + Duration::from_secs(600);
+        let blocked = pause_verdict(Some(until), true, wait, now);
+        assert_eq!(blocked, Pause::Blocked(until));
+        let given_up = pause_verdict(None, false, wait, now);
+        assert_eq!(given_up, Pause::GiveUp(now + wait));
+
+        for pause in [blocked, given_up] {
+            let err = anyhow::Error::from(pause.refusal().unwrap());
+            assert_eq!(
+                Failure::of(&err).code,
+                Some(ErrorCode::RateLimited),
+                "{err:#}"
+            );
+        }
     }
 
     /// A message read alone and answered 404 is gone, not an error.
     #[test]
     fn a_message_gone_alone_is_gone() {
-        let (mut client, api, _) = scripted();
-        api.answer(json(
-            "404 Not Found",
-            r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
-        ));
-        let err = client.get_item_stream("m9", Vec::new()).unwrap_err();
+        let err = raw_read_error("m9", refused(404, GONE));
         assert!(Gone::is(&err), "{err:#}");
 
-        api.answer(json(
-            "403 Forbidden",
-            r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#,
-        ));
-        let err = client.get_item_stream("m9", Vec::new()).unwrap_err();
+        let denied = r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#;
+        let err = raw_read_error("m9", refused(403, denied));
         assert!(!Gone::is(&err), "another refusal is no gone: {err:#}");
     }
 
@@ -3101,62 +3122,127 @@ mod tests {
     /// so.
     #[test]
     fn a_flag_push_names_only_the_labels_it_changes() {
-        let (mut client, api, _) = scripted();
-        api.answer(ok(serde_json::json!({ "id": "m1", "labelIds": ["INBOX"] })));
-
         let flagged = Flag::from_iana(IanaFlag::Flagged);
-        client.update_flags(&["m1"], &[], &[flagged]).unwrap();
+        let seen = Flag::from_iana(IanaFlag::Seen);
 
-        let written = api.written(0);
-        let body = written.rsplit("\r\n\r\n").next().unwrap_or_default();
-        let modify: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(
-            modify,
-            serde_json::json!({ "addLabelIds": [], "removeLabelIds": ["STARRED"] })
+            flag_patch(&[], slice::from_ref(&flagged)),
+            (vec![], vec![String::from(STARRED)])
         );
+        let (add, remove) = flag_patch(&[seen], &[flagged]);
+        assert!(add.is_empty(), "{add:?}");
+        assert_eq!(remove, [UNREAD, STARRED].map(String::from));
     }
 
-    /// A write on a message gone already has nothing left to do.
+    /// A label change on a message gone already has nothing left to do.
     ///
-    /// A batch modify answered 404 is done again one by one.
+    /// A batch modify answered 404 is done again one by one, each message
+    /// answered under its own id, the one gone left out; any other refusal
+    /// fails it.
     #[test]
     fn a_write_on_a_message_gone_converges() {
-        let gone = || {
-            json(
-                "404 Not Found",
-                r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#,
-            )
-        };
-        let (mut client, api, _) = scripted();
+        let auth = SecretString::from("Bearer token");
+        let add = [String::from("Label_1")];
+        let remove = [String::from("INBOX")];
 
-        api.answer(gone());
-        client.delete_item("TRASH", "m1").unwrap();
-        api.answer(gone());
-        client.delete_item("INBOX", "m1").unwrap();
-        api.answer(gone());
-        client
-            .update_flags(&["m1"], &[Flag::from_iana(IanaFlag::Flagged)], &[])
-            .unwrap();
+        let one = [String::from("m1")];
+        let modified = gmail_modify(IO, &auth, "me", &one, &add, &remove);
+        let (modified, asked) = script(modified, vec![response(404, GONE)]);
+        assert!(modified.unwrap().is_empty(), "gone, nothing left to do");
+        assert_eq!(asked, ["POST /gmail/v1/users/me/messages/m1/modify"]);
 
-        api.answer(gone());
-        api.answer(ok(
-            serde_json::json!({ "id": "m2", "labelIds": ["Label_1"] }),
-        ));
-        api.answer(gone());
-        client.move_items("INBOX", "Work", &["m2", "m3"]).unwrap();
-        let requests = api.lines();
-        assert!(requests[3].contains("batchModify"), "{requests:?}");
-        assert!(requests[4].contains("/messages/m2/modify"), "{requests:?}");
-        assert!(requests[5].contains("/messages/m3/modify"), "{requests:?}");
-
-        api.answer(json(
-            "403 Forbidden",
-            r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#,
-        ));
-        assert!(
-            client.delete_item("INBOX", "m1").is_err(),
-            "any other refusal fails"
+        let ids = ["m2", "m3"].map(String::from);
+        let modified = gmail_modify(IO, &auth, "me", &ids, &add, &remove);
+        let landed = r#"{"id":"m2","labelIds":["Label_1"]}"#;
+        let replies = vec![
+            response(404, GONE),
+            response(200, landed),
+            response(404, GONE),
+        ];
+        let (modified, asked) = script(modified, replies);
+        assert_eq!(
+            moved_pairs(modified.unwrap()),
+            [(String::from("m2"), String::from("m2"))]
         );
+        assert_eq!(
+            asked,
+            [
+                "POST /gmail/v1/users/me/messages/batchModify",
+                "POST /gmail/v1/users/me/messages/m2/modify",
+                "POST /gmail/v1/users/me/messages/m3/modify",
+            ]
+        );
+
+        let modified = gmail_modify(IO, &auth, "me", &ids, &add, &remove);
+        let (modified, asked) = script(modified, vec![response(204, "")]);
+        assert_eq!(modified.unwrap(), ids, "a batch landed modifies all");
+        assert_eq!(asked.len(), 1);
+
+        let denied = r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#;
+        let modified = gmail_modify(IO, &auth, "me", &ids, &add, &remove);
+        let (modified, asked) = script(modified, vec![response(403, denied)]);
+        assert!(modified.is_err(), "any other refusal fails");
+        assert_eq!(asked.len(), 1, "and is not tried one by one");
+    }
+
+    /// A 404 leaves a message's change done and a batch's to do one by one;
+    /// any other refusal fails either.
+    #[test]
+    fn a_modify_answered_gone_falls_back_by_what_it_changed() {
+        let gone = refused(404, GONE);
+        let denied = refused(
+            403,
+            r#"{"error":{"code":403,"message":"Insufficient Permission"}}"#,
+        );
+
+        assert_eq!(modify_fallback(&gone, false), ModifyFallback::Gone);
+        assert_eq!(modify_fallback(&gone, true), ModifyFallback::OneByOne);
+        assert_eq!(modify_fallback(&denied, false), ModifyFallback::Fail);
+        assert_eq!(modify_fallback(&denied, true), ModifyFallback::Fail);
+    }
+
+    /// A history naming nothing leaves every label quiet, at the history id the
+    /// mailbox stands at.
+    ///
+    /// A star on Work's message keeps Work listed and the inbox, which neither
+    /// labels nor binds it, quiet.
+    #[test]
+    fn quiet_labels_are_those_their_history_names_nothing_for() {
+        let (inbox, work, at) = (
+            String::from("gmail/INBOX"),
+            String::from("gmail/Work"),
+            String::from("500"),
+        );
+        let labels = [
+            (&inbox, String::from("INBOX"), &at),
+            (&work, String::from("Label_1"), &at),
+        ];
+        let bound = |collection: &str, _: &[String]| -> Result<HashSet<String>> {
+            Ok(match collection == "gmail/Work" {
+                true => HashSet::from([String::from("m2")]),
+                false => HashSet::from([String::from("m1")]),
+            })
+        };
+
+        let empty = History::new("500", Instant::now(), &[], String::from("520"));
+        let quiet = quiet_of(&empty, &labels, bound).unwrap();
+        let both = [
+            (inbox.clone(), String::from("520")),
+            (work.clone(), String::from("520")),
+        ];
+        assert_eq!(quiet, both);
+
+        let records: Vec<GmailHistory> = serde_json::from_value(json!([{
+            "id": "510",
+            "labelsAdded": [{
+                "message": { "id": "m2", "labelIds": ["Label_1", "STARRED"] },
+                "labelIds": ["STARRED"]
+            }]
+        }]))
+        .unwrap();
+        let starred = History::new("500", Instant::now(), &records, String::from("520"));
+        let quiet = quiet_of(&starred, &labels, bound).unwrap();
+        assert_eq!(quiet, [(inbox, String::from("520"))]);
     }
 
     /// Gmail refuses `DRAFT` and `SENT` in any label change (`Invalid label`,
@@ -3166,30 +3252,26 @@ mod tests {
     /// into or out of either but to the trash is refused before any request.
     #[test]
     fn drafts_and_sent_are_left_for_the_trash_alone() {
-        let (mut client, api, _) = scripted();
-        api.answer(ok(
-            serde_json::json!({ "id": "m1", "labelIds": ["DRAFT", "TRASH"] }),
-        ));
+        assert_eq!(delete_action("DRAFT"), DeleteAction::Trash);
+        assert_eq!(delete_action("SENT"), DeleteAction::Trash);
+        assert_eq!(delete_action("TRASH"), DeleteAction::Delete);
+        assert_eq!(delete_action("Label_1"), DeleteAction::Remove);
 
-        client.delete_item("DRAFT", "m1").unwrap();
-
-        let written = api.written(0);
-        let body = written.rsplit("\r\n\r\n").next().unwrap_or_default();
-        let modify: serde_json::Value = serde_json::from_str(body).unwrap();
-        assert_eq!(
-            modify,
-            serde_json::json!({ "addLabelIds": ["TRASH"], "removeLabelIds": [] })
-        );
+        let trashed = label_move("DRAFT", "TRASH").unwrap();
+        assert_eq!(trashed, Some((vec![String::from(TRASH)], vec![])));
+        let moved = label_move("INBOX", "Label_1").unwrap();
+        let moved_labels = (vec![String::from("Label_1")], vec![String::from("INBOX")]);
+        assert_eq!(moved, Some(moved_labels));
+        assert_eq!(label_move("INBOX", "INBOX").unwrap(), None);
 
         for (from, to) in [("INBOX", "SENT"), ("SENT", "INBOX"), ("DRAFT", "INBOX")] {
-            let err = client.move_items(from, to, &["m1"]).unwrap_err();
-            let failure = crate::error::Failure::of(&err);
+            let err = label_move(from, to).unwrap_err();
+            let failure = Failure::of(&err);
             assert_eq!(
                 failure.code,
                 Some(ErrorCode::Unsupported),
                 "{from} to {to}: {err:#}"
             );
         }
-        assert_eq!(api.lines().len(), 1, "{:?}", api.lines());
     }
 }

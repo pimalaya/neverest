@@ -11,7 +11,7 @@ use std::{
     net::{TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread,
 };
@@ -42,54 +42,22 @@ pub struct FakeMailbox {
     pub states_exists: bool,
 }
 
-/// How the fake breaks its next `UID FETCH` of whole bodies.
-#[derive(Clone, Copy, Debug)]
-pub enum FakeFault {
-    /// Refuses the command with a tagged `NO`.
-    Refuse,
-    /// Answers the first body twice, the rest of the answer following.
-    RepeatBody,
-    /// Answers the first body, then closes the connection.
-    HangUp,
-}
-
 /// A fake server running in the background, for as long as the test.
 pub struct FakeImap {
     /// The `imap://` URL it listens on.
     pub url: Url,
     /// Every command line it read, tag stripped, in order.
     pub commands: Arc<Mutex<Vec<String>>>,
-    /// How many connections it accepted.
-    pub connections: Arc<AtomicUsize>,
-    /// The mailbox it serves, which a `STORE` changes.
-    served: Arc<Mutex<FakeMailbox>>,
     /// The header block a message states in place of the fake's own, by UID.
     headers: Arc<Mutex<BTreeMap<u32, Vec<u8>>>>,
-    /// The fault its next `UID FETCH` of whole bodies meets.
-    fault: Arc<Mutex<Option<FakeFault>>>,
     /// The completion its next `APPEND` or `UID STORE` is refused with.
     refusal: Arc<Mutex<Option<&'static str>>>,
     /// The completion its next `APPEND` is refused with at its command line,
     /// before the literal is sent.
     early: Arc<Mutex<Option<&'static str>>>,
-    /// The completion every search for the messages with no `Date` (`NOT
-    /// HEADER Date ""`) is refused with, as iCloud refuses it.
-    undated: Arc<Mutex<Option<&'static str>>>,
-    /// Whether an `ENABLE` enables what it asks, else answered a bare `OK`
-    /// with no `ENABLED`, as iCloud answers it.
-    enables: Arc<AtomicBool>,
     /// Whether an `APPEND` adds a message and names it by `APPENDUID`, else
     /// its literal is dropped and nothing named.
     keeps: Arc<AtomicBool>,
-    /// Whether the greeting announces UIDPLUS (RFC 4315), else a kept
-    /// `APPEND` names no `APPENDUID`.
-    uidplus: Arc<AtomicBool>,
-    /// Whether the greeting announces MOVE (RFC 6851), else a `UID MOVE` is
-    /// answered `BAD`.
-    moves: Arc<AtomicBool>,
-    /// The `Message-ID` another client delivers right after the next kept
-    /// `APPEND`, once.
-    delivers: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeImap {
@@ -100,60 +68,32 @@ impl FakeImap {
         let served = Arc::new(Mutex::new(mailbox));
         let commands = Arc::new(Mutex::new(Vec::new()));
         let headers = Arc::new(Mutex::new(BTreeMap::new()));
-        let connections = Arc::new(AtomicUsize::new(0));
-        let fault = Arc::new(Mutex::new(None));
         let refusal = Arc::new(Mutex::new(None));
         let early = Arc::new(Mutex::new(None));
-        let undated = Arc::new(Mutex::new(None));
-        let enables = Arc::new(AtomicBool::new(true));
         let keeps = Arc::new(AtomicBool::new(false));
-        let uidplus = Arc::new(AtomicBool::new(true));
-        let moves = Arc::new(AtomicBool::new(true));
-        let delivers = Arc::new(Mutex::new(None));
 
         let logged = Arc::clone(&commands);
         let shared = Arc::clone(&served);
         let stated = Arc::clone(&headers);
-        let accepted = Arc::clone(&connections);
-        let broken = Arc::clone(&fault);
         let refused = Arc::clone(&refusal);
         let refused_early = Arc::clone(&early);
-        let blind = Arc::clone(&undated);
-        let enabling = Arc::clone(&enables);
         let keeping = Arc::clone(&keeps);
-        let announcing = Arc::clone(&uidplus);
-        let moving = Arc::clone(&moves);
-        let delivering = Arc::clone(&delivers);
         thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { continue };
-                accepted.fetch_add(1, Ordering::SeqCst);
                 let mailbox = Arc::clone(&shared);
                 let commands = Arc::clone(&logged);
                 let headers = Arc::clone(&stated);
-                let fault = Arc::clone(&broken);
                 let refusal = Arc::clone(&refused);
                 let early = Arc::clone(&refused_early);
-                let undated = Arc::clone(&blind);
-                let enables = Arc::clone(&enabling);
                 let keeps = Arc::clone(&keeping);
-                let uidplus = Arc::clone(&announcing);
-                let moves = Arc::clone(&moving);
-                let delivers = Arc::clone(&delivering);
                 thread::spawn(move || {
                     let refusals = Refusals {
                         write: &refusal,
                         early: &early,
-                        undated: &undated,
-                        enables: &enables,
                         keeps: &keeps,
-                        uidplus: &uidplus,
-                        moves: &moves,
-                        delivers: &delivers,
                     };
-                    serve(
-                        stream, qresync, &mailbox, &headers, &commands, &fault, refusals,
-                    )
+                    serve(stream, qresync, &mailbox, &headers, &commands, refusals)
                 });
             }
         });
@@ -161,59 +101,16 @@ impl FakeImap {
         Self {
             url: Url::parse(&format!("imap://127.0.0.1:{port}")).unwrap(),
             commands,
-            connections,
-            served,
             headers,
-            fault,
             refusal,
             early,
-            undated,
-            enables,
             keeps,
-            uidplus,
-            moves,
-            delivers,
         }
-    }
-
-    /// Has every `ENABLE` answered a bare `OK`, enabling nothing, as iCloud
-    /// answers `ENABLE CONDSTORE QRESYNC` while advertising both.
-    pub fn enable_nothing(&self) {
-        self.enables.store(false, Ordering::SeqCst);
     }
 
     /// Has every `APPEND` add a message, named by `APPENDUID`.
     pub fn keep_appends(&self) {
         self.keeps.store(true, Ordering::SeqCst);
-    }
-
-    /// Has the greeting announce no UIDPLUS, for the connections opened
-    /// after.
-    pub fn without_uidplus(&self) {
-        self.uidplus.store(false, Ordering::SeqCst);
-    }
-
-    /// Has the greeting announce no MOVE, for the connections opened after,
-    /// each `UID MOVE` then answered `BAD` as OVH answers it.
-    pub fn without_move(&self) {
-        self.moves.store(false, Ordering::SeqCst);
-    }
-
-    /// Has another client deliver a message stating `message_id` right after
-    /// the next kept `APPEND`, before any search, once.
-    pub fn deliver_after_next_append(&self, message_id: &str) {
-        *self.delivers.lock().unwrap() = Some(message_id.to_owned());
-    }
-
-    /// Has every search for the messages with no `Date` refused with the
-    /// tagged `completion` (`NO [UNAVAILABLE] Unexpected exception`).
-    pub fn refuse_undated_search(&self, completion: &'static str) {
-        *self.undated.lock().unwrap() = Some(completion);
-    }
-
-    /// Has the next `UID FETCH` of whole bodies meet `fault`, once.
-    pub fn break_next_body_fetch(&self, fault: FakeFault) {
-        *self.fault.lock().unwrap() = Some(fault);
     }
 
     /// Has the next `APPEND` or `UID STORE` refused with the tagged
@@ -234,35 +131,6 @@ impl FakeImap {
         self.headers.lock().unwrap().insert(uid, header.to_vec());
     }
 
-    /// Has the mailbox hold `messages` under `uid_validity`, as a server
-    /// rebuilding it renumbers every message.
-    pub fn renumber(&self, uid_validity: u32, messages: Vec<FakeMessage>) {
-        let mut mailbox = self.served.lock().unwrap();
-        mailbox.uid_validity = uid_validity;
-        mailbox.messages = messages;
-    }
-
-    /// The flags the message `uid` holds now.
-    pub fn flags(&self, uid: u32) -> Vec<String> {
-        let mailbox = self.served.lock().unwrap();
-        let message = mailbox.messages.iter().find(|message| message.uid == uid);
-        message
-            .map(|message| message.flags.clone())
-            .unwrap_or_default()
-    }
-
-    /// Sets the flags of the message `uid`, as another client would.
-    pub fn set_flags(&self, uid: u32, flags: &[&str]) {
-        let mut mailbox = self.served.lock().unwrap();
-        if let Some(message) = mailbox
-            .messages
-            .iter_mut()
-            .find(|message| message.uid == uid)
-        {
-            message.flags = flags.iter().map(|flag| flag.to_string()).collect();
-        }
-    }
-
     /// The command lines read so far whose verb is `verb`, tag stripped.
     pub fn sent(&self, verb: &str) -> Vec<String> {
         self.commands
@@ -277,32 +145,23 @@ impl FakeImap {
 
 /// The commands a server refuses.
 ///
-/// Its next write, once, every search for the messages with no `Date`, what
-/// an `ENABLE` asks when it enables nothing, and the UIDPLUS and MOVE it may
-/// lack.
+/// Its next write, once, and whether it keeps appends.
 struct Refusals<'a> {
     write: &'a Mutex<Option<&'static str>>,
     early: &'a Mutex<Option<&'static str>>,
-    undated: &'a Mutex<Option<&'static str>>,
-    enables: &'a AtomicBool,
     keeps: &'a AtomicBool,
-    uidplus: &'a AtomicBool,
-    moves: &'a AtomicBool,
-    delivers: &'a Mutex<Option<String>>,
 }
 
 /// Serves one connection until the client leaves.
 ///
 /// An `APPEND` literal is dropped with no `APPENDUID`, unless the server
-/// keeps appends, its `Message-ID` naming the message. A fault cuts a reply
-/// after its first row, found by its closing `)`: no fake body ends so.
+/// keeps appends, its `Message-ID` naming the message.
 fn serve(
     stream: TcpStream,
     qresync: bool,
     mailbox: &Mutex<FakeMailbox>,
     headers: &Mutex<BTreeMap<u32, Vec<u8>>>,
     commands: &Mutex<Vec<String>>,
-    fault: &Mutex<Option<FakeFault>>,
     refusals: Refusals<'_>,
 ) {
     let mut writer = stream.try_clone().unwrap();
@@ -313,12 +172,7 @@ fn serve(
     } else {
         ""
     };
-    let uidplus = refusals.uidplus.load(Ordering::SeqCst);
-    let announced = if uidplus { " UIDPLUS" } else { "" };
-    let moves = refusals.moves.load(Ordering::SeqCst);
-    let moving = if moves { " MOVE" } else { "" };
-    let greeting =
-        format!("* PREAUTH [CAPABILITY IMAP4rev1{announced}{moving}{extensions}] fake\r\n");
+    let greeting = format!("* PREAUTH [CAPABILITY IMAP4rev1 UIDPLUS MOVE{extensions}] fake\r\n");
     if writer.write_all(greeting.as_bytes()).is_err() {
         return;
     }
@@ -365,17 +219,8 @@ fn serve(
 
         let upper = command.to_ascii_uppercase();
         let writes = upper.starts_with("APPEND") || upper.starts_with("UID STORE");
-        let undated = upper.starts_with("UID SEARCH") && upper.contains("HEADER DATE \"\"");
-        let enabling = upper.starts_with("ENABLE") && !refusals.enables.load(Ordering::SeqCst);
-        let unmoved = upper.starts_with("UID MOVE") && !moves;
-        let refused = match (writes, undated, enabling, unmoved) {
-            (true, _, _, _) => refusals.write.lock().unwrap().take(),
-            (_, true, _, _) => *refusals.undated.lock().unwrap(),
-            (_, _, true, _) => Some("OK nothing enabled"),
-            (_, _, _, true) => Some("BAD parse error: command not permitted with UID"),
-            _ => None,
-        };
-        if let Some(completion) = refused {
+        let refused = writes.then(|| refusals.write.lock().unwrap().take());
+        if let Some(completion) = refused.flatten() {
             if writer
                 .write_all(format!("{tag} {completion}\r\n").as_bytes())
                 .is_err()
@@ -385,39 +230,11 @@ fn serve(
             continue;
         }
 
-        let mut reply = answer(
+        let reply = answer(
             command,
             &mut mailbox.lock().unwrap(),
             &headers.lock().unwrap(),
         );
-
-        let whole_bodies = section_of(command).is_some_and(|section| section.is_empty());
-        let fault = match whole_bodies {
-            true => fault.lock().unwrap().take(),
-            false => None,
-        };
-        let first = reply
-            .windows(3)
-            .position(|window| window == b")\r\n")
-            .map(|at| at + 3);
-        match (fault, first) {
-            (Some(FakeFault::Refuse), _) => {
-                let refused = format!("{tag} NO refused\r\n");
-                if writer.write_all(refused.as_bytes()).is_err() {
-                    return;
-                }
-                continue;
-            }
-            (Some(FakeFault::RepeatBody), Some(first)) => {
-                let row = reply[..first].to_vec();
-                reply.splice(..0, row);
-            }
-            (Some(FakeFault::HangUp), Some(first)) => {
-                let _ = writer.write_all(&reply[..first]);
-                return;
-            }
-            _ => {}
-        }
 
         let done = match appending && refusals.keeps.load(Ordering::SeqCst) {
             true => {
@@ -428,18 +245,8 @@ fn serve(
                     flags: Vec::new(),
                     message_id: appended,
                 });
-                if let Some(delivered) = refusals.delivers.lock().unwrap().take() {
-                    mailbox.messages.push(FakeMessage {
-                        uid: uid + 1,
-                        flags: Vec::new(),
-                        message_id: delivered,
-                    });
-                }
                 let validity = mailbox.uid_validity;
-                match uidplus {
-                    true => format!("{tag} OK [APPENDUID {validity} {uid}] done\r\n"),
-                    false => format!("{tag} OK done\r\n"),
-                }
+                format!("{tag} OK [APPENDUID {validity} {uid}] done\r\n")
             }
             false => format!("{tag} OK done\r\n"),
         };

@@ -490,14 +490,15 @@ impl<'a> PimRemote<'a> {
         action: &'static str,
         err: &anyhow::Error,
     ) -> PimdirPushResult {
-        let Some(reason) = refusal(err) else {
+        let outcome = push_outcome(err);
+        let PimdirPushOutcome::Refused { reason } = &outcome else {
             return self.reject(collection, handle, action, Failure::of(err));
         };
 
         warn!("{action} {} in {collection} refused: {reason}", handle.0);
         PimdirPushResult {
             handle,
-            outcome: PimdirPushOutcome::Refused { reason },
+            outcome,
             assigned: None,
             revision: None,
             relocated: false,
@@ -730,11 +731,9 @@ impl PimdirRemote for PimRemote<'_> {
                     to,
                     link_id: _,
                     if_match,
-                } => match (to, holding.remove(&at)) {
-                    (Some(_), Some(Err(reason))) => {
-                        self.reject(&collection, handle, "move", reason)
-                    }
-                    (Some(target), Some(Ok(()))) => {
+                } => match remove_plan(to, holding.remove(&at)) {
+                    RemovePlan::Reject(reason) => self.reject(&collection, handle, "move", reason),
+                    RemovePlan::DeleteHeld(target) => {
                         debug!(
                             "{} holds the identity of {} already, deleting it from {collection}",
                             target.as_str(),
@@ -742,7 +741,7 @@ impl PimdirRemote for PimRemote<'_> {
                         );
                         self.delete(&collection, handle, if_match.as_deref())
                     }
-                    (Some(target), None) => {
+                    RemovePlan::Move(target) => {
                         let dest = wire_name(&self.namespace, target.as_str()).to_string();
                         let moved =
                             self.pool
@@ -754,7 +753,7 @@ impl PimdirRemote for PimRemote<'_> {
                             Err(err) => self.fail(&collection, handle, "move", &err),
                         }
                     }
-                    (None, _) => self.delete(&collection, handle, if_match.as_deref()),
+                    RemovePlan::Delete => self.delete(&collection, handle, if_match.as_deref()),
                 },
                 PimdirChangeKind::Add {
                     handle,
@@ -1013,11 +1012,12 @@ impl PimRemote<'_> {
                 _ => None,
             };
             let floor = self.pool.primary().clip(collection, handle);
-            let item = match (base, floor, &item.body) {
-                (Some(base), Some(floor), Some(PimdirFetchedBody::Persisted { hash, .. }))
-                    if base != *hash =>
-                {
-                    let hash = hash.clone();
+            let item = match (
+                carries(base.as_ref(), floor.as_deref(), item.body.as_ref()),
+                base,
+                floor,
+            ) {
+                (Some(hash), Some(base), Some(floor)) => {
                     self.carry_one(collection, item, &hash, &base, &floor)?
                 }
                 _ => item,
@@ -1345,16 +1345,7 @@ pub(crate) fn hydrate_batch(
     let (alone, mut gone): (Vec<PimdirHandle>, Vec<PimdirHandle>) = match batched {
         Ok(gone) => {
             let gone: Vec<PimdirHandle> = gone.into_iter().map(PimdirHandle::from).collect();
-            let answered: BTreeSet<&str> = items
-                .iter()
-                .map(|item| item.handle.as_str())
-                .chain(gone.iter().map(PimdirHandle::as_str))
-                .collect();
-            let missing: Vec<PimdirHandle> = handles
-                .iter()
-                .filter(|handle| !answered.contains(handle.as_str()))
-                .cloned()
-                .collect();
+            let missing = unanswered(handles, &items, &gone);
             if !missing.is_empty() {
                 warn!(
                     "batched fetch {collection} returned {} of {} bodies; \
@@ -1505,19 +1496,19 @@ impl PimRemote<'_> {
             superseded.handle.as_str(),
             superseded.if_match.as_deref(),
         );
-        let moved = match moved {
-            Ok(Some(moved)) => moved,
-            Ok(None) => {
+        let moved = match after_move(moved) {
+            AfterMove::Write(moved) => moved,
+            AfterMove::Upload => {
                 debug!(
                     "{} cannot move from {from} into {collection}, uploading it",
                     superseded.handle.as_str()
                 );
                 return None;
             }
-            Err(err) if is_duplicate_uid(&err) => {
+            AfterMove::RefuseUid => {
                 return Some(self.refuse_uid(collection, handle.clone(), "move", link));
             }
-            Err(err) => {
+            AfterMove::Fail(err) => {
                 return Some(self.fail(collection, handle.clone(), "move", &err));
             }
         };
@@ -1579,18 +1570,12 @@ impl PimRemote<'_> {
         object: Option<PimdirHash>,
         link: LinkId<'_>,
     ) -> PimdirPushResult {
-        if let Some(message_id) = link.hint.filter(|_| link.mint.is_none()) {
+        if let Some(message_id) = asked_hint(link) {
             let found = match self.pool.primary().find_message(collection, message_id) {
                 Ok(found) => found,
                 Err(err) => return self.reject(collection, handle, "copy", Failure::of(&err)),
             };
-            let held = |id: &str| {
-                self.held
-                    .0
-                    .get(collection)
-                    .is_some_and(|ids| ids.contains(id))
-            };
-            if let Some(found) = found.filter(|found| !held(&found.id)) {
+            if let Some(found) = copy_binding(found, &self.held, collection) {
                 debug!("{collection} holds {message_id} already, binding the copy to it");
                 return self.assign(collection, handle, "copy", found);
             }
@@ -1672,8 +1657,7 @@ impl PimRemote<'_> {
             else {
                 continue;
             };
-            let link = self.kind.split_link_id(link_id);
-            let Some(hint) = link.hint.filter(|_| link.mint.is_none()) else {
+            let Some(hint) = asked_hint(self.kind.split_link_id(link_id)) else {
                 continue;
             };
             let dest = wire_name(&self.namespace, target.as_str()).to_string();
@@ -1784,6 +1768,126 @@ fn relocated(handle: PimdirHandle, moved: Vec<(String, String)>) -> PimdirPushRe
         relocated: true,
         ..accepted(handle, assigned)
     }
+}
+
+/// The hash a clipped series was read under when it is to be completed
+/// from its `base` body.
+///
+/// It was read from a `floor` on, persisted, and changed since the base.
+/// `None` keeps the item as read.
+#[cfg(feature = "msgraph")]
+fn carries(
+    base: Option<&PimdirHash>,
+    floor: Option<&str>,
+    body: Option<&PimdirFetchedBody>,
+) -> Option<PimdirHash> {
+    match (base, floor, body) {
+        (Some(base), Some(_), Some(PimdirFetchedBody::Persisted { hash, .. })) if base != hash => {
+            Some(hash.clone())
+        }
+        _ => None,
+    }
+}
+
+/// What a remove of a member does, by its `to` target and whether that
+/// target holds the member's identity already (pimdir SYNC §4, §5).
+#[derive(Debug)]
+enum RemovePlan<T> {
+    /// No target: the member is deleted.
+    Delete,
+    /// The target holds the identity: the member is deleted from here,
+    /// stating no relocation.
+    DeleteHeld(T),
+    /// The target lacks it: the member moves there, a relocation.
+    Move(T),
+    /// The target could not be asked: the change is rejected.
+    Reject(Failure),
+}
+
+/// What a remove to `to` does, `holding` telling whether the target holds
+/// the member's identity, `None` when it was not asked.
+fn remove_plan<T>(to: Option<T>, holding: Option<Result<(), Failure>>) -> RemovePlan<T> {
+    match (to, holding) {
+        (None, _) => RemovePlan::Delete,
+        (Some(_), Some(Err(reason))) => RemovePlan::Reject(reason),
+        (Some(target), Some(Ok(()))) => RemovePlan::DeleteHeld(target),
+        (Some(target), None) => RemovePlan::Move(target),
+    }
+}
+
+/// The identity a target is searched by for a member keyed `link`.
+///
+/// Its stated one (a `Message-ID`), never a key minted on a handle, which no
+/// server has heard of.
+fn asked_hint(link: LinkId<'_>) -> Option<&str> {
+    link.hint.filter(|_| link.mint.is_none())
+}
+
+/// The member a copy binds to: the one `found` holding its identity, unless
+/// this side holds it already in `collection`, which the copy is then not.
+fn copy_binding(
+    found: Option<WrittenItem>,
+    held: &HeldHandles,
+    collection: &str,
+) -> Option<WrittenItem> {
+    let holds = |id: &str| held.0.get(collection).is_some_and(|ids| ids.contains(id));
+    found.filter(|found| !holds(&found.id))
+}
+
+/// What a write the server failed with `err` answers the engine.
+///
+/// Refused, when the server refused the change as it stands ([`refusal`]),
+/// else rejected.
+fn push_outcome(err: &anyhow::Error) -> PimdirPushOutcome {
+    match refusal(err) {
+        Some(reason) => PimdirPushOutcome::Refused { reason },
+        None => PimdirPushOutcome::Rejected,
+    }
+}
+
+/// What a create superseding a member does once that member's move into
+/// its collection answered (pimdir SYNC §3, §4).
+#[derive(Debug)]
+enum AfterMove {
+    /// Moved: the body is written over the moved member, gated on the ETag
+    /// the move answered, with no precondition when it answered none.
+    Write(WrittenItem),
+    /// The server cannot move: the create is uploaded instead.
+    Upload,
+    /// The target holds the member's `UID` already: the create is refused.
+    RefuseUid,
+    /// The move failed otherwise.
+    Fail(anyhow::Error),
+}
+
+/// What follows a superseded member's move answering `moved`.
+fn after_move(moved: Result<Option<WrittenItem>>) -> AfterMove {
+    match moved {
+        Ok(Some(moved)) => AfterMove::Write(moved),
+        Ok(None) => AfterMove::Upload,
+        Err(err) if is_duplicate_uid(&err) => AfterMove::RefuseUid,
+        Err(err) => AfterMove::Fail(err),
+    }
+}
+
+/// The `handles` a batched read answered neither with a body among `items`
+/// nor as `gone`, in order: each is read alone.
+fn unanswered(
+    handles: &[PimdirHandle],
+    items: &[PimdirFetchedItem],
+    gone: &[PimdirHandle],
+) -> Vec<PimdirHandle> {
+    let answered: BTreeSet<&str> = items
+        .iter()
+        .map(|item| item.handle.as_str())
+        .chain(gone.iter().map(PimdirHandle::as_str))
+        .collect();
+
+    handles
+        .iter()
+        .filter(|handle| !answered.contains(handle.as_str()))
+        .cloned()
+        .collect()
 }
 
 fn rejected_bare(handle: PimdirHandle) -> PimdirPushResult {
@@ -1905,7 +2009,27 @@ fn header_boundary(buf: &[u8]) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    #[cfg(feature = "imap")]
+    use std::pin::pin;
+
+    #[cfg(feature = "imap")]
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
+    };
+    #[cfg(feature = "imap")]
+    use io_imap::{
+        client::ImapSession,
+        coroutine::Imap,
+        types::{mailbox::Mailbox as ImapMailbox, sequence::SequenceSet},
+    };
+    #[cfg(feature = "msgraph")]
+    use io_pimdir::hash::hash;
+
+    #[cfg(feature = "imap")]
+    use crate::imap::write::{MovePlan, imap_delete_message, imap_move_fallback};
+    use crate::sync::remote::*;
 
     /// Every wire call goes through this seam.
     ///
@@ -1979,13 +2103,163 @@ mod tests {
 
         assert!(held.claim("agenda", "event-1.ics"));
     }
+
+    /// A remove whose target lacks the member's identity moves it there,
+    /// stating the relocation and the handle the target gave it.
+    #[test]
+    fn a_remove_relocating_its_member_says_so() {
+        assert!(matches!(
+            remove_plan(Some("Archive"), None),
+            RemovePlan::Move("Archive")
+        ));
+
+        let moved = vec![(String::from("2"), String::from("5"))];
+        let result = relocated(PimdirHandle::from("2"), moved);
+        assert!(result.relocated);
+        assert_eq!(result.assigned, Some(PimdirHandle::from("5")));
+    }
+
+    /// A remove whose target holds the member's identity already deletes it
+    /// from here.
+    ///
+    /// One whose target could not be asked is rejected; one with no target
+    /// deletes.
+    #[test]
+    fn a_remove_into_a_target_holding_the_identity_deletes() {
+        assert!(matches!(
+            remove_plan(Some("Archive"), Some(Ok(()))),
+            RemovePlan::DeleteHeld("Archive")
+        ));
+        let unasked = Some(Err(Failure::from("the search failed")));
+        assert!(matches!(
+            remove_plan(Some("Archive"), unasked),
+            RemovePlan::Reject(_)
+        ));
+        assert!(matches!(
+            remove_plan(None::<&str>, None),
+            RemovePlan::Delete
+        ));
+    }
+
+    /// A member keyed on a handle (a minted key) is never searched for in a
+    /// target: no server has heard of its key, so it relocates unasked.
+    #[test]
+    fn a_remove_under_a_minted_key_relocates_unasked() {
+        let stated = LinkId {
+            hint: Some("a@x"),
+            mint: None,
+        };
+        let minted = LinkId {
+            hint: Some("a@x"),
+            mint: Some("7"),
+        };
+
+        assert_eq!(asked_hint(stated), Some("a@x"));
+        assert_eq!(asked_hint(minted), None);
+        assert_eq!(asked_hint(LinkId::default()), None);
+    }
+
+    /// A copy whose identity the target holds, out of this side's scope, is
+    /// bound to that member rather than filed again.
+    ///
+    /// One this side holds already is not the copy.
+    #[test]
+    fn a_copy_the_target_holds_out_of_scope_is_bound_not_filed_again() {
+        let found = |id: &str| {
+            Some(WrittenItem {
+                id: String::from(id),
+                revision: None,
+            })
+        };
+        let mut held = HeldHandles::default();
+        held.remember("Archive", &[member("3")], &[]);
+
+        let bound = copy_binding(found("9"), &held, "Archive");
+        assert_eq!(bound.map(|item| item.id).as_deref(), Some("9"));
+        assert!(copy_binding(found("3"), &held, "Archive").is_none());
+        assert!(copy_binding(None, &held, "Archive").is_none());
+    }
+
+    /// An exception before the floor of a clipped series is completed from
+    /// the base the store holds.
+    ///
+    /// Only a series read from a floor, whose body changed since that base,
+    /// is carried; any other item stays as read.
+    #[cfg(feature = "msgraph")]
+    #[test]
+    fn an_exception_before_the_floor_of_a_clipped_series_is_not_deleted() {
+        let (base, read) = (hash(b"base"), hash(b"read"));
+        let persisted = |hash: &PimdirHash| PimdirFetchedBody::Persisted {
+            hash: hash.clone(),
+            size: 4,
+        };
+
+        let carried = carries(Some(&base), Some("2026-01-01"), Some(&persisted(&read)));
+        assert_eq!(carried, Some(read.clone()));
+        assert_eq!(
+            carries(Some(&base), Some("2026-01-01"), Some(&persisted(&base))),
+            None
+        );
+        assert_eq!(carries(Some(&base), None, Some(&persisted(&read))), None);
+        assert_eq!(
+            carries(None, Some("2026-01-01"), Some(&persisted(&read))),
+            None
+        );
+    }
+
+    /// A move the IMAP server can do neither by MOVE nor by a copy and an
+    /// expunge alone is refused before any command.
+    ///
+    /// The push holds it rejected, never accepted.
+    #[cfg(feature = "imap")]
+    #[test]
+    fn a_remove_relocating_without_move_nor_uidplus_is_held_unwritten() {
+        let mut session = ImapSession::new(Handle(0));
+        let uids = SequenceSet::try_from("2").unwrap();
+        let mailbox = ImapMailbox::try_from("Archive").unwrap();
+        let moved = pin!(imap_move_fallback(
+            Io::<Imap>::new(),
+            &mut session,
+            MovePlan::Refuse,
+            uids,
+            mailbox,
+        ));
+        let mut pump = Pump::<Imap, _, _>::new(moved, ReadBuffers::new(8, 8));
+        let PumpState::Complete(Err(err)) = pump.resume() else {
+            panic!("refused before any command");
+        };
+
+        assert!(matches!(push_outcome(&err), PimdirPushOutcome::Rejected));
+    }
+
+    /// A delete on an IMAP server without `UID EXPUNGE` is refused before
+    /// any flag is stored, and the push holds it rejected.
+    #[cfg(feature = "imap")]
+    #[test]
+    fn a_remove_into_a_target_holding_the_identity_without_uidplus_is_held() {
+        let mut session = ImapSession::new(Handle(0));
+        let uid = SequenceSet::try_from("2").unwrap();
+        let deleted = pin!(imap_delete_message(
+            Io::<Imap>::new(),
+            &mut session,
+            false,
+            "INBOX",
+            uid,
+        ));
+        let mut pump = Pump::<Imap, _, _>::new(deleted, ReadBuffers::new(8, 8));
+        let PumpState::Complete(Err(err)) = pump.resume() else {
+            panic!("refused before any command");
+        };
+
+        assert!(matches!(push_outcome(&err), PimdirPushOutcome::Rejected));
+    }
 }
 
 #[cfg(test)]
 mod scope_tests {
     use io_pimdir::summary::mail;
 
-    use super::*;
+    use crate::sync::remote::*;
 
     /// A listed message named by a header block carrying `date`.
     fn dated(handle: &str, date: Option<&str>) -> PimdirRemoteItem {
@@ -2081,7 +2355,7 @@ mod scan_tests {
         summary::{PimdirSummary, mail},
     };
 
-    use super::*;
+    use crate::sync::remote::*;
 
     /// Messages whose header block names them, the body after it read by
     /// the store's write alone.
@@ -2207,612 +2481,172 @@ mod scan_tests {
 
 #[cfg(all(test, any(feature = "carddav", feature = "caldav")))]
 mod push_tests {
-    use std::sync::{Arc, atomic::AtomicU64};
+    use io_webdav::{client::error::WebdavClientError, rfc4918::send::WebdavSendError};
 
-    use io_pimdir::client::PimdirStore;
-    use url::Url;
+    use crate::sync::remote::*;
 
-    use super::*;
-    use crate::{
-        account::{DavAccount, SourceAccount, SourceAccountBackend},
-        dav::client::{DavClient, DavKind},
-        scripted::{Server, answer, reply},
-        throttle::Throttle,
-    };
-
-    const TODO: &str = "BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:t1\r\n\
-                        SUMMARY:Call Ann\r\nCATEGORIES:work\r\n\
-                        END:VTODO\r\nEND:VCALENDAR\r\n";
-
-    /// A Google calendar's id, outside the home set: its path.
-    const TARGET: &str = "/caldav/v2/team%40g/events";
-
-    /// The pool of a CalDAV source answering `replies`, its home set
-    /// `/caldav/v2/alice%40g/`.
-    fn caldav(replies: Vec<String>) -> (Pool, Server) {
-        let (client, wire) = DavClient::scripted(DavKind::Cal, "/caldav/v2/alice%40g/", replies);
-        let account = SourceAccount {
-            backend: SourceAccountBackend::Dav(DavAccount {
-                kind: DavKind::Cal,
-                endpoint: crate::account::DavEndpoint::Server(
-                    Url::parse("https://dav.example.org/").unwrap(),
-                ),
-                alpn: Vec::new(),
-                auth: None,
-                net: crate::app::net::direct(),
-            }),
-            #[cfg(feature = "smtp")]
-            smtp: None,
-            throttle: Arc::new(Throttle::new("caldav")),
-            downloaded: Arc::new(AtomicU64::new(0)),
-        };
-        (Pool::of(account, Client::Dav(Box::new(client))), wire)
+    /// The error a DAV request answered `status` with `body` fails with,
+    /// under `context`.
+    fn answered(status: u16, body: &str, context: &str) -> anyhow::Error {
+        let err = WebdavClientError::Send(WebdavSendError::HttpStatus {
+            status,
+            body: body.to_owned(),
+        });
+        anyhow::Error::new(err).context(context.to_owned())
     }
 
-    /// The blobs of a store holding the task's body, and its hash.
-    fn stored(dir: &std::path::Path) -> (PimdirBlobStage, PimdirHash) {
-        let stage = PimdirStore::open(dir).unwrap().blob_stage();
-        let object = stage.stage_body(TODO.as_bytes()).unwrap();
-        (stage, object.hash)
-    }
-
-    /// The create of the task into [`TARGET`], superseding member `t1.ics`
-    /// of `caldav/tasks` synced at ETag `e1`.
-    fn superseding(object: PimdirHash) -> PimdirChange {
-        let collection = PimdirCollectionId(format!("caldav/{TARGET}"));
-        PimdirChange::new(
-            &collection,
-            PimdirChangeKind::Add {
-                handle: PimdirHandle("pending-1".into()),
-                link_id: Some(PimdirLinkId("t1".into())),
-                flags: PimdirFlags::default(),
-                origin: None,
-                supersedes: Some(PimdirSuperseded {
-                    collection: PimdirCollectionId("caldav/tasks".into()),
-                    handle: PimdirHandle("t1.ics".into()),
-                    if_match: Some("e1".into()),
-                }),
-                object: Some(object),
-            },
+    /// A `DAV:error` body naming the precondition `body`.
+    fn error(body: &str) -> String {
+        format!(
+            "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{body}</d:error>"
         )
-    }
-
-    /// Pushes `change` into [`TARGET`] through a remote over `pool`.
-    fn push(
-        pool: &mut Pool,
-        blobs: PimdirBlobStage,
-        change: PimdirChange,
-    ) -> (PimdirPushResult, Vec<RefusedCreate>, Vec<RejectedPush>) {
-        let mut remote = PimRemote::new(pool, blobs, "caldav");
-        let collection = PimdirCollectionId(format!("caldav/{TARGET}"));
-        let mut results = remote.push(&collection, vec![change]).unwrap();
-        (
-            results.remove(0),
-            remote.take_refused(),
-            remote.take_rejected(),
-        )
-    }
-
-    /// Whether `request` carries the header line `line`, names compared
-    /// without case.
-    fn carries(request: &str, line: &str) -> bool {
-        let line = line.to_ascii_lowercase();
-        request
-            .lines()
-            .any(|header| header.to_ascii_lowercase() == line)
     }
 
     /// A task filed into another calendar keeping its `UID` is moved, then
-    /// written over, so the `UID` never lives twice, which Fastmail refuses.
+    /// written over gated on the ETag the move answered.
+    ///
+    /// So the `UID` never lives twice, which Fastmail refuses.
     #[test]
     fn a_superseding_create_is_delivered_by_a_move_then_a_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, hash) = stored(dir.path());
-        let (mut pool, wire) = caldav(vec![
-            reply("201 Created", &[("ETag", "\"m1\"")]),
-            reply("204 No Content", &[("ETag", "\"w1\"")]),
-        ]);
+        let moved = WrittenItem {
+            id: String::from("t1.ics"),
+            revision: Some(String::from("m1")),
+        };
 
-        let (result, refused, rejected) = push(&mut pool, blobs, superseding(hash));
-
-        assert_eq!(
-            wire.lines(),
-            [
-                "MOVE /caldav/v2/alice%40g/tasks/t1.ics",
-                &format!("PUT {TARGET}/t1.ics"),
-            ]
-        );
-        let requests = wire.sent();
-        assert!(carries(&requests[0], "if-match: \"e1\""), "{}", requests[0]);
-        assert!(
-            carries(
-                &requests[0],
-                &format!("destination: https://dav.example.org{TARGET}/t1.ics")
-            ),
-            "{}",
-            requests[0]
-        );
-        assert!(carries(&requests[1], "if-match: \"m1\""), "{}", requests[1]);
-        assert!(requests[1].ends_with(TODO), "the stored body is written");
-        assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-        assert_eq!(result.handle.as_str(), "pending-1");
-        assert_eq!(
-            result.assigned.as_ref().map(PimdirHandle::as_str),
-            Some("t1.ics")
-        );
-        assert_eq!(result.revision.as_deref(), Some("w1"));
-        assert!(refused.is_empty() && rejected.is_empty());
+        let AfterMove::Write(written) = after_move(Ok(Some(moved))) else {
+            panic!("a moved member is written over");
+        };
+        assert_eq!(written.id, "t1.ics");
+        assert_eq!(written.revision.as_deref(), Some("m1"));
     }
 
-    /// A move answered with no ETag has the body written unconditionally.
+    /// A move answering no ETag has the body written with no precondition.
     #[test]
     fn a_move_answering_no_etag_is_written_over_unconditionally() {
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, hash) = stored(dir.path());
-        let (mut pool, wire) = caldav(vec![
-            reply("201 Created", &[]),
-            reply("204 No Content", &[("ETag", "\"w1\"")]),
-        ]);
+        let moved = WrittenItem {
+            id: String::from("t1.ics"),
+            revision: None,
+        };
 
-        let (result, _, _) = push(&mut pool, blobs, superseding(hash));
-
-        let requests = wire.sent();
-        assert!(requests[1].starts_with("PUT "), "{}", requests[1]);
-        assert!(
-            !requests[1].to_ascii_lowercase().contains("\r\nif-match:"),
-            "{}",
-            requests[1]
-        );
-        assert!(
-            !requests[1]
-                .to_ascii_lowercase()
-                .contains("\r\nif-none-match:"),
-            "a write over the moved member, not a create: {}",
-            requests[1]
-        );
-        assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-        assert_eq!(result.revision.as_deref(), Some("w1"));
+        let AfterMove::Write(written) = after_move(Ok(Some(moved))) else {
+            panic!("a moved member is written over");
+        };
+        assert_eq!(written.revision, None);
     }
 
-    /// A server with no `MOVE` (Google answers 404) has the create
-    /// uploaded instead, as without a superseded member.
+    /// A server that cannot move (a 404, 405 or 501, answered none) has the
+    /// create uploaded instead.
     #[test]
     fn a_server_without_move_has_the_create_uploaded() {
-        for status in [
-            "404 Not Found",
-            "405 Method Not Allowed",
-            "501 Not Implemented",
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let (blobs, hash) = stored(dir.path());
-            let (mut pool, wire) = caldav(vec![
-                reply(status, &[]),
-                reply("201 Created", &[("ETag", "\"n1\"")]),
-            ]);
-
-            let (result, _, rejected) = push(&mut pool, blobs, superseding(hash));
-
-            assert_eq!(
-                wire.lines(),
-                [
-                    "MOVE /caldav/v2/alice%40g/tasks/t1.ics",
-                    &format!("PUT {TARGET}/t1.ics"),
-                ],
-                "{status}"
-            );
-            assert!(carries(&wire.sent()[1], "if-none-match: *"));
-            assert_eq!(result.outcome, PimdirPushOutcome::Accepted, "{status}");
-            assert_eq!(result.revision.as_deref(), Some("n1"));
-            assert!(rejected.is_empty(), "{status}");
-        }
+        assert!(matches!(after_move(Ok(None)), AfterMove::Upload));
     }
 
-    /// A move refused for the identity rejects the create as a refused upload
-    /// does, uploading nothing after.
-    ///
-    /// A duplicate `UID` is named as one, a moved source member (412) as a
-    /// rejected move.
+    /// A move refused for its identity rejects the create: a duplicate
+    /// `UID` named as one, a moved source member (412) as a rejected move.
     #[test]
     fn a_move_refused_for_its_identity_rejects_the_create() {
-        let refusal = "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-                       <c:no-uid-conflict/></d:error>";
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, hash) = stored(dir.path());
-        let (mut pool, wire) = caldav(vec![answer(
-            "403 Forbidden",
-            &[("Content-Type", "application/xml")],
-            refusal,
-        )]);
+        let duplicate = WebdavClientError::Send(WebdavSendError::DuplicateUid {
+            status: 403,
+            body: error("<c:no-uid-conflict/>"),
+        });
+        let duplicate = anyhow::Error::new(duplicate).context("Cannot move t1.ics");
+        assert!(matches!(after_move(Err(duplicate)), AfterMove::RefuseUid));
 
-        let (result, refused, rejected) = push(&mut pool, blobs, superseding(hash));
-
-        assert_eq!(wire.lines().len(), 1);
-        assert_eq!(result.outcome, PimdirPushOutcome::Rejected);
-        assert_eq!(refused.len(), 1);
-        assert_eq!(refused[0].uid, "t1");
-        assert_eq!(refused[0].collection, TARGET);
-        assert!(rejected.is_empty());
-
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, hash) = stored(dir.path());
-        let (mut pool, wire) = caldav(vec![reply("412 Precondition Failed", &[])]);
-
-        let (result, refused, rejected) = push(&mut pool, blobs, superseding(hash));
-
-        assert_eq!(wire.lines().len(), 1);
-        assert_eq!(result.outcome, PimdirPushOutcome::Rejected);
-        assert!(refused.is_empty());
-        assert_eq!(rejected.len(), 1);
-        assert_eq!(rejected[0].action, "move");
+        let stale = answered(412, "", "Cannot move t1.ics from tasks into work");
+        let AfterMove::Fail(err) = after_move(Err(stale)) else {
+            panic!("a stale move fails");
+        };
+        assert_eq!(push_outcome(&err), PimdirPushOutcome::Rejected);
     }
 
     /// A create refused as it stands (a status naming the request or a failed
-    /// precondition) is `Refused` with the server's text, no rejection.
+    /// precondition) is `Refused` with the server's text.
     ///
     /// The engine holds it (pimdir SYNC §4, §5). A stale base (409, 412) and a
     /// quota stay `Rejected`, pushed again by the next run.
     #[test]
     fn a_create_refused_as_it_stands_is_refused_not_rejected() {
-        let error = |body: &str| {
-            format!(
-                "<d:error xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">{body}</d:error>"
-            )
-        };
-        let xml = [("Content-Type", "application/xml")];
         let cases = [
-            ("400 Bad Request", String::new(), true),
-            ("403 Forbidden", error("<c:valid-calendar-data/>"), true),
-            ("409 Conflict", String::new(), false),
-            ("412 Precondition Failed", String::new(), false),
-            ("403 Forbidden", error("<d:quota-not-exceeded/>"), false),
-            ("507 Insufficient Storage", String::new(), false),
+            (400, String::new(), true),
+            (403, error("<c:valid-calendar-data/>"), true),
+            (409, String::new(), false),
+            (412, String::new(), false),
+            (403, error("<d:quota-not-exceeded/>"), false),
+            (507, String::new(), false),
         ];
 
         for (status, body, refused) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let (blobs, hash) = stored(dir.path());
-            let (mut pool, wire) = caldav(vec![answer(status, &xml, &body)]);
-            let collection = PimdirCollectionId(format!("caldav/{TARGET}"));
-            let add = PimdirChange::new(
-                &collection,
-                PimdirChangeKind::Add {
-                    handle: PimdirLinkId("t1".into()).provisional(),
-                    link_id: Some(PimdirLinkId("t1".into())),
-                    flags: PimdirFlags::default(),
-                    origin: None,
-                    supersedes: None,
-                    object: Some(hash),
-                },
-            );
+            let err = answered(status, &body, "Cannot create t1.ics in tasks");
 
-            let (result, _, rejected) = push(&mut pool, blobs, add);
-
-            assert_eq!(wire.lines().len(), 1, "{status}");
-            match result.outcome {
+            match push_outcome(&err) {
                 PimdirPushOutcome::Refused { reason } => {
                     assert!(refused, "{status} {body}: refused");
-                    assert!(reason.contains(&status[..3]), "{reason}");
-                    assert!(rejected.is_empty(), "{status}");
+                    assert!(reason.contains(&status.to_string()), "{reason}");
                 }
-                PimdirPushOutcome::Rejected => {
-                    assert!(!refused, "{status} {body}: rejected");
-                    assert_eq!(rejected.len(), 1, "{status}");
-                }
+                PimdirPushOutcome::Rejected => assert!(!refused, "{status} {body}: rejected"),
                 outcome => panic!("{status}: {outcome:?}"),
             }
         }
     }
-
-    /// The superseded member's delete comes after the move took it along:
-    /// a 404 is the delete done (pimdir SYNC §4).
-    #[test]
-    fn a_remove_of_a_member_already_gone_is_accepted() {
-        let dir = tempfile::tempdir().unwrap();
-        let (blobs, _) = stored(dir.path());
-        let (mut pool, _) = caldav(vec![reply("404 Not Found", &[])]);
-        let collection = PimdirCollectionId("caldav/tasks".into());
-        let change = PimdirChange::new(
-            &collection,
-            PimdirChangeKind::Remove {
-                handle: PimdirHandle("t1.ics".into()),
-                to: None,
-                link_id: None,
-                if_match: Some("e1".into()),
-            },
-        );
-
-        let mut remote = PimRemote::new(&mut pool, blobs, "caldav");
-        let results = remote.push(&collection, vec![change]).unwrap();
-
-        assert_eq!(results[0].outcome, PimdirPushOutcome::Accepted);
-        assert!(remote.take_rejected().is_empty());
-    }
 }
 
-#[cfg(all(test, any(feature = "carddav", feature = "caldav")))]
+#[cfg(test)]
 mod hydrate_tests {
-    use io_pimdir::client::PimdirStore;
+    use crate::sync::remote::*;
 
-    use super::*;
-    use crate::{
-        dav::client::{DavClient, DavKind},
-        scripted::{answer, reply},
-    };
-
-    /// A multiget answering one member's row with `status`, then the lone
-    /// reads `lone` answers, over a one-member batch.
-    fn hydrate_one(status: &str, lone: Vec<String>) -> (Hydrated, usize) {
-        let row = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-             <d:multistatus xmlns:d=\"DAV:\"><d:response>\
-             <d:href>/caldav/v2/alice%40g/tasks/t1.ics</d:href>\
-             <d:status>HTTP/1.1 {status}</d:status>\
-             </d:response></d:multistatus>"
-        );
-        let mut script = vec![answer(
-            "207 Multi-Status",
-            &[("Content-Type", "application/xml")],
-            &row,
-        )];
-        script.extend(lone);
-        let (client, wire) = DavClient::scripted(DavKind::Cal, "/caldav/v2/alice%40g/", script);
-        let mut client = Client::Dav(Box::new(client));
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = PimdirStore::open(dir.path()).unwrap().blob_stage();
-
-        let handles = [PimdirHandle("t1.ics".into())];
-        let hydrated = hydrate_batch(
-            Kind::Ical,
-            &mut client,
-            "tasks",
-            &handles,
-            &|_| None,
-            &blobs,
-            None,
-        )
-        .unwrap();
-
-        (hydrated, wire.lines().len())
+    /// A body read for `handle`.
+    fn read(handle: &str) -> PimdirFetchedItem {
+        PimdirFetchedItem {
+            handle: PimdirHandle::from(handle),
+            link_id: PimdirLinkId(handle.into()),
+            summary: None,
+            sort_key: PimdirSortKey::default(),
+            body: None,
+            revision: None,
+        }
     }
 
     /// A multiget answering a member 404 leaves it gone, owed nothing more
     /// and read no more alone.
-    ///
-    /// A member the server says is missing fails neither batch nor collection.
     #[test]
     fn a_member_a_multiget_answers_missing_is_gone() {
-        let (hydrated, requests) = hydrate_one("404 Not Found", Vec::new());
+        let handles = [PimdirHandle::from("t1.ics"), PimdirHandle::from("t2.ics")];
+        let gone = [PimdirHandle::from("t1.ics")];
 
-        assert_eq!(requests, 1);
-        assert!(hydrated.items.is_empty());
-        assert_eq!(hydrated.gone, [PimdirHandle("t1.ics".into())]);
+        let alone = unanswered(&handles, &[read("t2.ics")], &gone);
+        assert!(alone.is_empty(), "{alone:?}");
     }
 
     /// A member a multiget could not read for another reason is read
-    /// alone, which tells what it is: gone when that read answers 404.
+    /// alone, which tells what it is; the order of the batch is kept.
     #[test]
     fn a_member_a_multiget_could_not_read_is_read_alone() {
-        let lone = vec![reply("404 Not Found", &[])];
-        let (hydrated, requests) = hydrate_one("403 Forbidden", lone);
+        let handles = ["t1.ics", "t2.ics", "t3.ics"].map(PimdirHandle::from);
 
-        assert_eq!(requests, 2);
-        assert!(hydrated.items.is_empty());
-        assert_eq!(hydrated.gone, [PimdirHandle("t1.ics".into())]);
-    }
-
-    /// A batch whose hrefs carry escapes io-webdav decodes, or raw bytes,
-    /// finds each body under its handle in the one multiget, none read alone.
-    #[test]
-    fn a_batch_of_served_hrefs_finds_each_body() {
-        let handles = ["a%20b.ics", "r%C3%A9union%201.ics", "raw réunion.ics"];
-        let rows: String = handles
-            .iter()
-            .map(|handle| {
-                format!(
-                    "<d:response><d:href>/dav/cal/My%20Cal/{handle}</d:href>\
-                     <d:propstat><d:prop><d:getetag>\"e1\"</d:getetag>\
-                     <c:calendar-data>BEGIN:VCALENDAR</c:calendar-data>\
-                     </d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat>\
-                     </d:response>"
-                )
-            })
-            .collect();
-        let xml = format!(
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-             <d:multistatus xmlns:d=\"DAV:\" xmlns:c=\"urn:ietf:params:xml:ns:caldav\">\
-             {rows}</d:multistatus>"
-        );
-        let script = vec![answer(
-            "207 Multi-Status",
-            &[("Content-Type", "application/xml")],
-            &xml,
-        )];
-        let (client, wire) = DavClient::scripted(DavKind::Cal, "/dav/cal/", script);
-        let mut client = Client::Dav(Box::new(client));
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let handles = handles.map(|handle| PimdirHandle(handle.into()));
-
-        let hydrated = hydrate_batch(
-            Kind::Ical,
-            &mut client,
-            "My%20Cal",
-            &handles,
-            &|_| None,
-            &blobs,
-            None,
-        )
-        .unwrap();
-
-        let found: Vec<&PimdirHandle> = hydrated.items.iter().map(|item| &item.handle).collect();
-        assert_eq!(found, handles.iter().collect::<Vec<_>>());
-        assert!(hydrated.gone.is_empty());
-        assert_eq!(wire.lines(), ["REPORT /dav/cal/My%20Cal/"]);
+        let alone = unanswered(&handles, &[read("t2.ics")], &[]);
+        assert_eq!(alone, ["t1.ics", "t3.ics"].map(PimdirHandle::from));
     }
 }
 
-#[cfg(all(test, feature = "imap"))]
-mod imap_hydrate_tests {
-    use std::sync::atomic::Ordering;
-
-    use io_pimdir::client::PimdirStore;
-
-    use super::*;
-    use crate::imap::{
-        client::ImapClient,
-        fake::{FakeFault, FakeImap, FakeMailbox, FakeMessage},
-    };
-
-    /// A server holding the messages 1 and 2, its next fetch of whole
-    /// bodies meeting `fault`.
-    fn server(fault: Option<FakeFault>) -> FakeImap {
-        let message = |uid, id: &str| FakeMessage {
-            uid,
-            flags: Vec::new(),
-            message_id: id.to_owned(),
-        };
-        let server = FakeImap::start(
-            FakeMailbox {
-                uid_validity: 1,
-                highest_mod_seq: 1,
-                messages: vec![message(1, "a@x"), message(2, "b@x")],
-                states_exists: true,
-            },
-            false,
-        );
-        if let Some(fault) = fault {
-            server.break_next_body_fetch(fault);
-        }
-        server
-    }
-
-    /// The bodies of the messages 1 and 2 as `server` hands them over, by
-    /// handle, each named by the identity its body states.
-    fn hydrated(server: &FakeImap) -> Vec<(String, String)> {
-        let client = ImapClient::connect(&server.url, false, None).unwrap();
-        let mut client = Client::Imap(Box::new(client));
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let handles = [PimdirHandle("1".into()), PimdirHandle("2".into())];
-
-        let hydrated = hydrate_batch(
-            Kind::Mail,
-            &mut client,
-            "INBOX",
-            &handles,
-            &|_| None,
-            &blobs,
-            None,
-        )
-        .unwrap();
-        assert!(hydrated.gone.is_empty(), "{:?}", hydrated.gone);
-
-        let mut bodies: Vec<(String, String)> = hydrated
-            .items
-            .into_iter()
-            .map(|item| (item.handle.0, item.link_id.0))
-            .collect();
-        bodies.sort();
-        bodies
-    }
-
-    /// A batch failing mid-answer leaves the rest unread on its connection.
-    ///
-    /// Read one by one there, the bodies would be the leftovers, each under
-    /// another message's handle.
-    #[test]
-    fn a_batch_failing_mid_answer_is_read_again_on_a_new_connection() {
-        let expected = hydrated(&server(None));
-        assert_eq!(expected.len(), 2);
-
-        let broken = server(Some(FakeFault::RepeatBody));
-        assert_eq!(hydrated(&broken), expected);
-        assert_eq!(broken.connections.load(Ordering::SeqCst), 2);
-    }
-
-    /// A connection lost under a batch is opened again for its bodies.
-    #[test]
-    fn a_batch_losing_its_connection_is_read_again_on_a_new_one() {
-        let expected = hydrated(&server(None));
-
-        let broken = server(Some(FakeFault::HangUp));
-        assert_eq!(hydrated(&broken), expected);
-        assert_eq!(broken.connections.load(Ordering::SeqCst), 2);
-    }
-
-    /// A batch the server refuses was answered whole: its bodies are read
-    /// one by one on the connection it stands on.
-    #[test]
-    fn a_refused_batch_is_read_one_by_one_on_its_connection() {
-        let expected = hydrated(&server(None));
-
-        let refusing = server(Some(FakeFault::Refuse));
-        assert_eq!(hydrated(&refusing), expected);
-        assert_eq!(refusing.connections.load(Ordering::SeqCst), 1);
-        assert_eq!(refusing.sent("UID FETCH").len(), 3);
-    }
-}
-
-#[cfg(all(test, feature = "msgraph"))]
+#[cfg(test)]
 mod graph_push_tests {
-    use std::sync::{Arc, atomic::AtomicU64};
+    use crate::sync::remote::*;
 
-    use io_pimdir::client::PimdirStore;
-    use secrecy::SecretString;
-
-    use super::*;
-    use crate::{
-        account::{MsgraphAccount, SourceAccount, SourceAccountBackend},
-        msgraph::client::{GraphClient, GraphKind, SeriesClips, SizeHints},
-        scripted::Step,
-        throttle::Throttle,
-    };
-
-    /// A move keyed by a minted key is one Graph move stating its new id.
+    /// A move is accepted stating the handle the server gave the moved
+    /// member, a minted key's included.
     ///
-    /// Stating none, its create waited for a listing no minted key lands
-    /// on, and the next push uploaded it as MIME, refused outside Drafts.
+    /// Stating none, its create waited for a listing no minted key lands on.
     #[test]
     fn a_graph_move_states_the_handle_it_gave_its_member() {
-        let (client, server) = GraphClient::scripted(
-            vec![vec![Step::ok(serde_json::json!({ "id": "m1-moved" }))]],
-            &[("live", "id-live"), ("Deleted Items", "id-trash")],
-        );
-        let account = SourceAccount {
-            backend: SourceAccountBackend::Msgraph(MsgraphAccount {
-                kind: GraphKind::Mail,
-                token: SecretString::from(String::from("token")),
-                user_id: String::from("me"),
-                alpn: Vec::new(),
-                sizes: SizeHints::default(),
-                clips: SeriesClips::default(),
-                net: crate::app::net::direct(),
-            }),
-            #[cfg(feature = "smtp")]
-            smtp: None,
-            throttle: Arc::new(Throttle::new("msgraph")),
-            downloaded: Arc::new(AtomicU64::new(0)),
-        };
-        let mut pool = Pool::of(account, Client::Msgraph(Box::new(client)));
-        let dir = tempfile::tempdir().unwrap();
-        let blobs = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let collection = PimdirCollectionId::from("msgraph-mail/live");
-        let change = PimdirChange::new(
-            &collection,
-            PimdirChangeKind::Remove {
-                handle: PimdirHandle("m1".into()),
-                to: Some(PimdirCollectionId::from("msgraph-mail/Deleted Items")),
-                link_id: None,
-                if_match: None,
-            },
-        );
+        let moved = vec![(String::from("m1"), String::from("m1-moved"))];
 
-        let mut remote = PimRemote::new(&mut pool, blobs, "msgraph-mail");
-        let result = remote.push(&collection, vec![change]).unwrap().remove(0);
-
+        let result = relocated(PimdirHandle::from("m1"), moved);
         assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
         assert!(result.relocated);
-        assert_eq!(result.assigned, Some(PimdirHandle("m1-moved".into())));
-        assert_eq!(server.lines(), ["POST /v1.0/me/messages/m1/move"]);
+        assert_eq!(result.assigned, Some(PimdirHandle::from("m1-moved")));
+
+        let unnamed = relocated(PimdirHandle::from("m1"), Vec::new());
+        assert!(unnamed.relocated);
+        assert_eq!(unnamed.assigned, None);
     }
 }

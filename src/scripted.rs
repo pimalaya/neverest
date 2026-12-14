@@ -2,8 +2,8 @@
 //!
 //! A scripted HTTP server answering the net module's requests: each
 //! connection answers from its own script, in order, recording what was
-//! written to it; once a script runs dry, the server's responder answers,
-//! when one is set, else the stream ends as a server closing it.
+//! written to it; once a script runs dry, the stream ends as a server
+//! closing it.
 //!
 //! A read asking a zero timeout, which the HTTP layer sends to find whether
 //! an idle connection is still open, sees only what the server did while
@@ -48,10 +48,6 @@ use io_net::{
 /// per test, to compare two builds' requests.
 const DUMP_VAR: &str = "NEVEREST_SCRIPT_DUMP";
 
-/// What answers a request once its connection's script runs dry: its
-/// request line in, the answer out.
-type Responder = Box<dyn FnMut(&str) -> Vec<u8> + Send>;
-
 /// What a connection does when a request asks for its answer.
 #[derive(Clone, Debug)]
 pub enum Step {
@@ -64,16 +60,6 @@ pub enum Step {
     Reset,
     /// Fails the read as one that waited too long.
     Timeout,
-    /// Fails the write of the request with a broken pipe.
-    Broken,
-    /// Ends the stream at the read of the answer, the connection found
-    /// open before the request.
-    ///
-    /// A server closing it between the layer's check and the request.
-    EndUnseen,
-    /// Fails the read of the answer with a reset, the connection found
-    /// open before the request.
-    ResetUnseen,
 }
 
 impl Step {
@@ -92,14 +78,6 @@ impl Step {
     /// A 200 answering `body` as JSON.
     pub fn ok(body: serde_json::Value) -> Self {
         Self::json(200, &body)
-    }
-
-    /// An error envelope of `status` and `code`, as Graph answers one.
-    pub fn error(status: u16, code: &str) -> Self {
-        Self::json(
-            status,
-            &serde_json::json!({ "error": { "code": code, "message": code } }),
-        )
     }
 }
 
@@ -143,16 +121,14 @@ struct Connection {
 }
 
 /// The server: the scripts of the connections still to open, every
-/// connection opened, and the responder.
+/// connection opened.
 ///
 /// A server made of routes ([`Server::routed`]) opens each connection on
 /// the route of its host, sharing it, so each route sees its own.
 #[derive(Clone, Default)]
 pub struct Server {
-    origins: Arc<Mutex<Vec<String>>>,
     pending: Arc<Mutex<VecDeque<Vec<Step>>>>,
     opened: Arc<Mutex<Vec<Arc<Mutex<Connection>>>>>,
-    responder: Arc<Mutex<Option<Responder>>>,
     routes: Arc<Mutex<Vec<(String, Server)>>>,
     routed: Arc<Mutex<Vec<Server>>>,
 }
@@ -210,15 +186,6 @@ impl Server {
             NetYield::Write(NetWriteParams { handle, bytes }) => {
                 let connection = self.connection(handle);
                 let mut connection = connection.lock().unwrap();
-
-                if connection.out.is_empty()
-                    && matches!(connection.script.front(), Some(Step::Broken))
-                {
-                    connection.script.pop_front();
-                    let broken = io::Error::new(ErrorKind::BrokenPipe, "broken pipe");
-                    answer.fail::<NetWrite>(NetError::failed(broken));
-                    return None;
-                }
 
                 connection.written.extend_from_slice(&bytes);
                 match connection.requests.last_mut() {
@@ -284,17 +251,9 @@ impl Server {
             .iter()
             .find(|(name, _)| *name == host)
             .map(|(_, route)| route.clone());
-        let origin = match endpoint {
-            NetEndpoint::Tcp { host, port } | NetEndpoint::Tls { host, port, .. } => {
-                format!("{host}:{port}")
-            }
-            NetEndpoint::Unix(path) => path,
-        };
-        self.origins.lock().unwrap().push(origin.clone());
 
         if !self.routes.lock().unwrap().is_empty() {
             let route = route?;
-            route.origins.lock().unwrap().push(origin);
             let script = route.pending.lock().unwrap().pop_front()?;
             let connection = route.push(script);
             let mut opened = self.opened.lock().unwrap();
@@ -353,19 +312,9 @@ impl Server {
 
         match connection.script.pop_front() {
             Some(Step::Reply(reply)) => Read::Bytes(reply),
-            Some(Step::Close | Step::Broken | Step::EndUnseen) => Read::End,
-            Some(Step::Reset | Step::ResetUnseen) => Read::Fail(reset()),
+            Some(Step::Close) | None => Read::End,
+            Some(Step::Reset) => Read::Fail(reset()),
             Some(Step::Timeout) => Read::Fail(NetError::TimedOut),
-            None => {
-                let route = self.routed.lock().unwrap().get(handle.0 as usize).cloned();
-                let owner = route.as_ref().unwrap_or(self);
-                let mut responder = owner.responder.lock().unwrap();
-                let Some(responder) = responder.as_mut() else {
-                    return Read::End;
-                };
-                let request = connection.requests.last().map(|r| line(r));
-                Read::Bytes(responder(request.as_deref().unwrap_or_default()))
-            }
         }
     }
 
@@ -384,12 +333,6 @@ impl Server {
         }
     }
 
-    /// Answers every request past the scripts by `responder`, given the
-    /// request's line.
-    pub fn respond(&self, responder: impl FnMut(&str) -> Vec<u8> + Send + 'static) {
-        *self.responder.lock().unwrap() = Some(Box::new(responder));
-    }
-
     /// How many steps are left to play, on every connection.
     pub fn left(&self) -> usize {
         let opened: usize = self
@@ -401,11 +344,6 @@ impl Server {
             .sum();
         let pending: usize = self.pending.lock().unwrap().iter().map(Vec::len).sum();
         opened + pending
-    }
-
-    /// The `host:port` each connection was opened to, in order.
-    pub fn origins(&self) -> Vec<String> {
-        self.origins.lock().unwrap().clone()
     }
 
     /// Everything written to the connection opened `index`th.
@@ -432,23 +370,6 @@ impl Server {
     /// The request lines of every connection, in order.
     pub fn lines(&self) -> Vec<String> {
         self.requests().into_iter().flatten().collect()
-    }
-
-    /// Every request of every connection, head and body, in order.
-    pub fn sent(&self) -> Vec<String> {
-        self.opened
-            .lock()
-            .unwrap()
-            .iter()
-            .flat_map(|connection| {
-                let connection = connection.lock().unwrap();
-                connection
-                    .requests
-                    .iter()
-                    .map(|request| String::from_utf8_lossy(request).into_owned())
-                    .collect::<Vec<_>>()
-            })
-            .collect()
     }
 }
 

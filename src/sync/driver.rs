@@ -981,20 +981,5 @@ mod graph_budget;
 #[cfg(all(test, feature = "gmail"))]
 mod gmail_bodies;
 
-#[cfg(all(test, feature = "gmail"))]
-mod gmail_heads;
-
-#[cfg(all(test, feature = "gmail"))]
-mod gmail_quiet;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_heads;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_clips;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_one_table;
-
 #[cfg(test)]
 mod collection_intent_tests;

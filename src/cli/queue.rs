@@ -352,6 +352,7 @@ impl fmt::Display for DrainedAction {
 
 #[cfg(test)]
 mod tests {
+    use anyhow::anyhow;
     use serde_json::json;
 
     use crate::cli::queue::*;
@@ -376,7 +377,7 @@ mod tests {
     /// error does, the causes apart from the outermost message.
     #[test]
     fn an_undrained_account_carries_its_causes_apart() {
-        let err = anyhow::anyhow!("no such table").context("Open the store");
+        let err = anyhow!("no such table").context("Open the store");
         let output = QueueOutput::failed(String::from("work"), err);
         let json = serde_json::to_value(&output).unwrap();
 

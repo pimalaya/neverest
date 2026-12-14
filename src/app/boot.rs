@@ -4,7 +4,9 @@
 //! configuration (files and environment) and running the secret commands,
 //! which may prompt on the terminal.
 
-io_free::app! {
+use io_free::app;
+
+app! {
     fs: io_fs_std;
     env: io_env_std;
     process: io_process_std;

@@ -457,8 +457,8 @@ impl OpenPair {
     ) {
         let total = common.len();
         if !run.dry_run {
-            let read = Settled::read(&self.left_store, run.work_dir)
-                .and_then(|left| Ok([left, Settled::read(&self.right_store, run.work_dir)?]));
+            let read = Settled::read(&self.left_store)
+                .and_then(|left| Ok([left, Settled::read(&self.right_store)?]));
             match read {
                 Ok(settled) => self.settled = settled,
                 Err(err) => warn!("cannot read the settled collections, pushing each: {err:#}"),
@@ -635,9 +635,8 @@ impl OpenPair {
             left.changed();
             right.changed();
         }
-        let dir = run.work_dir;
-        let mut done = left.owes_no_push(collection, &self.left, &self.left_store, dir, quiet)?
-            && right.owes_no_push(collection, &self.right, &self.right_store, dir, quiet)?;
+        let mut done = left.owes_no_push(collection, &self.left, &self.left_store, quiet)?
+            && right.owes_no_push(collection, &self.right, &self.right_store, quiet)?;
         for _ in 0..=MAX_EXTRA_PASSES {
             if done {
                 break;
@@ -747,8 +746,7 @@ impl OpenPair {
         )?;
 
         let moved = moved(&left_report) || moved(&right_report);
-        let quiet =
-            quiet(&left_report) && quiet(&right_report) && left_resolved + right_resolved == 0;
+        let quiet = pair_quiet(&left_report, &right_report, left_resolved + right_resolved);
         Ok((moved, quiet))
     }
 }

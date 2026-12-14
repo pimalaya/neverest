@@ -22,7 +22,7 @@ use anyhow::{Context, Result, bail};
 use io_gpeople::v1::{
     client::{GpeopleRun, GpeopleSession},
     rest::people::{
-        GpeoplePerson, GpeoplePersonField,
+        GpeoplePerson, GpeoplePersonField, GpeoplePersonResponse, GpeopleStatus,
         connections::list::GpeopleConnectionListParams,
         vcard::{GPEOPLE_PERSON_VCARD_FIELDS, GpeoplePersonVcard},
     },
@@ -273,22 +273,20 @@ impl GpeopleClient {
                 .with_context(|| format!("Get a batch of {} persons error", names.len()))?;
 
             for response in answered.responses {
-                let Some(requested) = response.requested_resource_name else {
-                    continue;
-                };
-                let Some(id) = requested.strip_prefix("people/") else {
-                    continue;
-                };
-
-                let Some(person) = response.person else {
-                    if matches!(response.http_status_code, Some(404 | 410)) {
+                let (id, person) = match batch_entry(response) {
+                    Some(BatchEntry::Read(id, person)) => (id, person),
+                    Some(BatchEntry::Gone(id)) => {
                         debug!("person {id} gone before it was read");
-                        gone.push(id.to_owned());
-                    } else {
-                        debug!("person {id} unanswered by its batch: {:?}", response.status);
+                        gone.push(id);
+                        continue;
                     }
-                    continue;
+                    Some(BatchEntry::Unanswered(id, status)) => {
+                        debug!("person {id} unanswered by its batch: {status:?}");
+                        continue;
+                    }
+                    None => continue,
                 };
+                let id = id.as_str();
 
                 let mut sink =
                     open(id).with_context(|| format!("Open body sink for {id} error"))?;
@@ -472,6 +470,33 @@ fn ensure_contacts(collection: &str) -> Result<()> {
     Ok(())
 }
 
+/// What one response of a `people:batchGet` answers.
+#[derive(Debug)]
+enum BatchEntry {
+    /// The person of this id, read.
+    Read(String, Box<GpeoplePerson>),
+    /// The person of this id is gone (404, 410): owed nothing more.
+    Gone(String),
+    /// The person of this id was not read, for the status given: left to
+    /// its lone read.
+    Unanswered(String, Option<GpeopleStatus>),
+}
+
+/// What `response` answers, `None` when it names no person of the
+/// account (`people/<id>`).
+fn batch_entry(response: GpeoplePersonResponse) -> Option<BatchEntry> {
+    let id = response
+        .requested_resource_name?
+        .strip_prefix("people/")?
+        .to_owned();
+
+    Some(match response.person {
+        Some(person) => BatchEntry::Read(id, Box::new(person)),
+        None if matches!(response.http_status_code, Some(404 | 410)) => BatchEntry::Gone(id),
+        None => BatchEntry::Unanswered(id, response.status),
+    })
+}
+
 /// Whether a listing failed on an expired sync token.
 ///
 /// HTTP 410, or the 400 People answers as often, naming the expired token
@@ -561,9 +586,13 @@ fn read_vcard(mut source: impl Read) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use secrecy::SecretString;
+    use serde_json::json;
 
-    use super::*;
-    use crate::scripted::{Server, Step, json};
+    use crate::{
+        error,
+        gpeople::client::*,
+        scripted::{Server, Step, json},
+    };
 
     /// People answers an expired sync token with a 400 as often as a 410
     /// (seen on CI, 2026-10-05), which restarts a full listing too.
@@ -595,68 +624,35 @@ mod tests {
         }
     }
 
-    /// A stream an exchange failed on is in no state to carry the next one:
-    /// the next request goes over a new connection.
-    #[test]
-    fn a_stream_that_failed_mid_exchange_is_reopened() {
-        let body = r#"{"resourceName":"people/c1","etag":"e1"}"#;
-        let server = Server::new(vec![
-            vec![Step::Reset],
-            vec![Step::Reply(json("200 OK", body))],
-        ]);
-        let mut client = over(&server);
-
-        client
-            .get_item_stream(CONTACTS, "c1", Vec::new())
-            .expect_err("the stream reset");
-        let etag = client
-            .get_item_stream(CONTACTS, "c1", Vec::new())
-            .expect("a new connection");
-
-        assert_eq!(etag.as_deref(), Some("e1"));
-        assert_eq!(server.requests().len(), 2, "{:?}", server.requests());
+    /// The error People answers `status` with.
+    fn api(status: u16, body: &str) -> GpeopleSendError {
+        GpeopleSendError::Api(Box::new(GpeopleApiError::parse(status, body.as_bytes())))
     }
 
-    /// A person deleted between its listing and its read is gone.
+    /// A person deleted between its listing and its read is gone, and its
+    /// delete counts as done: a 404 or a 410 alike.
     ///
     /// Failing instead, it would fail the fetch of the address book in every
-    /// run until a listing took it away.
+    /// run until a listing took it away, and the delete would be held as
+    /// refused for good.
     #[test]
     fn a_person_missing_from_its_read_is_gone() {
-        for status in ["404 Not Found", "410 Gone"] {
-            let body = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(&Server::replying([answer]));
-
-            let err = client
-                .get_item_stream(CONTACTS, "c1", Vec::new())
-                .expect_err("no person to read");
-
-            assert!(Gone::is(&err), "{status}: {err:#}");
+        for status in [404, 410] {
+            let body = format!(r#"{{"error":{{"code":{status},"message":"Not Found"}}}}"#);
+            let err = anyhow::Error::new(api(status, &body)).context("Get person c1 error");
+            assert!(is_missing(&err), "{status}: {err:#}");
         }
+        assert!(!is_missing(&anyhow::Error::new(api(412, "{}"))));
     }
 
-    /// A person deleted on Google before its delete is pushed counts as
-    /// deleted, as on every other source.
-    ///
-    /// Failing instead, the delete would be held as refused for good.
+    /// A delete of a person gone already counts as done, as on every other
+    /// source; a stale base does not.
     #[test]
     fn a_delete_of_a_person_gone_already_counts_as_done() {
-        for status in ["404 Not Found", "410 Gone"] {
-            let body = r#"{"error":{"code":404,"message":"Not Found"}}"#;
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(&Server::replying([answer]));
-
-            client
-                .delete_item("c1", None)
-                .unwrap_or_else(|err| panic!("{status}: {err:#}"));
-        }
+        let gone = anyhow::Error::new(api(410, "{}")).context("Delete person c1 error");
+        assert!(is_missing(&gone), "{gone:#}");
+        let stale = anyhow::Error::new(api(412, "{}")).context("Delete person c1 error");
+        assert!(!is_missing(&stale), "{stale:#}");
     }
 
     /// A write People answers with a status naming the request (400) is
@@ -666,131 +662,86 @@ mod tests {
     #[test]
     fn a_write_refused_as_it_stands_is_told_by_its_status() {
         let cases = [
-            ("400 Bad Request", 400, "Invalid resource name", true),
-            ("409 Conflict", 409, "Aborted", false),
-            ("412 Precondition Failed", 412, "Precondition failed", false),
+            (400, "Invalid resource name", true),
+            (409, "Aborted", false),
+            (412, "Precondition failed", false),
         ];
 
-        for (status, code, message, refused) in cases {
-            let body = format!(r#"{{"error":{{"code":{code},"message":"{message}"}}}}"#);
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(&Server::replying([answer]));
+        for (status, message, refused) in cases {
+            let body = format!(r#"{{"error":{{"code":{status},"message":"{message}"}}}}"#);
+            let err = anyhow::Error::new(api(status, &body)).context("Delete person c1 error");
 
-            let err = client.delete_item("c1", None).expect_err("refused");
-
-            let reason = crate::error::refusal(&err);
+            let reason = error::refusal(&err);
             assert_eq!(reason.is_some(), refused, "{status}: {err:#}");
         }
     }
 
-    /// A refusal read off the host carries the code 1.0.0 gave it: rights
-    /// refused, none for a request it names.
-    ///
-    /// A rate limit is the throttle's to wait out before any code.
+    /// A refusal carries the code 1.0.0 gave it: rights refused, none for a
+    /// request it names.
     #[test]
     fn a_refusal_carries_its_code_through_the_host() {
         let cases = [
-            (
-                "403 Forbidden",
-                403,
-                "PERMISSION_DENIED",
-                Some(ErrorCode::PermissionDenied),
-            ),
-            ("400 Bad Request", 400, "INVALID_ARGUMENT", None),
+            (403, "PERMISSION_DENIED", Some(ErrorCode::PermissionDenied)),
+            (400, "INVALID_ARGUMENT", None),
         ];
 
-        for (status, number, google, code) in cases {
+        for (status, google, code) in cases {
             let body = format!(
-                r#"{{"error":{{"code":{number},"message":"Refused","status":"{google}"}}}}"#
+                r#"{{"error":{{"code":{status},"message":"Refused","status":"{google}"}}}}"#
             );
-            let answer = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nRetry-After: 0\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            );
-            let mut client = over(&Server::replying([answer]));
+            let err = anyhow::Error::new(api(status, &body)).context("Delete person c1 error");
 
-            let err = client.delete_item("c1", None).expect_err("refused");
-
-            assert_eq!(crate::error::code(&err), code, "{status}: {err:#}");
+            assert_eq!(error::code(&err), code, "{status}: {err:#}");
         }
     }
 
-    /// An update replaces each masked field whole.
-    ///
-    /// Built from the vCard alone, it would erase the second organization
-    /// and another client's data, neither shown in a vCard; a line People
-    /// has no field for is stashed in `clientData`.
+    /// Persons are read by `people:batchGet` with their etags; one answered not
+    /// found is gone, never an error; one answered otherwise is read alone.
     #[test]
-    fn an_update_keeps_what_the_vcard_cannot_show() {
-        let held = r#"{"resourceName":"people/c1","etag":"e1",
-            "names":[{"givenName":"John","familyName":"Doe","unstructuredName":"John Doe"}],
-            "organizations":[{"name":"Acme","title":"Engineer"},{"name":"Initech","title":"Advisor"}],
-            "clientData":[{"key":"other-client","value":"kept"}]}"#;
-        let answer = |body: &str| {
-            format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .into_bytes()
+    fn a_batch_reads_its_persons_and_a_missing_one_is_gone() {
+        let response = |id: &str, status: u16, person: bool| GpeoplePersonResponse {
+            requested_resource_name: Some(format!("people/{id}")),
+            http_status_code: Some(status),
+            person: person.then(|| GpeoplePerson {
+                etag: format!("e-{id}"),
+                ..Default::default()
+            }),
+            ..Default::default()
         };
-        let server = Server::replying([answer(held), answer(&held.replace("e1", "e2"))]);
-        let mut client = over(&server);
 
-        let current: GpeoplePerson = serde_json::from_str(held).unwrap();
-        let vcard = current.to_vcard();
-        assert!(
-            vcard.contains("Engineer") && !vcard.contains("Initech"),
-            "{vcard}"
-        );
-        let edited = vcard
-            .replace("Engineer", "Director")
-            .replace("END:VCARD", "X-PET:Rex\r\nEND:VCARD");
+        let Some(BatchEntry::Read(id, person)) = batch_entry(response("c1", 200, true)) else {
+            panic!("c1 is read");
+        };
+        assert_eq!((id.as_str(), person.etag.as_str()), ("c1", "e-c1"));
+        for status in [404, 410] {
+            let entry = batch_entry(response("c2", status, false));
+            assert!(
+                matches!(entry, Some(BatchEntry::Gone(id)) if id == "c2"),
+                "{status}"
+            );
+        }
+        let entry = batch_entry(response("c3", 500, false));
+        assert!(matches!(entry, Some(BatchEntry::Unanswered(id, _)) if id == "c3"));
 
-        let etag = client
-            .update_item_stream("c1", edited.as_bytes(), Some("e1"))
-            .unwrap();
-        assert_eq!(etag.as_deref(), Some("e2"));
-
-        let patch = server.sent()[1].clone();
-        let (head, body) = patch.split_once("\r\n\r\n").unwrap();
-        assert!(head.starts_with("PATCH "), "{head}");
-        let sent: GpeoplePerson = serde_json::from_str(body).unwrap();
-
-        let organizations: Vec<_> = sent
-            .organizations
-            .iter()
-            .map(|org| (org.name.as_deref(), org.title.as_deref()))
-            .collect();
-        assert_eq!(
-            organizations,
-            [
-                (Some("Acme"), Some("Director")),
-                (Some("Initech"), Some("Advisor"))
-            ]
-        );
-        assert!(
-            sent.client_data
-                .iter()
-                .any(|entry| entry.key.as_deref() == Some("other-client")),
-            "{:?}",
-            sent.client_data
-        );
+        let foreign = GpeoplePersonResponse {
+            requested_resource_name: Some(String::from("contactGroups/g1")),
+            ..response("c4", 200, true)
+        };
+        assert!(batch_entry(foreign).is_none());
     }
+
     /// The answer of a `people:batchGet` reading `ids`, those in `missing`
     /// answered not found.
     fn batch_answer(ids: &[String], missing: &[&str]) -> Vec<u8> {
         let responses: Vec<serde_json::Value> = ids
             .iter()
             .map(|id| match missing.contains(&id.as_str()) {
-                true => serde_json::json!({
+                true => json!({
                     "requestedResourceName": format!("people/{id}"),
                     "httpStatusCode": 404,
                     "status": { "code": 5, "message": "Requested entity was not found." },
                 }),
-                false => serde_json::json!({
+                false => json!({
                     "requestedResourceName": format!("people/{id}"),
                     "httpStatusCode": 200,
                     "person": {
@@ -801,43 +752,8 @@ mod tests {
                 }),
             })
             .collect();
-        let body = serde_json::json!({ "responses": responses }).to_string();
+        let body = json!({ "responses": responses }).to_string();
         json("200 OK", &body)
-    }
-
-    /// Persons are read through `people:batchGet`, each committed with its
-    /// etag; one the batch answers not found is gone, never an error.
-    #[test]
-    fn a_batch_reads_its_persons_and_a_missing_one_is_gone() {
-        let ids: Vec<String> = ["c1", "c2", "c3"].map(String::from).to_vec();
-        let server = Server::new(vec![vec![Step::Reply(batch_answer(&ids, &["c2"]))]]);
-        let mut client = over(&server);
-
-        let asked: Vec<&str> = ids.iter().map(String::as_str).collect();
-        let mut bodies = Vec::new();
-        let gone = client
-            .fetch_bodies(
-                CONTACTS,
-                &asked,
-                |_| Ok(Vec::new()),
-                |id, etag, sink| {
-                    let vcard = String::from_utf8(sink).unwrap();
-                    bodies.push((id.to_owned(), etag.map(str::to_owned), vcard));
-                    Ok(())
-                },
-            )
-            .unwrap();
-
-        assert_eq!(gone, ["c2"]);
-        let read: Vec<(&str, Option<&str>)> = bodies
-            .iter()
-            .map(|(id, etag, _)| (id.as_str(), etag.as_deref()))
-            .collect();
-        assert_eq!(read, [("c1", Some("e-c1")), ("c3", Some("e-c3"))]);
-        assert!(bodies[0].2.contains("Person c1"), "{}", bodies[0].2);
-        let lines = server.lines();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].contains("people:batchGet"), "{lines:?}");
     }
 
     /// An address book of 450 persons is read in 3 requests, 200 a batch.

@@ -359,21 +359,9 @@ pub(super) fn phase2_hydrate(
         .map(|ctx| resolve_kind(&mut ctx.pool))
         .unwrap_or(Kind::Mail);
 
-    let done = AtomicUsize::new(0);
     let fetched = AtomicUsize::new(0);
-    let gate = PercentGate::default();
-    let download_event = |done| SyncEvent::DownloadProgressed {
-        source: source.to_owned(),
-        done,
-        total: total_bodies,
-    };
-    progress.emit(|| download_event(0));
-    let on_body = || {
-        let n = done.fetch_add(1, Ordering::Relaxed) + 1;
-        if gate.passes(n, total_bodies) {
-            progress.emit(|| download_event(n));
-        }
-    };
+    let download = Download::start(source, total_bodies, progress);
+    let on_body = || download.settle();
     let applying = Mutex::new(());
     let landing = Landing {
         kind,
@@ -394,6 +382,47 @@ pub(super) fn phase2_hydrate(
     })?;
 
     Ok(())
+}
+
+/// The bodies a phase downloads, counted as each settles, its progress
+/// printed once per percent.
+struct Download<'a> {
+    source: &'a str,
+    total: usize,
+    done: AtomicUsize,
+    gate: PercentGate,
+    progress: Progress<'a>,
+}
+
+impl<'a> Download<'a> {
+    /// Starts a download of `total` bodies of `source`, printing its 0%.
+    fn start(source: &'a str, total: usize, progress: Progress<'a>) -> Self {
+        let download = Self {
+            source,
+            total,
+            done: AtomicUsize::new(0),
+            gate: PercentGate::default(),
+            progress,
+        };
+        download.progress.emit(|| download.event(0));
+        download
+    }
+
+    /// Counts one more body settled, printing the percent it reaches.
+    fn settle(&self) {
+        let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.gate.passes(done, self.total) {
+            self.progress.emit(|| self.event(done));
+        }
+    }
+
+    fn event(&self, done: usize) -> SyncEvent {
+        SyncEvent::DownloadProgressed {
+            source: self.source.to_owned(),
+            done,
+            total: self.total,
+        }
+    }
 }
 
 /// Chunks each collection's bodies into batches, queued in `order`.
@@ -637,4 +666,171 @@ pub(super) fn hydrate_full_collection(
         raised += total;
     }
     Ok(raised)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use io_pimdir::{hash::hash, object::PimdirObject, summary::mail::PimdirMailSummary};
+
+    use crate::sync::driver::hydrate::*;
+
+    const INBOX: &str = "gmail/INBOX";
+    const WORK: &str = "gmail/Work";
+
+    /// A message listed under `collection`, its body owed, or held as
+    /// `object` when given.
+    fn placed(collection: &str, handle: &str, object: Option<PimdirHash>) -> PimdirWriteOp {
+        let level = match object {
+            Some(_) => PimdirLevel::Full,
+            None => PimdirLevel::Meta,
+        };
+        PimdirWriteOp::UpsertPlacement(PimdirPlacement {
+            collection: PimdirCollectionId(collection.into()),
+            handle: PimdirHandle(handle.into()),
+            link_id: Some(PimdirLinkId(format!("{handle}@example.org"))),
+            object: object.clone(),
+            level,
+            summary: Some(PimdirSummary::Mail(PimdirMailSummary {
+                size: Some(40),
+                ..Default::default()
+            })),
+            sort_key: PimdirSortKey::default(),
+            flags: PimdirFlags::default(),
+            status: PimdirStatus::Clean,
+            conflict_revision: None,
+            conflict_object: None,
+            base: Some(PimdirBase {
+                flags: PimdirFlags::default(),
+                revision: None,
+                object,
+            }),
+            origin: None,
+            server_object_id: None,
+        })
+    }
+
+    /// The store of a Gmail account syncing `INBOX` and `Work`.
+    fn store_holding(dir: &Path) -> PimdirSourceStore {
+        let store = open_store(dir, "gmail", "gmail").unwrap();
+        for collection in [INBOX, WORK] {
+            store
+                .ensure_collection(collection, "message/rfc822")
+                .unwrap();
+        }
+        store
+    }
+
+    fn handles(ids: &[&str]) -> Vec<PimdirHandle> {
+        ids.iter().map(|id| PimdirHandle::from(*id)).collect()
+    }
+
+    /// A message under two labels is planned and downloaded once, landing
+    /// under both.
+    ///
+    /// One gone since it was listed is owed nothing more for the run.
+    #[test]
+    fn a_message_under_two_labels_downloads_once_and_one_gone_is_owed_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_holding(dir.path());
+        store
+            .write(vec![
+                placed(INBOX, "m1", None),
+                placed(INBOX, "m2", None),
+                placed(WORK, "m1", None),
+                placed(WORK, "m3", None),
+            ])
+            .unwrap();
+        let collections = vec![INBOX.to_string(), WORK.to_string()];
+        let gone = GoneBodies::default();
+
+        let plans = hydrate_plans(&store, "gmail", &collections, None, &gone).unwrap();
+        let batches = hydrate_batches(plans, DownloadOrder::Newest, 0, true);
+        let planned: Vec<&str> = batches
+            .iter()
+            .flat_map(|batch| batch.bodies.iter().map(|(handle, _)| handle.as_str()))
+            .collect();
+        assert_eq!(planned.len(), 3, "m1 once: {planned:?}");
+
+        let placed = Placed::read(&store, &collections, &handles(&["m1", "m2"])).unwrap();
+        let owed: Vec<(&str, usize)> = placed
+            .owed
+            .iter()
+            .map(|(place, handles)| (place.as_str(), handles.len()))
+            .collect();
+        assert_eq!(owed, [(INBOX, 2), (WORK, 1)], "m1 lands under both");
+        assert_eq!(placed.to_fetch(&handles(&["m1", "m2"])).len(), 2);
+
+        gone.record(WORK, &handles(&["m3"]));
+        let plans = hydrate_plans(&store, "gmail", &collections, None, &gone).unwrap();
+        let work: Vec<&str> = plans[1].1.iter().map(|t| t.handle.as_str()).collect();
+        assert_eq!(work, ["m1"], "m3 is asked no more");
+    }
+
+    /// Under `--json`, the download prints its start, then its progress.
+    ///
+    /// A caller sees the total before the first body. Text mode prints the
+    /// same counts, as plain lines.
+    #[test]
+    fn a_download_prints_its_progress_as_events() {
+        let seen = Mutex::new(Vec::new());
+        let sink = |event| seen.lock().unwrap().push(event);
+        let download = Download::start("gmail", 2, Progress::events(&sink));
+        download.settle();
+        download.settle();
+
+        let progressed = |done| SyncEvent::DownloadProgressed {
+            source: "gmail".into(),
+            done,
+            total: 2,
+        };
+        let seen = seen.into_inner().unwrap();
+        assert_eq!(seen, [progressed(0), progressed(1), progressed(2)]);
+
+        let text: String = seen
+            .iter()
+            .filter(|event| event.is_coarse())
+            .map(SyncEvent::to_string)
+            .collect();
+        assert_eq!(
+            text,
+            "Downloading gmail 0% (0/2)\nDownloading gmail 50% (1/2)\nDownloading gmail 100% (2/2)\n"
+        );
+    }
+
+    /// A message a label holds a body for, listed under another label
+    /// later, takes that body with no download.
+    #[test]
+    fn a_body_held_under_one_label_serves_another_without_a_download() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store_holding(dir.path());
+        let body = b"Message-ID: <m1@example.org>\r\n\r\nBody of m1\r\n";
+        let hash = hash(body);
+        store
+            .write(vec![
+                PimdirWriteOp::StoreObject {
+                    object: PimdirObject {
+                        hash: hash.clone(),
+                        size: body.len(),
+                    },
+                    body: Some(body.to_vec()),
+                },
+                placed(INBOX, "m1", Some(hash.clone())),
+                placed(WORK, "m1", None),
+            ])
+            .unwrap();
+        let collections = vec![INBOX.to_string(), WORK.to_string()];
+
+        let placed = Placed::read(&store, &collections, &handles(&["m1"])).unwrap();
+
+        assert!(placed.to_fetch(&handles(&["m1"])).is_empty(), "no download");
+        assert_eq!(placed.stored, [(PimdirHandle::from("m1"), hash)]);
+        let owed: Vec<&str> = placed
+            .owed
+            .iter()
+            .map(|(place, _)| place.as_str())
+            .collect();
+        assert_eq!(owed, [WORK]);
+    }
 }

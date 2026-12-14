@@ -80,7 +80,7 @@ io-webdav = { version = "0.14.0", default-features = false, optional = true }
 jiff = { version = "1", default-features = false, features = ["std"], optional = true }
 log = "0.4"
 pimalaya-cli = { version = "0.8.1", default-features = false, features = ["terminal", "signal"] }
-pimalaya-config = { version = "0.6.0", default-features = false, features = ["net", "toml"] }
+pimalaya-config = { version = "0.6.0", default-features = false, features = ["net-std", "toml"] }
 rusqlite = { version = "0.43", default-features = false }
 schemars = "1"
 secrecy = { version = "0.10", features = ["serde"] }

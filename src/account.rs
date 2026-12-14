@@ -40,7 +40,7 @@ use io_sasl::mechanism::Sasl;
 use log::debug;
 use pimalaya_cli::error::CodedError;
 use pimalaya_config::{
-    net::{ProxyConfig, TlsConfig, profile_view},
+    net::{ProxyConfig, TlsConfig, view::profile_view},
     secret::{Secret, SecretResolver},
 };
 use secrecy::SecretString;

@@ -24,8 +24,6 @@
 
 mod common;
 
-use io_free_hosts::net::proxy::NetProxy;
-
 #[cfg(feature = "gcal")]
 use io_gcal::v3::{
     client::{GcalRun, GcalSession},
@@ -42,6 +40,7 @@ use io_gpeople::v1::{
     rest::people::{GpeoplePersonField, GpeopleReadSourceType},
     send::GpeopleSendError,
 };
+use io_net_std::proxy::NetProxy;
 
 use crate::common::*;
 

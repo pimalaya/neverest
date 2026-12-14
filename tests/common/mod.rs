@@ -33,8 +33,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use io_free::net::connect::NetProfile;
-use io_free_hosts::net::{
+use io_net::connect::NetProfile;
+use io_net_std::{
     proxy::NetProxy,
     view::{NetProfileView, NetView},
 };
@@ -90,9 +90,9 @@ const THROTTLED_RUNS: u32 = 3;
 const THROTTLED_WAIT: Duration = Duration::from_secs(150);
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    time: io_free_hosts::time::std;
+    net: io_net_std;
+    env: io_env_std;
+    time: io_time_std;
 }
 
 /// The configuration a catalogue is built from: its view, shared with the

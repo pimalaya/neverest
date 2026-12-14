@@ -17,9 +17,9 @@
 
 use std::time::Duration;
 
-use io_free::net::NetError;
 use io_http::coroutine::HttpSendError;
 use io_msgraph::v1::send::MsgraphSendError;
+use io_net::NetError;
 
 use crate::app::net::Exchange;
 

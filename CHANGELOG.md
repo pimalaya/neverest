@@ -14,7 +14,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Changed the HTTP backends to check a reused connection before writing on it, so a request never goes out on a connection the server closed while it idled.
 - Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, an unconfirmed send's row keeping the library's message after its `unconfirmed: ` prefix (`SMTP DATA body sent, reply failed: ...`). Codes and exit statuses are unchanged.
 - Changed each IMAP and SMTP connection authenticating with `scram-sha-256` to draw its own client nonce.
-- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable io-free-hosts' alone, the io-* crates declaring no TLS feature any more.
+- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more.
 - Changed a CardDAV or CalDAV `auth.basic.username` holding a colon, which Basic authentication cannot carry, to fail the source's resolution instead of sending a header the server splits elsewhere.
 
 ### Fixed

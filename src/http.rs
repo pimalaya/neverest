@@ -15,19 +15,16 @@
 
 use std::{io, sync::Arc, time::Duration};
 
-use io_free::{
-    buffer::ReadBuffers,
-    net::{
-        NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
-    run::Run,
-};
-use io_free_hosts::net::view::NetView;
+use io_free::{buffer::ReadBuffers, run::Run};
 use io_http::{
     client::HttpRun, coroutine::HttpSendError, layer::HttpLayer,
     rfc9112::read_headers::HTTP_DEFAULT_MAX_HEADERS_LEN,
 };
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
+};
+use io_net_std::view::NetView;
 use url::{Host as UrlHost, Url};
 
 use crate::app::{
@@ -154,7 +151,7 @@ impl<S: HttpSession> HttpHost<S> {
         let handle = self
             .app
             .run(|io| io.connect(endpoint, NetProfile::default()))?;
-        self.app.close(handle)
+        self.app.run(|io| io.close(handle))
     }
 }
 
@@ -226,14 +223,14 @@ mod tests {
         time::Duration,
     };
 
-    use io_free::net::NetError;
-    use io_free_hosts::net::{proxy::NetProxy, view::NetProfileView};
     use io_http::{
         client::HttpRun,
         coroutine::HttpSendError,
         layer::HttpLayer,
         rfc9110::{request::HttpRequest, response::HttpResponse, status::HttpStatusCode},
     };
+    use io_net::NetError;
+    use io_net_std::{proxy::NetProxy, view::NetProfileView};
     use url::Url;
 
     use crate::{

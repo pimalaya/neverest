@@ -33,15 +33,15 @@ use std::{
 };
 
 use io_free::{
-    buffer::HostBuffers,
-    net::{
-        Handle, NetClose, NetError, NetIo, NetRead, NetReadParams, NetWrite, NetWriteParams,
-        NetYield,
-        connect::{NetConnect, NetEndpoint},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers},
     pump::Answer,
     vocab::Yields,
+};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetIo, NetRead, NetReadParams, NetWrite, NetWriteParams,
+    NetYield,
+    connect::{NetConnect, NetEndpoint},
+    tls::NetTlsUpgrade,
 };
 
 /// The directory each test's requests are written to when set, one file
@@ -204,8 +204,7 @@ impl Server {
                 }
             },
             NetYield::TlsUpgrade(_) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
-            NetYield::Close(handle) => {
-                answer.buffers().remove(handle);
+            NetYield::Close(_) => {
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Write(NetWriteParams { handle, bytes }) => {

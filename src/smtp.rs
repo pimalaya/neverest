@@ -11,7 +11,7 @@
 use std::{borrow::Cow, fmt, sync::Arc};
 
 use io_free::buffer::ReadBuffers;
-use io_free_hosts::net::view::NetView;
+use io_net_std::view::NetView;
 use io_sasl::mechanism::Sasl;
 use io_smtp::{
     client::{SmtpRun, SmtpSession, error::SmtpClientError},
@@ -78,7 +78,7 @@ mod tests {
         time::Duration,
     };
 
-    use io_free_hosts::net::{proxy::NetProxy, view::NetProfileView};
+    use io_net_std::{proxy::NetProxy, view::NetProfileView};
     use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
     use io_smtp::{
         client::{SmtpRun, error::SmtpClientError},

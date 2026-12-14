@@ -943,9 +943,9 @@ mod dispositions {
     #[cfg(feature = "gmail")]
     #[test]
     fn a_gmail_send_lost_before_its_connection_was_not_taken() {
-        use io_free::net::NetError;
         use io_gmail::v1::send::GmailApiError;
         use io_http::coroutine::HttpSendError;
+        use io_net::NetError;
 
         let send = |err| GmailSendError::Send(err);
         let api = GmailApiError {

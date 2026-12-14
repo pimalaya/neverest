@@ -27,7 +27,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use io_free_hosts::net::proxy::NetProxy;
 use io_msgraph::v1::{
     client::{MsgraphRun, MsgraphSession},
     field::MsgraphField,
@@ -38,6 +37,7 @@ use io_msgraph::v1::{
         messages::{MsgraphMessage, list::MsgraphMessageListParams},
     },
 };
+use io_net_std::proxy::NetProxy;
 use io_pimdir::{
     capability::{MAIL_MESSAGE_ADD, PimdirRefusal},
     client::PimdirError,

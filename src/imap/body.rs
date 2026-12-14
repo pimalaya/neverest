@@ -9,8 +9,8 @@
 
 use std::io::{self, Read, Write};
 
-use io_free::net::NetError;
 use io_imap::body::{ImapMessageBodies, ImapMessageBody, ImapMessageBodySink};
+use io_net::NetError;
 
 /// The storage lent to the command running, and its first failure.
 #[derive(Default)]

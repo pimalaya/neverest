@@ -47,7 +47,6 @@ use base64::{
 };
 use chrono::{DateTime, FixedOffset, SecondsFormat};
 use io_free::run::Run;
-use io_free_hosts::net::view::NetView;
 use io_msgraph::v1::{
     client::{MsgraphRun, MsgraphSession},
     page::{MsgraphPage, msgraph_page_get},
@@ -67,6 +66,7 @@ use io_msgraph::v1::{
         msgraph_send, user_path,
     },
 };
+use io_net_std::view::NetView;
 use io_pimdir::{
     remote::PimdirEnumerate,
     summary::{
@@ -1744,9 +1744,9 @@ fn decode_checkpoint(bytes: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::NetError;
     use io_http::coroutine::HttpSendError;
     use io_msgraph::v1::send::MsgraphSendError;
+    use io_net::NetError;
     use io_pimdir::{collection::PimdirScope, summary::PimdirSummary};
 
     use super::*;

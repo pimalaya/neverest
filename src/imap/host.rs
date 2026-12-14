@@ -22,8 +22,11 @@ use std::{
 };
 
 use anyhow::Result;
-use io_free::{app::Module as _, buffer::ReadBuffers, net::Handle};
-use io_free_hosts::{env::std::EnvHostStd, net::view::NetView, random::RandomHost};
+use io_env_std::EnvHostStd;
+use io_free::{
+    app::Module as _,
+    buffer::{Handle, ReadBuffers},
+};
 use io_imap::{
     body::ImapMessageBodies,
     client::{ImapBodyRun, ImapRun, ImapSession, error::ImapClientError},
@@ -36,6 +39,8 @@ use io_imap::{
     session::{ImapSessionOpenOptions, ImapSessionTransport},
     types::{mailbox::Mailbox, response::Capability, sequence::SequenceSet},
 };
+use io_net_std::view::NetView;
+use io_random_std::RandomHost;
 use io_sasl::mechanism::Sasl;
 use url::Url;
 
@@ -53,8 +58,8 @@ const READ_BUFFER_LIMIT: usize = 2 * IMAP_MAX_MESSAGE_LEN;
 
 io_free::app! {
     net: crate::app::net;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    env: io_env_std;
+    random: io_random_std;
     body: crate::imap::body;
 }
 
@@ -225,14 +230,14 @@ mod tests {
         time::Duration,
     };
 
-    use io_free::net::NetError;
-    use io_free_hosts::net::{proxy::NetProxy, view::NetProfileView};
     use io_imap::{
         client::{ImapRun, error::ImapClientError},
         rfc3501::append::ImapMessageAppendOptions,
         session::{ImapSessionOpenError, ImapSessionOpenOptions},
         types::mailbox::Mailbox,
     };
+    use io_net::NetError;
+    use io_net_std::{proxy::NetProxy, view::NetProfileView};
     use io_sasl::{mechanism::Sasl, rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
     use secrecy::SecretString;
     use url::Url;

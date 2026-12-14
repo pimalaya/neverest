@@ -32,9 +32,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use io_free::run::Run;
-use io_free_hosts::net::view::NetView;
 #[cfg(feature = "imap")]
 use io_imap::types::core::{IString, NString};
+use io_net_std::view::NetView;
 #[cfg(any(feature = "imap", feature = "smtp"))]
 use io_sasl::mechanism::Sasl;
 use log::debug;
@@ -655,8 +655,8 @@ impl SmtpAccount {
 mod tests {
     use std::{env::temp_dir, fs, process};
 
-    use io_free::net::connect::NetProfile;
-    use io_free_hosts::net::proxy::NetProxy;
+    use io_net::connect::NetProfile;
+    use io_net_std::proxy::NetProxy;
 
     use super::{Account, SourceAccountBackend};
     use crate::config::AccountConfig;

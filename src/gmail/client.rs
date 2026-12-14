@@ -1950,9 +1950,9 @@ pub(crate) mod scripted {
 
 #[cfg(test)]
 mod tests {
-    use io_free::net::NetError;
     use io_gmail::v1::send::{GmailApiError, GmailSendError};
     use io_http::coroutine::HttpSendError;
+    use io_net::NetError;
     use io_pimdir::summary::PimdirSummary;
     use secrecy::SecretString;
 

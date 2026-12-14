@@ -1,6 +1,6 @@
 //! # Net module
 //!
-//! [`NetModule`], the net module of neverest's catalogue: io-free-hosts'
+//! [`NetModule`], the net module of neverest's catalogue: io-net-std's
 //! blocking net module, which decides each connection's proxy and TLS from
 //! the endpoint's [`NetView`], recording what each exchange did on the
 //! network ([`Exchange`]). The tests swap its host for a scripted network.
@@ -26,21 +26,20 @@
 
 use std::{collections::BTreeMap, future::Future, sync::Arc, time::Duration};
 
+use io_env::EnvGet;
 use io_free::{
     app::{self, Serve},
     buffer::HostBuffers,
-    env::EnvGet,
     io::Io,
-    net::{
-        Net, NetIo, NetOpenIo, NetRead, NetYield, connect::NetProfile, datagram::DatagramIo,
-        tls::NetTlsAccept,
-    },
     pump::Answer,
-    slot,
     vocab::{Vocab, Yields},
 };
-use io_free_hosts::net::{
-    std::NetHostStd,
+use io_net::{
+    Net, NetAnswer, NetIo, NetOpenIo, NetRead, NetSlot, NetYield, connect::NetProfile,
+    datagram::DatagramIo, tls::NetTlsAccept,
+};
+use io_net_std::{
+    NetHostStd,
     view::{NetProfileView, NetView},
 };
 
@@ -85,7 +84,7 @@ impl app::Module<'_> for NetModule {
     }
 }
 
-/// Serves io-free's network group through the host, recording each request
+/// Serves io-net's network group through the host, recording each request
 /// in [`Exchange`].
 ///
 /// A TLS upgrade starts the record of the request anew, so that a proxy's
@@ -173,11 +172,11 @@ where
 pub type Module<'a> = NetModule;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;
 
 /// What answers the network requests of a [`NetModule`].
 pub enum NetHost {
-    /// io-free-hosts' blocking net module, over real sockets.
+    /// io-net-std's blocking net module, over real sockets.
     Std(NetHostStd),
     /// A scripted server, for the tests.
     #[cfg(test)]
@@ -276,7 +275,7 @@ pub fn timed(profile: NetProfileView, read_timeout: Duration, timeout: Duration)
     allow(dead_code)
 )]
 pub fn direct() -> Arc<NetView> {
-    use io_free_hosts::net::proxy::NetProxy;
+    use io_net_std::proxy::NetProxy;
 
     let profile = NetProfileView {
         proxy: NetProxy::None,
@@ -327,9 +326,8 @@ impl Streams {
     {
         use std::io;
 
-        use io_free::net::{
-            Handle, NetClose, NetError, NetWrite, connect::NetConnect, tls::NetTlsUpgrade,
-        };
+        use io_free::buffer::Handle;
+        use io_net::{NetClose, NetError, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
 
         match ask {
             NetYield::Connect(_) => match (self.open)() {
@@ -346,7 +344,6 @@ impl Streams {
             NetYield::TlsUpgrade(_) => answer.reply(<V as Yields<NetTlsUpgrade>>::reply(Ok(()))),
             NetYield::Close(handle) => {
                 self.opened[handle.0 as usize] = None;
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             NetYield::Write(params) => {

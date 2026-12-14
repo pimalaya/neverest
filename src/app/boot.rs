@@ -5,9 +5,9 @@
 //! which may prompt on the terminal.
 
 io_free::app! {
-    fs: io_free_hosts::fs::std;
-    env: io_free_hosts::env::std;
-    process: io_free_hosts::process::std;
+    fs: io_fs_std;
+    env: io_env_std;
+    process: io_process_std;
 }
 
 impl App<'static> {

@@ -89,8 +89,9 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use io_free::{fs::path::FsPath, run::Run};
-use io_free_hosts::fs::std::fs_path_from_std;
+use io_free::run::Run;
+use io_fs::path::FsPath;
+use io_fs_std::fs_path_from_std;
 use io_pimdir::collection::PimdirScope;
 use pimalaya_cli::error::CodedError;
 use pimalaya_config::{

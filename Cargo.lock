@@ -844,7 +844,7 @@ dependencies = [
 [[package]]
 name = "io-gmail"
 version = "0.10.0"
-source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#4815cfd1a6040e0c15906aaa9bcee8c9362525ea"
+source = "git+https://github.com/pimalaya/io-gmail?branch=coroutine-v2#e8e23baf12c7476d5a90e0d7cf4786b287afe88f"
 dependencies = [
  "base64-codec",
  "io-free",
@@ -965,7 +965,7 @@ dependencies = [
 [[package]]
 name = "io-oauth"
 version = "0.8.0"
-source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#4e4a6860825ffc1d16b6600c1034f00a1f397b29"
+source = "git+https://github.com/pimalaya/io-oauth?branch=coroutine-v2#f06d12e5ad5b102d319e8b336d09a9a554fbcdc7"
 dependencies = [
  "base64-codec",
  "getrandom 0.4.3",
@@ -1108,7 +1108,7 @@ dependencies = [
 [[package]]
 name = "io-webdav"
 version = "0.14.0"
-source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#a9c6352e604a52a20a9d4d8104a9402ea4e9f252"
+source = "git+https://github.com/pimalaya/io-webdav?branch=coroutine-v2#0a3f0d037f08da8423567d7887e1701bb044be36"
 dependencies = [
  "io-free",
  "io-http",

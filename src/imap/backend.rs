@@ -45,7 +45,9 @@ use io_pimdir::{
 use log::{debug, warn};
 
 use crate::{
-    client::{EnumEntry, Enumeration, Gone, Held, Listed, Renamed},
+    client::{
+        EnumEntry, Enumeration, Gone, Held, Listed, OutOfScopeCountability, Renamed,
+    },
     collection::Collection,
     error::ErrorCode,
     flag::{Flag, FlagOp, IanaFlag},
@@ -374,6 +376,11 @@ impl ImapClient {
             checkpoint: (first && !band).then(|| encode_checkpoint(uid_validity, highest_mod_seq)),
             bytes,
             narrowed,
+            out_of_scope_countability: if narrowed {
+                OutOfScopeCountability::NotCountable
+            } else {
+                OutOfScopeCountability::Countable
+            },
             enumerated,
             truncated: false,
             errored: Vec::new(),
@@ -1986,6 +1993,15 @@ mod tests {
             };
 
             assert_eq!(page.narrowed, narrowed, "{case}");
+            assert_eq!(
+                page.out_of_scope_countability,
+                if narrowed {
+                    OutOfScopeCountability::NotCountable
+                } else {
+                    OutOfScopeCountability::Countable
+                },
+                "{case}"
+            );
             let enumerated: Option<Vec<String>> =
                 enumerated.map(|uids| uids.into_iter().map(String::from).collect());
             assert_eq!(page.enumerated, enumerated, "{case}");

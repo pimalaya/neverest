@@ -46,8 +46,22 @@ use crate::{
     sync::invitation::Refusal,
 };
 
-/// One page of a backend-neutral enumeration (pimdir SYNC §4).
+/// Whether a listing can count members excluded by Neverest's local `Date` check.
 ///
+/// A provider-side filter on `Date` may already have hidden members before the
+/// connector returns its page. In that case the number excluded locally is
+/// necessarily incomplete and must be reported as not countable.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OutOfScopeCountability {
+    /// The connector's listing is broad enough to count locally excluded items.
+    #[default]
+    Countable,
+    /// The provider filtered by `Date` before returning the listing.
+    NotCountable,
+}
+
+/// One page of a backend-neutral enumeration (pimdir SYNC §4).
+
 /// `complete` tells a round's page (absence across its pages means removed
 /// in scope) from a delta's (`vanished` names the removals). Every entry
 /// carries what names it, unless the store holds it or its body names it.
@@ -75,6 +89,11 @@ pub struct Enumeration {
     /// and misdated members, so the round finds absent only what its
     /// enumeration lacks (pimdir SYNC §4, §5).
     pub narrowed: bool,
+    /// Whether members dropped by the local `Date` check can be counted exactly.
+    ///
+    /// Gmail's `after:` and Graph/IMAP arrival heads are countable; IMAP
+    /// `SENTSINCE` and Graph `sentDateTime` band rounds are not.
+    pub out_of_scope_countability: OutOfScopeCountability,
     /// Every handle the collection holds, read unnarrowed, on the last page
     /// of a narrowed round, a band's included.
     ///

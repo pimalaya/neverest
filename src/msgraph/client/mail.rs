@@ -59,7 +59,7 @@ use super::{
     message_meta, message_size,
 };
 use crate::{
-    client::{EnumEntry, Enumeration, Held, Listed, floor_of},
+    client::{EnumEntry, Enumeration, Held, Listed, OutOfScopeCountability, floor_of},
     flag::{Flag, IanaFlag},
 };
 
@@ -441,6 +441,11 @@ fn band_page(
         listing.enumerated = Some(folder_ids(wire, mailbox, &mut listing.bytes)?);
     }
     listing.narrowed = true;
+    listing.out_of_scope_countability = if band_filter(scope).is_some() {
+        OutOfScopeCountability::NotCountable
+    } else {
+        OutOfScopeCountability::Countable
+    };
 
     Ok(Listed::Page(listing.page(
         true,
@@ -872,6 +877,7 @@ struct Listing {
     bytes: u64,
     narrowed: bool,
     enumerated: Option<Vec<String>>,
+    out_of_scope_countability: OutOfScopeCountability,
 }
 
 impl Listing {
@@ -944,6 +950,7 @@ impl Listing {
             checkpoint,
             bytes: self.bytes,
             narrowed: self.narrowed,
+            out_of_scope_countability: self.out_of_scope_countability,
             enumerated: self.enumerated,
             truncated: false,
             errored: Vec::new(),
@@ -2562,6 +2569,51 @@ mod tests {
         assert!(
             std::mem::size_of::<MsgraphMessage>()
                 > 8 * std::mem::size_of::<(String, (usize, Seen))>()
+        );
+    }
+
+    #[test]
+    fn a_band_round_is_not_countable_but_its_arrival_head_is() {
+        let handles = HashSet::new();
+        let held = || Held {
+            handles: &handles,
+            checkpoint: None,
+            coverage: None,
+        };
+
+        let mut wire = folder();
+        let mut folder = Folder::default();
+        let band = PimdirEnumerate {
+            listing: PimdirListing::Round {
+                cursor: None,
+                band: true,
+            },
+            scope: PimdirScope::since("2026-06-01T00:00:00Z"),
+        };
+        let Listed::Page(page) =
+            enumerate(&mut wire, &mut folder, "INBOX", &band, held()).unwrap()
+        else {
+            panic!("a band round returns a page");
+        };
+        assert_eq!(
+            page.out_of_scope_countability,
+            OutOfScopeCountability::NotCountable
+        );
+
+        let mut wire = folder();
+        let mut folder = Folder::default();
+        let head = PimdirEnumerate {
+            listing: band_head("2026-10-13T10:00:00Z"),
+            scope: PimdirScope::since("2026-10-01T00:00:00Z"),
+        };
+        let Listed::Page(page) =
+            enumerate(&mut wire, &mut folder, "INBOX", &head, held()).unwrap()
+        else {
+            panic!("a band head returns a page");
+        };
+        assert_eq!(
+            page.out_of_scope_countability,
+            OutOfScopeCountability::Countable
         );
     }
 }

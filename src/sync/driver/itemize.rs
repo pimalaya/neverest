@@ -440,6 +440,9 @@ pub(super) struct Noted {
     /// The members a capped round did not list, and so kept (pimdir SYNC
     /// §5): the most one pass counted.
     unlisted: BTreeMap<String, usize>,
+    /// Members the local `Date` check dropped; `None` means the provider
+    /// filtered by `Date` before the connector could count them.
+    out_of_scope: BTreeMap<String, Option<usize>>,
     /// The bodies a batch downloaded and could not land in the store.
     pub(super) failures: Vec<SyncError>,
     /// The collections whose listing the server cut short, by wire name.
@@ -458,6 +461,28 @@ impl Noted {
     pub(super) fn park(&mut self, collection: &str, parked: PimdirParked, rebuild: bool) {
         self.parked
             .insert(collection.to_string(), (parked, rebuild));
+    }
+
+    /// Notes a pass's count of members the local `Date` check excluded.
+    ///
+    /// Convergence passes may list the same members again, so the greatest
+    /// count from any pass is kept rather than summing repeated observations.
+    /// An uncountable provider-side filter makes the run's count uncountable.
+    pub(super) fn note_out_of_scope(
+        &mut self,
+        noted: BTreeMap<String, Option<usize>>,
+    ) {
+        for (collection, count) in noted {
+            let current = self.out_of_scope.entry(collection).or_insert(Some(0));
+            match count {
+                Some(count) => {
+                    if let Some(current) = current {
+                        *current = (*current).max(count);
+                    }
+                }
+                None => *current = None,
+            }
+        }
     }
 
     /// Notes what one sync of `collection` reported.
@@ -544,6 +569,7 @@ pub(super) fn itemize_noted(ctx: &mut SourceCtx, report: &mut SyncOutput) {
         waiting,
         disagreed,
         unlisted,
+        out_of_scope,
         refusals,
         failures,
         truncated,
@@ -660,6 +686,13 @@ pub(super) fn itemize_noted(ctx: &mut SourceCtx, report: &mut SyncOutput) {
     }
     for (collection, count) in unlisted {
         report.unlisted.push(UnlistedMembers {
+            side: ctx.name.clone(),
+            collection: display(&collection),
+            count,
+        });
+    }
+    for (collection, count) in out_of_scope {
+        report.out_of_scope.push(OutOfScopeMembers {
             side: ctx.name.clone(),
             collection: display(&collection),
             count,
@@ -977,4 +1010,23 @@ pub(super) fn content_key(link: &str) -> u64 {
         acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
     }
     acc
+}
+
+
+#[cfg(test)]
+mod out_of_scope_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_scope_counts_keep_the_maximum_and_unknown_wins() {
+        let mut noted = Noted::default();
+        noted.note_out_of_scope(BTreeMap::from([(String::from("INBOX"), Some(3))]));
+        noted.note_out_of_scope(BTreeMap::from([(String::from("INBOX"), Some(5))]));
+        assert_eq!(noted.out_of_scope.get("INBOX"), Some(&Some(5)));
+
+        noted.note_out_of_scope(BTreeMap::from([(String::from("INBOX"), None)]));
+        assert_eq!(noted.out_of_scope.get("INBOX"), Some(&None));
+        noted.note_out_of_scope(BTreeMap::from([(String::from("INBOX"), Some(9))]));
+        assert_eq!(noted.out_of_scope.get("INBOX"), Some(&None));
+    }
 }

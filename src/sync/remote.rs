@@ -49,7 +49,10 @@ use log::{debug, warn};
 #[cfg(any(feature = "carddav", feature = "caldav"))]
 use crate::dav::client::is_duplicate_uid;
 use crate::{
-    client::{Client, EnumEntry, Gone, Held, Listed, Pool, StoredSize, WrittenItem},
+    client::{
+        Client, EnumEntry, Gone, Held, Listed, OutOfScopeCountability, Pool, StoredSize,
+        WrittenItem,
+    },
     error::{Failure, chain, refusal},
     flag::Flag,
     kind::{Kind, LinkId},
@@ -123,6 +126,9 @@ pub struct PimRemote<'a> {
     /// The members each collection's listing named with an error, with their
     /// status.
     errored: BTreeMap<String, Vec<(String, Option<u16>)>>,
+    /// Members the local `Date` check dropped, by collection. `None` means
+    /// the provider filtered by `Date` before the connector could count them.
+    out_of_scope: BTreeMap<String, Option<usize>>,
 }
 
 /// What the store binds of a collection for one source.
@@ -198,12 +204,24 @@ impl BoundMeta {
 /// Drops the members of a page whose `Date` lies outside `scope` (pimdir
 /// SYNC §5), a member with no usable date being in every scope.
 ///
-/// A connector narrows by the provider's reception date to a superset at
-/// most, so the `Date` decides.
-pub(crate) fn keep_in_scope(items: &mut Vec<PimdirRemoteItem>, scope: &PimdirScope) {
+/// A connector may narrow its listing with a provider-side date filter. The
+/// local `Date` check remains authoritative for returned items; whether a
+/// complete count can be reported is carried separately by the enumeration.
+pub(crate) fn keep_in_scope(
+    items: &mut Vec<PimdirRemoteItem>,
+    scope: &PimdirScope,
+) -> Vec<String> {
+    let mut dropped = Vec::new();
     if !scope.is_unbounded() {
-        items.retain(|item| scope.contains(listed_date(&item.meta)));
+        items.retain(|item| {
+            let in_scope = scope.contains(listed_date(&item.meta));
+            if !in_scope {
+                dropped.push(item.handle.0.clone());
+            }
+            in_scope
+        });
     }
+    dropped
 }
 
 /// The seam's page of a backend's listing: a page of a round when
@@ -361,6 +379,7 @@ impl<'a> PimRemote<'a> {
             capped: false,
             truncated: BTreeSet::new(),
             errored: BTreeMap::new(),
+            out_of_scope: BTreeMap::new(),
         }
     }
 
@@ -396,6 +415,7 @@ impl<'a> PimRemote<'a> {
             capped: false,
             truncated: BTreeSet::new(),
             errored: BTreeMap::new(),
+            out_of_scope: BTreeMap::new(),
         }
     }
 
@@ -444,6 +464,12 @@ impl<'a> PimRemote<'a> {
     /// the report.
     pub fn take_errored(&mut self) -> BTreeMap<String, Vec<(String, Option<u16>)>> {
         mem::take(&mut self.errored)
+    }
+
+    /// The members the local `Date` check dropped, by collection.
+    /// `None` means a provider-side date filter made the count incomplete.
+    pub fn take_out_of_scope(&mut self) -> BTreeMap<String, Option<usize>> {
+        mem::take(&mut self.out_of_scope)
     }
 
     /// Whether a listing failed because the source renumbered every
@@ -633,7 +659,18 @@ impl PimdirRemote for PimRemote<'_> {
             items.extend(self.name_by_body(collection, unnamed)?);
         }
 
-        keep_in_scope(&mut items, &request.scope);
+        let out_of_scope = keep_in_scope(&mut items, &request.scope);
+        if !request.scope.is_unbounded() && (page.narrowed || !out_of_scope.is_empty()) {
+            let count = self.out_of_scope.entry(collection.to_string()).or_insert(Some(0));
+            if page.out_of_scope_countability == OutOfScopeCountability::NotCountable {
+                *count = None;
+            } else if let Some(count) = count {
+                *count += out_of_scope.len();
+            }
+        }
+        for handle in out_of_scope {
+            debug!("{handle} in {collection} was outside the requested mail scope, skipped");
+        }
 
         if page.truncated {
             self.truncated.insert(collection.to_string());
@@ -2022,8 +2059,9 @@ mod scope_tests {
             dated("garbled", Some("sometime last week")),
         ];
 
-        keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
+        let dropped = keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
 
+        assert_eq!(dropped, [String::from("old")]);
         assert_eq!(
             handles(&items),
             ["edge", "recent", "future", "undated", "garbled"],
@@ -2043,8 +2081,9 @@ mod scope_tests {
             until: Some(String::from("2026-10-01T00:00:00Z")),
         };
 
-        keep_in_scope(&mut items, &band);
+        let dropped = keep_in_scope(&mut items, &band);
 
+        assert_eq!(dropped, [String::from("covered")]);
         assert_eq!(handles(&items), ["older"]);
     }
 
@@ -2066,10 +2105,11 @@ mod scope_tests {
             meta: bound.meta(),
         }];
 
-        keep_in_scope(&mut items, &PimdirScope::unbounded());
+        assert!(keep_in_scope(&mut items, &PimdirScope::unbounded()).is_empty());
         assert_eq!(items.len(), 1, "an unbounded scope keeps everything");
 
-        keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
+        let dropped = keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
+        assert_eq!(dropped, [String::from("7")]);
         assert!(items.is_empty());
     }
 }

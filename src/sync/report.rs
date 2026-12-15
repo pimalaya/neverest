@@ -205,10 +205,9 @@ pub struct SyncOutput {
     /// No warning, no exit code: a capped source lists the same part at every
     /// round. Every narrowed round of neverest counts here too.
     pub unlisted: Vec<UnlistedMembers>,
-    /// Members returned by a connector but excluded by Neverest's local
-    /// message `Date` check. `count: null` means the provider filtered by
-    /// `Date` before the connector could count every excluded member.
+    /// Messages returned but excluded by the local `Date` check.
     ///
+    /// A null count means the provider filtered by `Date` first.
     /// Informational only: no warning and no effect on the exit code.
     pub out_of_scope: Vec<OutOfScopeMembers>,
     /// The open series a source read from a floor later than their start, an
@@ -668,9 +667,9 @@ pub struct OutOfScopeMembers {
     pub side: String,
     /// The collection, as the side names it.
     pub collection: String,
-    /// The greatest number of returned members the local `Date` check
-    /// excluded in any pass; `None` when a provider-side `Date` filter made
-    /// the full count unknowable.
+    /// The greatest local exclusion count observed in any pass.
+    ///
+    /// `None` means the provider filtered by `Date` before listing.
     pub count: Option<usize>,
 }
 

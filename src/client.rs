@@ -61,7 +61,7 @@ pub enum OutOfScopeCountability {
 }
 
 /// One page of a backend-neutral enumeration (pimdir SYNC §4).
-
+///
 /// `complete` tells a round's page (absence across its pages means removed
 /// in scope) from a delta's (`vanished` names the removals). Every entry
 /// carries what names it, unless the store holds it or its body names it.

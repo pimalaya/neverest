@@ -120,7 +120,8 @@ use crate::{
         },
         report::{
             CollectionCoverage, DisagreedMember, DrainedQueue, FailedStep, ForbiddenWrites,
-            IntentEntry, ItemConflict, OpenRound, OverruledBody, ParkedAbsence, ParkedQueueAction,
+            IntentEntry, ItemConflict, OpenRound, OutOfScopeMembers, OverruledBody,
+            ParkedAbsence, ParkedQueueAction,
             PurgedItems, RefusedChange, RefusedDuplicate, RejectedWrite, SourceDownload,
             SubmitEntry, SubmitFailure, SyncError, SyncErrorRow, SyncOutput, ThrottledSource,
             UnansweredPushes, UnlistedMembers, UnreadableBodies, WaitReason, WaitingCreate,

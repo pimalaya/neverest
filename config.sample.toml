@@ -4,7 +4,7 @@
 [accounts.example]
 #one-way = false			# the sources win and the other side's changes are discarded, never merged
 #retain = true				# the store keeps bodies, unset true with no target and false with targets
-#mail.filter.since = "30d"		# the oldest mail listed: a duration, a date or an RFC 3339 instant
+#mail.filter.since = "30d"		# oldest mail by its RFC 5322 Date header, not arrival time
 #connections = 4			# connections per source for body downloads, sync -j overriding it
 
 #calendar.merger = "my-tcal {base} {local} {remote} --output {output}"	# an account naming its own merger overrides the one above

@@ -74,7 +74,7 @@ use super::{
 use crate::{
     account::GmailAccount,
     client::{
-        EnumEntry, Enumeration, Gone, Held, Listed, Renamed, StoredSize, WrittenItem, floor_of,
+        EnumEntry, Enumeration, Gone, Held, Listed, OutOfScopeCountability, Renamed, StoredSize, WrittenItem, floor_of,
     },
     collection::Collection,
     error::{ErrorCode, names_the_request},
@@ -785,6 +785,8 @@ impl GmailClient {
             checkpoint,
             bytes,
             narrowed,
+            out_of_scope: Vec::new(),
+            out_of_scope_countability: OutOfScopeCountability::Countable,
             enumerated,
             truncated: false,
             errored: Vec::new(),
@@ -2459,6 +2461,7 @@ mod tests {
         let last = page(client.enumerate("INBOX", &band, held(&bound)).unwrap());
 
         assert!(last.narrowed);
+        assert_eq!(last.out_of_scope_countability, OutOfScopeCountability::Countable);
         let mut enumerated = last.enumerated.expect("the label's ids");
         enumerated.sort();
         assert_eq!(enumerated, ["m1", "m9"]);

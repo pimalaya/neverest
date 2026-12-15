@@ -205,6 +205,11 @@ pub struct SyncOutput {
     /// No warning, no exit code: a capped source lists the same part at every
     /// round. Every narrowed round of neverest counts here too.
     pub unlisted: Vec<UnlistedMembers>,
+    /// Messages returned but excluded by the local `Date` check.
+    ///
+    /// A null count means the provider filtered by `Date` first.
+    /// Informational only: no warning and no effect on the exit code.
+    pub out_of_scope: Vec<OutOfScopeMembers>,
     /// The open series a source read from a floor later than their start, an
     /// exception before it left out of the body (warnings).
     ///
@@ -259,6 +264,7 @@ impl SyncOutput {
             waiting,
             disagreed,
             unlisted,
+            out_of_scope,
             clipped,
             interrupted,
             errors,
@@ -285,6 +291,7 @@ impl SyncOutput {
         self.waiting.extend(waiting);
         self.disagreed.extend(disagreed);
         self.unlisted.extend(unlisted);
+        self.out_of_scope.extend(out_of_scope);
         self.clipped.extend(clipped);
         self.errors.extend(errors);
         self.interrupted |= interrupted;
@@ -344,6 +351,7 @@ impl SyncOutput {
         endpoints.extend(self.waiting.iter_mut().map(|w| &mut w.side));
         endpoints.extend(self.disagreed.iter_mut().map(|d| &mut d.side));
         endpoints.extend(self.unlisted.iter_mut().map(|u| &mut u.side));
+        endpoints.extend(self.out_of_scope.iter_mut().map(|o| &mut o.side));
         endpoints.extend(self.clipped.iter_mut().map(|c| &mut c.side));
 
         for endpoint in endpoints {
@@ -646,6 +654,41 @@ impl fmt::Display for UnansweredPushes {
             f,
             "{count} change(s) to {collection} on {side} got no answer from the server, pushed again by the next run"
         )
+    }
+}
+
+/// The members a connector returned but the local `Date` check excluded.
+///
+/// The count is only exact when the provider listed a broad enough superset.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OutOfScopeMembers {
+    /// The side whose listing returned the members.
+    pub side: String,
+    /// The collection, as the side names it.
+    pub collection: String,
+    /// The greatest local exclusion count observed in any pass.
+    ///
+    /// `None` means the provider filtered by `Date` before listing.
+    pub count: Option<usize>,
+}
+
+impl fmt::Display for OutOfScopeMembers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.count {
+            Some(count) => write!(
+                f,
+                "{count} listed item(s) of {collection} on {side} excluded by the local Date filter",
+                collection = self.collection,
+                side = self.side,
+            ),
+            None => write!(
+                f,
+                "out-of-scope count of {collection} on {side} unavailable: provider filtered by Date before listing",
+                collection = self.collection,
+                side = self.side,
+            ),
+        }
     }
 }
 
@@ -1759,6 +1802,14 @@ impl fmt::Display for SyncOutput {
             writeln!(f)?;
         }
 
+        if !self.out_of_scope.is_empty() {
+            writeln!(f, "Out of scope ({n}):", n = self.out_of_scope.len())?;
+            for out_of_scope in &self.out_of_scope {
+                writeln!(f, " - {out_of_scope}")?;
+            }
+            writeln!(f)?;
+        }
+
         if warnings > 0 {
             writeln!(f, "Warnings ({warnings}):")?;
             for c in &self.collisions {
@@ -1931,5 +1982,31 @@ impl fmt::Display for IndexOutput {
             store.display(),
             accounts.join(", ")
         )
+    }
+}
+
+
+#[cfg(test)]
+mod out_of_scope_tests {
+    use super::*;
+
+    #[test]
+    fn out_of_scope_is_reported_in_camel_case_with_an_optional_count() {
+        let mut output = SyncOutput::default();
+        output.out_of_scope.push(OutOfScopeMembers {
+            side: String::from("work"),
+            collection: String::from("INBOX"),
+            count: Some(2),
+        });
+        output.out_of_scope.push(OutOfScopeMembers {
+            side: String::from("work"),
+            collection: String::from("Archive"),
+            count: None,
+        });
+
+        let value = serde_json::to_value(output).unwrap();
+        assert_eq!(value["outOfScope"][0]["count"], 2);
+        assert!(value["outOfScope"][1]["count"].is_null());
+        assert!(value.get("out_of_scope").is_none());
     }
 }

@@ -89,6 +89,12 @@ pub struct Enumeration {
     /// and misdated members, so the round finds absent only what its
     /// enumeration lacks (pimdir SYNC §4, §5).
     pub narrowed: bool,
+    /// Handles the connector itself excluded after applying the local `Date` check.
+    ///
+    /// These are reported by the common sync layer without exposing them as
+    /// in-scope items. A provider-side date filter may still make the full
+    /// count unknowable; see `out_of_scope_countability`.
+    pub out_of_scope: Vec<String>,
     /// Whether members dropped by the local `Date` check can be counted exactly.
     ///
     /// Gmail's `after:` and Graph/IMAP arrival heads are countable; IMAP

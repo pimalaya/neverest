@@ -376,6 +376,7 @@ impl ImapClient {
             checkpoint: (first && !band).then(|| encode_checkpoint(uid_validity, highest_mod_seq)),
             bytes,
             narrowed,
+            out_of_scope: Vec::new(),
             out_of_scope_countability: if narrowed {
                 OutOfScopeCountability::NotCountable
             } else {

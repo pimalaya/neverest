@@ -659,7 +659,8 @@ impl PimdirRemote for PimRemote<'_> {
             items.extend(self.name_by_body(collection, unnamed)?);
         }
 
-        let out_of_scope = keep_in_scope(&mut items, &request.scope);
+        let mut out_of_scope = page.out_of_scope;
+        out_of_scope.extend(keep_in_scope(&mut items, &request.scope));
         if !request.scope.is_unbounded() && (page.narrowed || !out_of_scope.is_empty()) {
             let count = self.out_of_scope.entry(collection.to_string()).or_insert(Some(0));
             if page.out_of_scope_countability == OutOfScopeCountability::NotCountable {

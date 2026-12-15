@@ -428,6 +428,8 @@ fn band_page(
                     .insert(message.id.clone(), Marks::of(&message));
             }
             listing.named(folder, message);
+        } else {
+            listing.out_of_scope.push(message.id);
         }
     }
     trace!(
@@ -544,6 +546,7 @@ fn relist_head(
         .iter()
         .map(|entry| entry.id.clone())
         .chain(listing.vanished.iter().cloned())
+        .chain(listing.out_of_scope.iter().cloned())
         .collect();
     received(wire, folder, mailbox, &from, scope, held, listing, listed)
 }
@@ -566,10 +569,11 @@ fn received(
     let mut page = wire.received_first(mailbox, from)?;
     loop {
         for message in page.value {
-            if message.id.is_empty()
-                || !in_scope(scope, &message)
-                || !listed.insert(message.id.clone())
-            {
+            if message.id.is_empty() || !listed.insert(message.id.clone()) {
+                continue;
+            }
+            if !in_scope(scope, &message) {
+                listing.out_of_scope.push(message.id);
                 continue;
             }
             if held.holds(&message.id) {
@@ -658,6 +662,7 @@ fn pass(
             }
             Seen::Out => {
                 present.insert(id.as_str());
+                listing.out_of_scope.push(id.clone());
                 continue;
             }
             Seen::In(marks) => *marks,
@@ -746,7 +751,7 @@ fn delta(
     for (id, change) in listed {
         match change {
             Change::Removed => listing.vanish(folder, id),
-            Change::Out => trace!("change of {id} out of scope, dropped"),
+            Change::Out => listing.out_of_scope.push(id),
             Change::Bound(marks) => listing.bare(&id, marks),
             Change::Named(named) => listing.list(folder, *named),
             Change::Unread => unread.push(id),
@@ -877,6 +882,7 @@ struct Listing {
     bytes: u64,
     narrowed: bool,
     enumerated: Option<Vec<String>>,
+    out_of_scope: Vec<String>,
     out_of_scope_countability: OutOfScopeCountability,
 }
 
@@ -931,6 +937,8 @@ impl Listing {
         for message in wire.metas(&ids)? {
             if in_scope(scope, &message) {
                 self.named(folder, message);
+            } else {
+                self.out_of_scope.push(message.id);
             }
         }
         Ok(())
@@ -950,6 +958,7 @@ impl Listing {
             checkpoint,
             bytes: self.bytes,
             narrowed: self.narrowed,
+            out_of_scope: self.out_of_scope,
             out_of_scope_countability: self.out_of_scope_countability,
             enumerated: self.enumerated,
             truncated: false,
@@ -2582,7 +2591,7 @@ mod tests {
         };
 
         let mut wire = folder();
-        let mut folder = Folder::default();
+        let mut folder_state = Folder::default();
         let band = PimdirEnumerate {
             listing: PimdirListing::Round {
                 cursor: None,
@@ -2591,7 +2600,7 @@ mod tests {
             scope: PimdirScope::since("2026-06-01T00:00:00Z"),
         };
         let Listed::Page(page) =
-            enumerate(&mut wire, &mut folder, "INBOX", &band, held()).unwrap()
+            enumerate(&mut wire, &mut folder_state, "INBOX", &band, held()).unwrap()
         else {
             panic!("a band round returns a page");
         };
@@ -2601,13 +2610,14 @@ mod tests {
         );
 
         let mut wire = folder();
-        let mut folder = Folder::default();
+        wire.arrive("backdated", "2026-09-01T00:00:00Z");
+        let mut folder_state = Folder::default();
         let head = PimdirEnumerate {
             listing: band_head("2026-10-13T10:00:00Z"),
             scope: PimdirScope::since("2026-10-01T00:00:00Z"),
         };
         let Listed::Page(page) =
-            enumerate(&mut wire, &mut folder, "INBOX", &head, held()).unwrap()
+            enumerate(&mut wire, &mut folder_state, "INBOX", &head, held()).unwrap()
         else {
             panic!("a band head returns a page");
         };
@@ -2615,5 +2625,6 @@ mod tests {
             page.out_of_scope_countability,
             OutOfScopeCountability::Countable
         );
+        assert_eq!(page.out_of_scope, ["backdated"]);
     }
 }

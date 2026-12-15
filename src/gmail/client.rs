@@ -785,6 +785,7 @@ impl GmailClient {
             checkpoint,
             bytes,
             narrowed,
+            out_of_scope: Vec::new(),
             out_of_scope_countability: OutOfScopeCountability::Countable,
             enumerated,
             truncated: false,

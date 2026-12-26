@@ -1250,7 +1250,10 @@ mod tests {
 
     /// A configuration whose path is not UTF-8 is read at that exact
     /// path, never at its lossy spelling.
-    #[cfg(unix)]
+    ///
+    /// Not on Apple systems: APFS refuses a file name that is not UTF-8
+    /// (`EILSEQ`), so no such file can be made there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
     #[test]
     fn a_path_that_is_not_utf8_is_read_exactly() {
         use std::{ffi::OsStr, os::unix::ffi::OsStrExt};

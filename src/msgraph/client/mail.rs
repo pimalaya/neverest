@@ -440,6 +440,7 @@ fn band_page(
         listing.enumerated = Some(folder_ids(wire, mailbox, &mut listing.bytes)?);
     }
     listing.narrowed = true;
+    listing.date_narrowed = true;
 
     Ok(Listed::Page(listing.page(
         true,
@@ -560,10 +561,16 @@ fn received(
     let mut page = wire.received_first(mailbox, from)?;
     loop {
         for message in page.value {
-            if message.id.is_empty()
-                || !in_scope(scope, &message)
-                || !listed.insert(message.id.clone())
-            {
+            if message.id.is_empty() || !listed.insert(message.id.clone()) {
+                continue;
+            }
+            if !in_scope(scope, &message) {
+                debug!(
+                    "{} in {mailbox} out of scope (date {}), dropped",
+                    message.id,
+                    message.sent_date_time.as_deref().unwrap_or("none")
+                );
+                listing.out_of_scope += 1;
                 continue;
             }
             if held.holds(&message.id) {
@@ -666,11 +673,12 @@ fn pass(
 
     folder.banded.clear();
     folder.head = None;
-    listing.read_metas(wire, folder, &unread, scope)?;
+    listing.read_metas(wire, folder, mailbox, &unread, scope)?;
     for id in gone {
         listing.vanish(folder, id);
     }
     listing.narrowed = true;
+    listing.date_narrowed = true;
     listing.enumerated = Some(present.into_iter().map(String::from).collect());
 
     Ok(Listed::Page(listing.page(
@@ -686,8 +694,8 @@ fn pass(
 enum Change {
     /// Removed from the folder, whatever the scope.
     Removed,
-    /// Changed out of the scope: dropped.
-    Out,
+    /// Changed out of the scope: dropped, carrying its `sentDateTime`.
+    Out(Option<String>),
     /// A member the store binds, listed by its marks.
     Bound(Marks),
     /// A member the store does not bind, named by its row's summary.
@@ -713,7 +721,7 @@ fn delta(
         if removed {
             Change::Removed
         } else if !in_scope(scope, &message) {
-            Change::Out
+            Change::Out(message.sent_date_time)
         } else if held.holds(&message.id) {
             Change::Bound(Marks::of(&message))
         } else if let Link::Summary(_) = link {
@@ -740,14 +748,20 @@ fn delta(
     for (id, change) in listed {
         match change {
             Change::Removed => listing.vanish(folder, id),
-            Change::Out => trace!("change of {id} out of scope, dropped"),
+            Change::Out(date) => {
+                debug!(
+                    "{id} in {mailbox} out of scope (date {}), dropped",
+                    date.as_deref().unwrap_or("none")
+                );
+                listing.out_of_scope += 1;
+            }
             Change::Bound(marks) => listing.bare(&id, marks),
             Change::Named(named) => listing.list(folder, *named),
             Change::Unread => unread.push(id),
         }
     }
 
-    listing.read_metas(wire, folder, &unread, scope)?;
+    listing.read_metas(wire, folder, mailbox, &unread, scope)?;
 
     Ok(Listed::Page(listing.page(
         false,
@@ -916,6 +930,8 @@ struct Listing {
     bytes: u64,
     narrowed: bool,
     enumerated: Option<Vec<String>>,
+    out_of_scope: usize,
+    date_narrowed: bool,
 }
 
 impl Listing {
@@ -957,6 +973,7 @@ impl Listing {
         &mut self,
         wire: &mut impl MailWire,
         folder: &mut Folder,
+        mailbox: &str,
         ids: &[String],
         scope: &PimdirScope,
     ) -> Result<()> {
@@ -969,6 +986,13 @@ impl Listing {
         for message in wire.metas(&ids)? {
             if in_scope(scope, &message) {
                 self.named(folder, message);
+            } else {
+                debug!(
+                    "{} in {mailbox} out of scope (date {}), dropped",
+                    message.id,
+                    message.sent_date_time.as_deref().unwrap_or("none")
+                );
+                self.out_of_scope += 1;
             }
         }
         Ok(())
@@ -991,6 +1015,8 @@ impl Listing {
             enumerated: self.enumerated,
             truncated: false,
             errored: Vec::new(),
+            out_of_scope: self.out_of_scope,
+            date_narrowed: self.date_narrowed,
         }
     }
 }
@@ -1721,6 +1747,9 @@ mod tests {
         /// What each page stated of its date filter: whether it was
         /// narrowed, and how many handles its enumeration held.
         stated: Vec<(bool, Option<usize>)>,
+        /// What each page stated of out-of-scope counting: `(date_narrowed,
+        /// out_of_scope)`.
+        scope_reports: Vec<(bool, usize)>,
     }
 
     impl Remote {
@@ -1737,6 +1766,7 @@ mod tests {
                 between: None,
                 heads: PimdirHeads::NONE,
                 stated: Vec::new(),
+                scope_reports: Vec::new(),
             }
         }
     }
@@ -1799,7 +1829,7 @@ mod tests {
                     })
                 })
                 .collect();
-            keep_in_scope(&mut items, &request.scope);
+            keep_in_scope(COLLECTION, &mut items, &request.scope);
             let vanished = page.vanished.into_iter().map(PimdirHandle).collect();
 
             if let Some(PimdirHead::Band { .. }) = request.head() {
@@ -1809,6 +1839,8 @@ mod tests {
             }
             self.stated
                 .push((page.narrowed, page.enumerated.as_ref().map(Vec::len)));
+            self.scope_reports
+                .push((page.date_narrowed, page.out_of_scope));
             let narrowing = Narrowing {
                 narrowed: page.narrowed,
                 enumerated: page.enumerated,
@@ -2069,6 +2101,26 @@ mod tests {
         let mut expected = months(&["2026-03", "2026-06", "2026-07", "2026-09"]);
         expected.insert("late".into());
         assert_eq!(stored(&store), expected);
+    }
+
+    /// A scoped Graph band round marks every page `date_narrowed` (not
+    /// countable), while an unbounded round marks none.
+    #[test]
+    fn a_scoped_band_round_marks_date_narrowed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = store(dir.path());
+        let mut remote = Remote::new(folder());
+
+        sync(&mut store, &mut remote, since("2026-09-01")).unwrap();
+        assert!(!remote.scope_reports.is_empty());
+        assert!(
+            remote
+                .scope_reports
+                .iter()
+                .all(|(date_narrowed, _)| *date_narrowed),
+            "{:?}",
+            remote.scope_reports
+        );
     }
 
     /// A round under a scope states it narrowed; its pass hands every id.
@@ -2340,6 +2392,11 @@ mod tests {
         assert!(stored(&store).contains("new"));
         assert_eq!(remote.graph.counts.metas, 0, "summary rows name themselves");
         assert_eq!(stored(&store).len(), 42, "a narrower scope deletes nothing");
+        assert_eq!(
+            remote.scope_reports.last().copied(),
+            Some((false, 1)),
+            "the delta counts the one out-of-scope change it dropped"
+        );
 
         sync(&mut store, &mut remote, PimdirScope::unbounded()).unwrap();
         assert_eq!(

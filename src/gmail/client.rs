@@ -725,6 +725,8 @@ impl GmailClient {
             enumerated,
             truncated: false,
             errored: Vec::new(),
+            out_of_scope: 0,
+            date_narrowed: false,
         }))
     }
 

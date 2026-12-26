@@ -87,6 +87,14 @@ pub struct Enumeration {
     /// The members the server listed with an error (a DAV 403 or 5xx row),
     /// each its handle and status: neither present nor removed.
     pub errored: Vec<(String, Option<u16>)>,
+    /// The members the backend's own scope check dropped from this page before
+    /// handing it up (Graph delta and arrival-head listings), already logged at
+    /// debug level.
+    pub out_of_scope: usize,
+    /// Whether the server itself narrowed this round by `Date` (IMAP
+    /// `SENTSINCE`, Graph `sentDateTime` band rounds), so members whose `Date`
+    /// lies outside the scope were never returned and cannot be counted.
+    pub date_narrowed: bool,
 }
 
 /// The scope a connector filtering on another date than `Date` (Gmail,

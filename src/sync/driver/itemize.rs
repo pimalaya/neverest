@@ -440,6 +440,10 @@ pub(super) struct Noted {
     /// The members a capped round did not list, and so kept (pimdir SYNC
     /// §5): the most one pass counted.
     unlisted: BTreeMap<String, usize>,
+    /// The members dropped by the `Date` scope check, by wire collection name:
+    /// the most one pass counted, or `None` when a pass narrowed by `Date` on
+    /// the server.
+    pub(super) out_of_scope: BTreeMap<String, Option<usize>>,
     /// The bodies a batch downloaded and could not land in the store.
     pub(super) failures: Vec<SyncError>,
     /// The collections whose listing the server cut short, by wire name.
@@ -460,6 +464,23 @@ impl Noted {
         self.parked.contains_key(collection)
             || self.truncated.contains(wire)
             || self.errored.contains_key(wire)
+    }
+
+    /// Merges one pass's out-of-scope counts into this side's noted totals.
+    ///
+    /// A server-narrowed pass (`None`) wins over any count; countable passes
+    /// keep the largest pass count so repeated rounds do not double-count.
+    pub(super) fn note_out_of_scope(&mut self, pass: BTreeMap<String, Option<usize>>) {
+        for (collection, count) in pass {
+            match (self.out_of_scope.get_mut(&collection), count) {
+                (Some(slot), None) => *slot = None,
+                (Some(Some(existing)), Some(n)) => *existing = (*existing).max(n),
+                (Some(None), Some(_)) => {}
+                (None, count) => {
+                    self.out_of_scope.insert(collection, count);
+                }
+            }
+        }
     }
 
     /// Notes a listing of `collection` that parked.
@@ -552,6 +573,7 @@ pub(super) fn itemize_noted(ctx: &mut SourceCtx, report: &mut SyncOutput) {
         waiting,
         disagreed,
         unlisted,
+        out_of_scope,
         refusals,
         failures,
         truncated,
@@ -670,6 +692,13 @@ pub(super) fn itemize_noted(ctx: &mut SourceCtx, report: &mut SyncOutput) {
         report.unlisted.push(UnlistedMembers {
             side: ctx.name.clone(),
             collection: display(&collection),
+            count,
+        });
+    }
+    for (collection, count) in out_of_scope {
+        report.out_of_scope.push(OutOfScopeMembers {
+            side: ctx.name.clone(),
+            collection,
             count,
         });
     }

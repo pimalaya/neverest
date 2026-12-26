@@ -1201,6 +1201,64 @@ fn a_capped_source_keeps_what_its_listing_leaves_out() {
     assert!(!text.contains("Warnings"), "unlisted is no warning: {text}");
 }
 
+/// An IMAP round narrowed by `SENTSINCE` reports out-of-scope drops as not
+/// countable (`count: null` in JSON) with no warning; an unbounded round
+/// reports none.
+#[test]
+#[cfg(feature = "imap")]
+fn a_scoped_imap_round_reports_out_of_scope_not_countable() {
+    use crate::imap::fake::{FakeImap, FakeMailbox, FakeMessage};
+
+    const INBOX: &str = "imap/INBOX";
+
+    let start = || {
+        FakeImap::start(
+            FakeMailbox {
+                uid_validity: 1,
+                highest_mod_seq: 9,
+                messages: (1..=25)
+                    .map(|uid| FakeMessage {
+                        uid,
+                        flags: Vec::new(),
+                        message_id: format!("m{uid}@x"),
+                    })
+                    .collect(),
+                states_exists: true,
+            },
+            false,
+        )
+    };
+
+    let server = start();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, mut store) = bound_imap_inbox(dir.path(), &server, false, None);
+    let blobs = store.blob_stage();
+    sync_side_rebuilding(INBOX, &mut ctx, &mut store, &blobs, false, None).expect("unbounded");
+    let mut report = SyncOutput::default();
+    itemize_noted(&mut ctx, &mut report);
+    assert!(report.out_of_scope.is_empty(), "{:?}", report.out_of_scope);
+
+    let server = start();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, mut store) = bound_imap_inbox(dir.path(), &server, false, None);
+    ctx.scope = PimdirScope::since("2026-10-01T00:00:00Z");
+    let blobs = store.blob_stage();
+    sync_side_rebuilding(INBOX, &mut ctx, &mut store, &blobs, false, None).expect("scoped");
+    let mut report = SyncOutput::default();
+    itemize_noted(&mut ctx, &mut report);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["outOfScope"],
+        json!([{ "side": "imap", "collection": "INBOX", "count": null }])
+    );
+    let text = report.to_string();
+    assert!(text.contains("Out of scope (1):"), "{text}");
+    assert!(text.contains("not countable"), "{text}");
+    assert!(
+        !text.contains("Warnings"),
+        "out of scope is no warning: {text}"
+    );
+}
+
 /// A create holding no body names no member of its server yet.
 ///
 /// Pending or delivered, its provisional handle is owed no body fetch,

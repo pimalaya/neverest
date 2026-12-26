@@ -123,6 +123,9 @@ pub struct PimRemote<'a> {
     /// The members each collection's listing named with an error, with their
     /// status.
     errored: BTreeMap<String, Vec<(String, Option<u16>)>>,
+    /// The members each collection's scoped listing dropped by the `Date`
+    /// check, or `None` when a server-side `Date` filter hid them.
+    out_of_scope: BTreeMap<String, Option<usize>>,
 }
 
 /// What the store binds of a collection for one source.
@@ -196,13 +199,58 @@ impl BoundMeta {
 }
 
 /// Drops the members of a page whose `Date` lies outside `scope` (pimdir
-/// SYNC §5), a member with no usable date being in every scope.
+/// SYNC §5), a member with no usable date being in every scope, and returns
+/// how many were dropped after logging each handle at debug level.
 ///
 /// A connector narrows by the provider's reception date to a superset at
 /// most, so the `Date` decides.
-pub(crate) fn keep_in_scope(items: &mut Vec<PimdirRemoteItem>, scope: &PimdirScope) {
-    if !scope.is_unbounded() {
-        items.retain(|item| scope.contains(listed_date(&item.meta)));
+pub(crate) fn keep_in_scope(
+    collection: &str,
+    items: &mut Vec<PimdirRemoteItem>,
+    scope: &PimdirScope,
+) -> usize {
+    if scope.is_unbounded() {
+        return 0;
+    }
+    let mut dropped = 0;
+    items.retain(|item| {
+        let date = listed_date(&item.meta);
+        if scope.contains(date) {
+            true
+        } else {
+            debug!(
+                "{} in {collection} out of scope (date {}), dropped",
+                item.handle.as_str(),
+                date.unwrap_or("none")
+            );
+            dropped += 1;
+            false
+        }
+    });
+    dropped
+}
+
+/// Records one page's out-of-scope outcome for `collection`.
+///
+/// A server-narrowed round (`date_narrowed`) marks the collection not
+/// countable (`None`), overriding any page count; otherwise positive page
+/// counts sum across pages of the pass.
+pub(crate) fn note_out_of_scope(
+    out_of_scope: &mut BTreeMap<String, Option<usize>>,
+    collection: &str,
+    dropped: usize,
+    date_narrowed: bool,
+) {
+    if date_narrowed {
+        out_of_scope.insert(collection.to_string(), None);
+    } else if dropped > 0 {
+        match out_of_scope.get_mut(collection) {
+            Some(Some(total)) => *total += dropped,
+            Some(None) => {}
+            None => {
+                out_of_scope.insert(collection.to_string(), Some(dropped));
+            }
+        }
     }
 }
 
@@ -361,6 +409,7 @@ impl<'a> PimRemote<'a> {
             capped: false,
             truncated: BTreeSet::new(),
             errored: BTreeMap::new(),
+            out_of_scope: BTreeMap::new(),
         }
     }
 
@@ -396,6 +445,7 @@ impl<'a> PimRemote<'a> {
             capped: false,
             truncated: BTreeSet::new(),
             errored: BTreeMap::new(),
+            out_of_scope: BTreeMap::new(),
         }
     }
 
@@ -444,6 +494,12 @@ impl<'a> PimRemote<'a> {
     /// the report.
     pub fn take_errored(&mut self) -> BTreeMap<String, Vec<(String, Option<u16>)>> {
         mem::take(&mut self.errored)
+    }
+
+    /// The members dropped by the `Date` scope check, by collection, taken off
+    /// for the report (`None` when narrowed by `Date` on the server).
+    pub fn take_out_of_scope(&mut self) -> BTreeMap<String, Option<usize>> {
+        mem::take(&mut self.out_of_scope)
     }
 
     /// Whether a listing failed because the source renumbered every
@@ -634,7 +690,13 @@ impl PimdirRemote for PimRemote<'_> {
             items.extend(self.name_by_body(collection, unnamed)?);
         }
 
-        keep_in_scope(&mut items, &request.scope);
+        let dropped = keep_in_scope(collection, &mut items, &request.scope);
+        note_out_of_scope(
+            &mut self.out_of_scope,
+            collection,
+            dropped + page.out_of_scope,
+            page.date_narrowed,
+        );
 
         if page.truncated {
             self.truncated.insert(collection.to_string());
@@ -2300,8 +2362,13 @@ mod scope_tests {
             dated("garbled", Some("sometime last week")),
         ];
 
-        keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
+        let dropped = keep_in_scope(
+            "INBOX",
+            &mut items,
+            &PimdirScope::since("2026-10-01T00:00:00Z"),
+        );
 
+        assert_eq!(dropped, 1);
         assert_eq!(
             handles(&items),
             ["edge", "recent", "future", "undated", "garbled"],
@@ -2321,8 +2388,9 @@ mod scope_tests {
             until: Some(String::from("2026-10-01T00:00:00Z")),
         };
 
-        keep_in_scope(&mut items, &band);
+        let dropped = keep_in_scope("INBOX", &mut items, &band);
 
+        assert_eq!(dropped, 1);
         assert_eq!(handles(&items), ["older"]);
     }
 
@@ -2344,11 +2412,38 @@ mod scope_tests {
             meta: bound.meta(),
         }];
 
-        keep_in_scope(&mut items, &PimdirScope::unbounded());
+        assert_eq!(
+            keep_in_scope("INBOX", &mut items, &PimdirScope::unbounded()),
+            0
+        );
         assert_eq!(items.len(), 1, "an unbounded scope keeps everything");
 
-        keep_in_scope(&mut items, &PimdirScope::since("2026-10-01T00:00:00Z"));
+        assert_eq!(
+            keep_in_scope(
+                "INBOX",
+                &mut items,
+                &PimdirScope::since("2026-10-01T00:00:00Z")
+            ),
+            1
+        );
         assert!(items.is_empty());
+    }
+
+    /// Page counts sum across pages of a pass, while a server-narrowed round
+    /// marks the collection not countable regardless of later page drops.
+    #[test]
+    fn out_of_scope_counts_sum_and_date_narrowed_marks_not_countable() {
+        let mut counts = BTreeMap::new();
+        note_out_of_scope(&mut counts, "INBOX", 0, false);
+        assert!(counts.is_empty());
+
+        note_out_of_scope(&mut counts, "SPAM", 2, false);
+        note_out_of_scope(&mut counts, "SPAM", 1, false);
+        assert_eq!(counts.get("SPAM"), Some(&Some(3)));
+
+        note_out_of_scope(&mut counts, "SPAM", 0, true);
+        note_out_of_scope(&mut counts, "SPAM", 4, false);
+        assert_eq!(counts.get("SPAM"), Some(&None));
     }
 }
 

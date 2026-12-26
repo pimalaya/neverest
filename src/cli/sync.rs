@@ -277,11 +277,14 @@ pub struct SyncCommand {
         "bodies",
     ])]
     pub intents_only: bool,
-    /// Sync mail dated since then only, for this run: a duration back from
-    /// today (`30d`, `12w`, `6mo`, `1y`), a date (`2026-01-01`) or an RFC 3339
-    /// instant. Overrides the account's `mail.filter.since`; refused on an
-    /// account syncing contacts or calendars. Mail older than it is neither
-    /// listed nor deleted.
+    /// Sync mail whose `Date:` header is at or after this floor, for this run:
+    /// a duration back from today (`30d`, `12w`, `6mo`, `1y`), a date
+    /// (`2026-01-01`) or an RFC 3339 instant. Overrides the account's
+    /// `mail.filter.since`; refused on an account syncing contacts or
+    /// calendars. Keys on the sender-supplied `Date:` header, not arrival, so
+    /// recently delivered mail with an older `Date:` (backdated spam, imports,
+    /// delayed delivery) is skipped and a provider's "newer than" search is no
+    /// completeness check. Mail older than it is neither listed nor deleted.
     #[arg(long, value_name = "WHEN")]
     pub since: Option<String>,
 }

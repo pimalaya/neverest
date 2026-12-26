@@ -27,7 +27,7 @@ use crate::{
     account::{Account, SourceAccount},
     client,
     collection::Collection,
-    config::{AccountConfig, Config, mode::AccountMode, source::SourceConfig, tls::TlsConfig},
+    config::{AccountConfig, Config, mode::AccountMode, source::SourceConfig, tls},
     error::{self, ErrorCode},
     sync::{capability, driver},
 };
@@ -233,8 +233,8 @@ fn check_source(
         .and_then(|source| source.smtp.as_ref())
         .map(|smtp| {
             let opened = crate::sync::submit::connect_smtp(smtp)
-                .map(|mut session| {
-                    let _ = io_smtp::client::SmtpClient::quit(&mut session);
+                .map(|mut host| {
+                    let _ = io_smtp::client::SmtpRun::smtp_quit(&mut host.app, &mut host.session);
                 })
                 .map_err(|err| err.context(format!("Check the SMTP channel of {label}")));
             match &opened {
@@ -248,7 +248,7 @@ fn check_source(
                 .smtp
                 .as_ref()
                 .and_then(|smtp| smtp.secured())
-                .map(TlsConfig::checked);
+                .map(tls::checked);
             check
         });
     #[cfg(not(feature = "smtp"))]
@@ -262,7 +262,7 @@ fn check_source(
         Err(err) => (Vec::new(), Err(err)),
     };
     let mut check = BackendCheck::new(config.backend.protocol(), outcome.map_err(error::coded));
-    check.tls = config.secured().map(TlsConfig::checked);
+    check.tls = config.secured().map(tls::checked);
 
     SourceCheck {
         check,

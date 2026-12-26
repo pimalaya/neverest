@@ -236,7 +236,7 @@ pub(crate) mod vectors {
 mod tests {
     use io_pimdir::summary::{PimdirSummary, mail::PimdirMailSummary};
 
-    use super::*;
+    use crate::kind::mail::*;
 
     fn mail(derivation: &PimdirDerivation) -> &PimdirMailSummary {
         match derivation.summary.as_ref() {

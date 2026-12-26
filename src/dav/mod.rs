@@ -1,6 +1,6 @@
 //! # DAV backends
 //!
-//! [`client`] wraps the io-webdav session behind the shared cross-protocol
+//! [`client`] wraps io-webdav's binding, on its endpoint, behind the shared cross-protocol
 //! client surface: collections, RFC 6578 `sync-collection` enumeration,
 //! multiget bodies and conditional writes.
 //!
@@ -11,3 +11,4 @@
 
 pub mod auth;
 pub mod client;
+mod host;

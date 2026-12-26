@@ -158,8 +158,8 @@ impl PairTaskless {
     }
 }
 
-/// Records what one pair's listings state of tasks, registers `common` and
-/// declares the account again, before any item of the pair moves.
+/// Records what one pair's listings state of tasks, registers `common` for
+/// `store`'s source and declares the account again, before any item moves.
 ///
 /// A task in a hub calendar crosses, so a calendar either endpoint keeps from
 /// tasks takes none (pimdir STORAGE §15.6). Until every target has listed the
@@ -167,20 +167,21 @@ impl PairTaskless {
 pub(super) fn record_pair_listing(
     declaring: &Declaring<'_>,
     state: &mut AccountState,
-    namespace: &str,
+    store: &mut PimdirSourceStore,
     taskless: &mut PairTaskless,
     listings: [&[Collection]; 2],
     common: &[String],
     dry_run: bool,
 ) {
+    let namespace = store.source().to_owned();
     for listed in listings {
-        taskless.listed.extend(taskless_ids(namespace, listed));
+        taskless.listed.extend(taskless_ids(&namespace, listed));
     }
     let known = taskless.previous.union(&taskless.listed).cloned().collect();
-    record_taskless(state, namespace, &known);
+    record_taskless(state, &namespace, &known);
 
     if !dry_run {
-        declaring.register(namespace, common);
+        register_listed(store, common);
         declaring.again(state);
     }
 }
@@ -380,10 +381,22 @@ impl OpenPair {
             (&right_name, &self.right.perms.collection),
         );
         for hunk in collection_hunks {
-            let error = if run.dry_run {
-                None
-            } else {
-                apply_collection_hunk(&hunk, &mut self.left, &mut self.right).err()
+            let refused = match &hunk {
+                CollectionHunk::Delete { side, collection } => {
+                    let (here, store, gone) = match *side == left_name {
+                        true => (&mut self.left, &mut self.left_store, &right_name),
+                        false => (&mut self.right, &mut self.right_store, &left_name),
+                    };
+                    let id = hub_id(namespace, collection);
+                    check_crossed_delete(&id, gone, here, store, &self.blobs).err()
+                }
+                _ => None,
+            };
+            let error = match refused {
+                None if !run.dry_run => {
+                    apply_collection_hunk(&hunk, &mut self.left, &mut self.right).err()
+                }
+                refused => refused,
             };
             if !run.dry_run
                 && error.is_none()
@@ -436,7 +449,7 @@ impl OpenPair {
         record_pair_listing(
             &declaring,
             state,
-            namespace,
+            &mut self.left_store,
             taskless,
             [&left_listed, &right_listed],
             &syncing,
@@ -456,8 +469,8 @@ impl OpenPair {
     ) {
         let total = common.len();
         if !run.dry_run {
-            let read = Settled::read(&self.left_store, run.work_dir)
-                .and_then(|left| Ok([left, Settled::read(&self.right_store, run.work_dir)?]));
+            let read = Settled::read(&self.left_store)
+                .and_then(|left| Ok([left, Settled::read(&self.right_store)?]));
             match read {
                 Ok(settled) => self.settled = settled,
                 Err(err) => warn!("cannot read the settled collections, pushing each: {err:#}"),
@@ -634,9 +647,8 @@ impl OpenPair {
             left.changed();
             right.changed();
         }
-        let dir = run.work_dir;
-        let mut done = left.owes_no_push(collection, &self.left, &self.left_store, dir, quiet)?
-            && right.owes_no_push(collection, &self.right, &self.right_store, dir, quiet)?;
+        let mut done = left.owes_no_push(collection, &self.left, &self.left_store, quiet)?
+            && right.owes_no_push(collection, &self.right, &self.right_store, quiet)?;
         for _ in 0..=MAX_EXTRA_PASSES {
             if done {
                 break;
@@ -746,8 +758,7 @@ impl OpenPair {
         )?;
 
         let moved = moved(&left_report) || moved(&right_report);
-        let quiet =
-            quiet(&left_report) && quiet(&right_report) && left_resolved + right_resolved == 0;
+        let quiet = pair_quiet(&left_report, &right_report, left_resolved + right_resolved);
         Ok((moved, quiet))
     }
 }

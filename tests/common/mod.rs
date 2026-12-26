@@ -22,18 +22,24 @@
 
 use std::{
     borrow::Cow,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Read,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
+    sync::Arc,
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+use io_net::connect::NetProfile;
+use io_net_std::{
+    proxy::NetProxy,
+    view::{NetProfileView, NetView},
+};
 use io_oauth::{
-    client::Oauth20ClientStd,
+    client::{Oauth20Run, Oauth20Session},
     rfc6749::client_credentials::*,
     rfc7523::{
         assertion::{Oauth20JwtBearerClaims, Oauth20JwtBearerKey},
@@ -53,7 +59,6 @@ use io_pimdir::{
     placement::PimdirFlags,
     summary::PimdirSummary,
 };
-use pimalaya_stream::tls::Tls;
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use tempfile::TempDir;
@@ -83,6 +88,53 @@ const THROTTLED_RUNS: u32 = 3;
 /// The longest wait for a throttled source: Google's per-minute quotas lift
 /// within a minute or two, a longer stated wait is a quota no test outlasts.
 const THROTTLED_WAIT: Duration = Duration::from_secs(150);
+
+io_free::app! {
+    net: io_net_std;
+    env: io_env_std;
+    time: io_time_std;
+}
+
+/// The configuration a catalogue is built from: its view, shared with the
+/// net module.
+struct Shared(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Shared {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
+}
+
+/// A vendor library's session over a catalogue of its own, for a suite's
+/// setup and cleanup.
+pub struct Live<S> {
+    /// The catalogue the commands run on.
+    pub app: App<'static>,
+    /// The library's session.
+    pub session: S,
+}
+
+impl<S> Live<S> {
+    /// `session` connecting through `proxy`.
+    pub fn new(session: S, proxy: NetProxy) -> Self {
+        let profile = NetProfileView {
+            proxy,
+            ..Default::default()
+        };
+        let view = NetView {
+            profiles: BTreeMap::from([(NetProfile::default(), profile)]),
+            ..Default::default()
+        };
+
+        let app = App::new(&Shared(Arc::new(view)));
+        Self { app, session }
+    }
+
+    /// Runs `command` on the catalogue and the session, consuming both.
+    pub fn call<T>(mut self, command: impl FnOnce(&mut App<'static>, &mut S) -> T) -> T {
+        command(&mut self.app, &mut self.session)
+    }
+}
 
 /// The wait until the last `throttled` source of a `--json` report may send.
 ///
@@ -667,9 +719,9 @@ pub fn google_token(scopes: &[&str]) -> String {
     let signer = Oauth20JwtBearerKey::from_pkcs8_pem(&key.private_key)
         .expect("the service account key holds a PKCS#8 private key");
     let token_uri: Url = key.token_uri.parse().expect("the token URI is a URL");
-    let mut client =
-        Oauth20ClientStd::connect(token_uri, &Tls::default(), key.client_email.as_str())
-            .expect("connect to the token endpoint");
+    let view = Shared(Arc::default());
+    let mut app = App::new(&view);
+    let mut session = Oauth20Session::new(token_uri, key.client_email.as_str());
 
     let claims = Oauth20JwtBearerClaims {
         iss: key.client_email.as_str().into(),
@@ -677,16 +729,16 @@ pub fn google_token(scopes: &[&str]) -> String {
         scope: scopes.iter().map(|s| Cow::from(s.to_string())).collect(),
         ..Default::default()
     };
-    let assertion = client
-        .sign_jwt_bearer_assertion(&signer, claims, None, Duration::from_secs(600))
+    let assertion = session
+        .jwt_bearer_assertion_sign(&signer, claims, None, Duration::from_secs(600))
         .expect("sign the assertion");
     let params = Oauth20JwtBearerGrantRequestParams {
         assertion,
         scope: Default::default(),
     };
 
-    match client
-        .request_jwt_bearer_grant(params)
+    match app
+        .oauth20_jwt_bearer_grant_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),
@@ -716,16 +768,17 @@ pub fn msgraph_token() -> String {
     let token_uri: Url = format!("https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token")
         .parse()
         .expect("the token URI is a URL");
-    let mut client = Oauth20ClientStd::connect(token_uri, &Tls::default(), client_id.as_str())
-        .expect("connect to the token endpoint");
-    client.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
+    let view = Shared(Arc::default());
+    let mut app = App::new(&view);
+    let mut session = Oauth20Session::new(token_uri, client_id.as_str());
+    session.client_secret = Some(SecretString::from(var("MSGRAPH_CLIENT_SECRET")));
 
     let params = Oauth20ClientCredentialsRequestParams {
         scope: [Cow::from(MSGRAPH_SCOPE)].into_iter().collect(),
     };
 
-    match client
-        .request_client_credentials(params)
+    match app
+        .oauth20_client_credentials_request(&mut session, params)
         .expect("request the token")
     {
         Ok(granted) => granted.access_token.expose_secret().to_owned(),

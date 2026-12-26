@@ -388,6 +388,18 @@ impl SyncOutput {
         }
     }
 
+    /// Whether the queue could not be drained, its actions still waiting.
+    ///
+    /// A run pulls nothing then: an update stating no body it read replaces
+    /// the one the store holds, and would take what was pulled before it with
+    /// it (pimdir STORAGE §15.3).
+    pub fn undrained(&self) -> bool {
+        self.errors.iter().any(|error| match &error.row {
+            SyncErrorRow::Failures(failure) => failure.step == FailedStep::Queue,
+            _ => false,
+        })
+    }
+
     /// Records the failure of a store step over `collection`, `None` for a
     /// store-wide one.
     pub fn note_step_failure(

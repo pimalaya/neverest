@@ -115,7 +115,7 @@ mod tests {
         summary,
     };
 
-    use super::*;
+    use crate::sync::index::*;
     use crate::zone::UTC;
 
     /// Files a message whose subject is `subject` into the inbox, as a

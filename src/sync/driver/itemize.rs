@@ -454,6 +454,14 @@ pub(super) struct Noted {
 }
 
 impl Noted {
+    /// Whether a listing of `collection`, `wire` on its server, showed only
+    /// part of it: parked, cut short, or naming members with an error.
+    pub(super) fn partial(&self, collection: &str, wire: &str) -> bool {
+        self.parked.contains_key(collection)
+            || self.truncated.contains(wire)
+            || self.errored.contains_key(wire)
+    }
+
     /// Notes a listing of `collection` that parked.
     pub(super) fn park(&mut self, collection: &str, parked: PimdirParked, rebuild: bool) {
         self.parked

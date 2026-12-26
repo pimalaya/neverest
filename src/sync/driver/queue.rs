@@ -130,7 +130,7 @@ pub(super) fn drain_collection_intents(
         let side = &mut *sides[index];
         let outcome = intent
             .request()
-            .and_then(|request| perform_collection_intent(side, intent, &request, paired));
+            .and_then(|request| perform_collection_intent(side, store, intent, &request, paired));
         let row = QueuedIntent {
             id: intent.id,
             collection: &intent.collection,
@@ -215,6 +215,7 @@ enum Performed {
 /// source's rights now forbid it, as the drain refuses a row.
 fn perform_collection_intent(
     side: &mut SourceCtx,
+    store: &PimdirSourceStore,
     intent: &CollectionIntent,
     request: &collection::Request,
     paired: bool,
@@ -264,6 +265,7 @@ fn perform_collection_intent(
         }
         collection::Request::Delete(_) => {
             let id = anchor()?;
+            check_moved_out(store, &side.namespace, &intent.collection)?;
             side.pool
                 .primary()
                 .delete_named_collection(&id)
@@ -271,6 +273,42 @@ fn perform_collection_intent(
             info!("collection {id} deleted on {}", side.name);
             Ok(Performed::Deleted)
         }
+    }
+}
+
+/// Holds the delete of `collection` while an item moved or copied out of it
+/// waits for its push, its body not held: the server alone has it, there.
+///
+/// A run performs the intents before it pushes, so a later one deletes.
+fn check_moved_out(
+    store: &PimdirSourceStore,
+    namespace: &str,
+    collection: &str,
+) -> Result<(), InvitationFailure> {
+    let failed = |err| InvitationFailure::Transient(pimdir_error(err));
+    let prefix = format!("{namespace}/");
+
+    let mut waiting = 0;
+    for other in store.list_collections().map_err(failed)? {
+        if other.id == collection || !other.id.starts_with(&prefix) {
+            continue;
+        }
+        let staged = load_side(store, &other.id).map_err(failed)?;
+        waiting += staged
+            .iter()
+            .filter(|placement| placement.status == PimdirStatus::Created)
+            .filter(|placement| placement.object.is_none())
+            .filter_map(|placement| placement.origin.as_ref())
+            .filter(|origin| origin.collection.0 == collection)
+            .count();
+    }
+
+    match waiting {
+        0 => Ok(()),
+        waiting => Err(InvitationFailure::Transient(anyhow!(
+            "{waiting} item(s) moved or copied out of the collection are not on the server yet: \
+             it is deleted once they are"
+        ))),
     }
 }
 

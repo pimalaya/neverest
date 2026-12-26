@@ -39,7 +39,7 @@ fn zone_name(zone: Result<TimeZone, jiff::Error>) -> String {
 mod tests {
     use std::{env, process::Command};
 
-    use super::*;
+    use crate::zone::*;
 
     /// The marker a child run of [`the_zone_is_read_from_tz`] checks.
     const CHILD: &str = "NEVEREST_TEST_ZONE";

@@ -2,6 +2,7 @@
 //!
 //! The driver's runs over scripted remotes and temporary stores.
 
+use anyhow::bail;
 use io_pimdir::{
     change::{PimdirChange, PimdirChangeKind, PimdirDropReason},
     client::{producer::PimdirEnqueued, reader::PimdirReader},
@@ -16,8 +17,11 @@ use io_pimdir::{
     summary::mail::PimdirMailSummary,
 };
 use pimalaya_cli::error::ItemError;
+use serde_json::json;
 
-use super::*;
+#[cfg(feature = "imap")]
+use crate::imap::client::ImapClient;
+use crate::sync::driver::*;
 use crate::{
     conflict::merger::SPAWNS,
     error::ErrorCode,
@@ -26,6 +30,36 @@ use crate::{
         report::{IntentError, SubmitError},
     },
 };
+
+/// The params of the sync one side runs, [`sync_params_with`]
+/// with the options it does not name left at their default.
+fn sync_params(
+    collection: &str,
+    push: bool,
+    rights: PimdirPushRights,
+    conflict: PimdirConflictPolicy,
+    scope: PimdirScope,
+    scope_bound: bool,
+) -> PimdirSyncParams {
+    let opts = PimdirSyncOptions {
+        push,
+        rights,
+        conflict,
+        scope,
+        ..Default::default()
+    };
+
+    sync_params_with(collection, opts, scope_bound)
+}
+
+/// Runs a sync no pager watches, returning its report.
+fn pass<R: PimdirRemote<Error = anyhow::Error>>(
+    store: &mut PimdirSourceStore,
+    remote: &mut R,
+    params: PimdirSyncParams,
+) -> Result<PimdirSyncReport> {
+    Ok(run_sync(store, remote, params, None)?.0)
+}
 
 /// What names a listed member by `link` alone, as a store binding does.
 fn named(link: &str) -> PimdirRemoteMeta {
@@ -599,7 +633,8 @@ fn stored_checkpoint_uid_validity(store: &PimdirSourceStore, collection: &str) -
     loaded
         .checkpoint
         .as_ref()
-        .and_then(|checkpoint| crate::imap::backend::checkpoint_uid_validity(&checkpoint.0))
+        .and_then(|checkpoint| io_imap::pim::sync::checkpoint_decode(&checkpoint.0))
+        .map(|(uid_validity, _)| uid_validity)
 }
 
 /// A scripted remote for the rekey pump: a fixed spine, rejecting pushes.
@@ -630,7 +665,7 @@ impl PimdirRemote for ScriptedRemote {
             .collect();
         Ok(PimdirEnumerated::Page(PimdirRemoteSnapshot::round(
             items,
-            Some(PimdirCheckpoint(crate::imap::backend::encode_checkpoint(
+            Some(PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(
                 2, 1,
             ))),
         )))
@@ -667,7 +702,7 @@ impl PimdirRemote for ScriptedRemote {
         _collection: &PimdirCollectionId,
         _changes: Vec<PimdirChange>,
     ) -> Result<Vec<PimdirPushResult>, Self::Error> {
-        anyhow::bail!("scripted remote rejects pushes")
+        bail!("scripted remote rejects pushes")
     }
 }
 
@@ -712,7 +747,7 @@ fn a_rekey_carries_state_by_link_id_and_bumps_the_generation_once() {
             }),
             PimdirWriteOp::SetCheckpoint {
                 collection: PimdirCollectionId("INBOX".into()),
-                checkpoint: PimdirCheckpoint(crate::imap::backend::encode_checkpoint(1, 1)),
+                checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 1)),
             },
         ])
         .unwrap();
@@ -721,7 +756,7 @@ fn a_rekey_carries_state_by_link_id_and_bumps_the_generation_once() {
     let mut remote = ScriptedRemote {
         spine: vec![(String::from("7"), String::from("mid:a@x"))],
     };
-    let rekey = run_verb(&mut store, &mut remote, PimdirRekey::new("INBOX")).unwrap();
+    let rekey = run_rekey(&mut store, &mut remote, "INBOX", false).unwrap();
 
     assert_eq!(rekey.rekeyed, 1);
     assert_eq!(rekey.pulled, 0);
@@ -745,8 +780,6 @@ fn a_rekey_carries_state_by_link_id_and_bumps_the_generation_once() {
 #[cfg(feature = "imap")]
 fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
     use std::sync::{Arc, atomic::AtomicU64};
-
-    use pimalaya_stream::tls::Tls;
 
     use crate::{
         account::{ImapAccount, SourceAccountBackend},
@@ -804,7 +837,7 @@ fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
             }),
             PimdirWriteOp::SetCheckpoint {
                 collection: PimdirCollectionId(INBOX.into()),
-                checkpoint: PimdirCheckpoint(crate::imap::backend::encode_checkpoint(1, 5)),
+                checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 5)),
             },
         ])
         .unwrap();
@@ -814,10 +847,10 @@ fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
     let account = SourceAccount {
         backend: SourceAccountBackend::Imap(ImapAccount {
             server: server.url.clone(),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             starttls: false,
             sasl: None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
             sasl_ir: None,
             auto_id: None,
         }),
@@ -873,134 +906,6 @@ fn a_renumbered_mailbox_is_rekeyed_before_it_is_listed() {
         "the staged flag is pushed to the new UID: {:?}",
         server.commands.lock().unwrap()
     );
-}
-
-/// A staged copy the target holds out of scope is bound to it, not filed.
-#[test]
-#[cfg(feature = "imap")]
-fn a_copy_the_target_holds_out_of_scope_is_bound_not_filed_again() {
-    use crate::imap::fake::{FakeImap, FakeMailbox, FakeMessage};
-
-    const INBOX: &str = "imap/INBOX";
-
-    let server = FakeImap::start(
-        FakeMailbox {
-            uid_validity: 1,
-            highest_mod_seq: 9,
-            messages: vec![FakeMessage {
-                uid: 7,
-                flags: vec![String::from("\\Seen")],
-                message_id: String::from("a@x"),
-            }],
-            states_exists: true,
-        },
-        true,
-    );
-    let dir = tempfile::tempdir().unwrap();
-    let (mut ctx, mut store) = bound_imap_inbox(dir.path(), &server, true, None);
-    ctx.scope = PimdirScope::since("2026-11-01T00:00:00Z");
-    store
-        .ensure_collection("imap/Archive", "message/rfc822")
-        .unwrap();
-    let source = PimdirPlacement {
-        collection: PimdirCollectionId("imap/Archive".into()),
-        handle: PimdirHandle("3".into()),
-        link_id: Some(PimdirLinkId("a@x".into())),
-        object: None,
-        level: PimdirLevel::Meta,
-        summary: None,
-        sort_key: PimdirSortKey::default(),
-        flags: PimdirFlags::from_iter(["\\Seen"]),
-        status: PimdirStatus::Clean,
-        conflict_revision: None,
-        conflict_object: None,
-        base: Some(PimdirBase {
-            flags: PimdirFlags::from_iter(["\\Seen"]),
-            revision: None,
-            object: None,
-        }),
-        origin: None,
-        server_object_id: None,
-    };
-    let staged = PimdirPlacement {
-        collection: PimdirCollectionId(INBOX.into()),
-        handle: PimdirLinkId("a@x".into()).provisional(),
-        status: PimdirStatus::Created,
-        base: None,
-        origin: Some(PimdirOrigin {
-            collection: source.collection.clone(),
-            handle: source.handle.clone(),
-        }),
-        ..source.clone()
-    };
-    store
-        .write(vec![
-            PimdirWriteOp::UpsertPlacement(source),
-            PimdirWriteOp::UpsertPlacement(staged),
-        ])
-        .unwrap();
-
-    let blobs = store.blob_stage();
-    sync_side_rebuilding(INBOX, &mut ctx, &mut store, &blobs, true, None).expect("the sync");
-
-    let placements = load_side(&store, INBOX).unwrap();
-    let copy = placements
-        .iter()
-        .find(|placement| placement.link_id == Some(PimdirLinkId("a@x".into())))
-        .expect("the copy");
-    assert_eq!(copy.handle.0, "7", "bound to the message found");
-    assert_eq!(copy.status, PimdirStatus::Clean);
-    assert!(server.sent("APPEND").is_empty(), "nothing filed again");
-}
-
-/// The outcome of pushing `kind` to a fake inbox holding `a@x` under UID 7,
-/// announcing UIDPLUS when `uidplus`.
-#[cfg(feature = "imap")]
-fn pushed_to_imap(
-    uidplus: bool,
-    kind: impl FnOnce(&PimdirBlobStage) -> PimdirChangeKind,
-) -> (crate::imap::fake::FakeImap, PimdirPushResult) {
-    let lacking = |server: &crate::imap::fake::FakeImap| {
-        if !uidplus {
-            server.without_uidplus();
-            server.keep_appends();
-        }
-    };
-    pushed_to_fake_imap(lacking, kind)
-}
-
-/// The outcome of pushing `kind` to a fake inbox holding `a@x` under UID 7,
-/// the server set by `setup` before the push connects.
-#[cfg(feature = "imap")]
-fn pushed_to_fake_imap(
-    setup: impl FnOnce(&crate::imap::fake::FakeImap),
-    kind: impl FnOnce(&PimdirBlobStage) -> PimdirChangeKind,
-) -> (crate::imap::fake::FakeImap, PimdirPushResult) {
-    use crate::imap::fake::{FakeImap, FakeMailbox, FakeMessage};
-
-    let server = FakeImap::start(
-        FakeMailbox {
-            uid_validity: 1,
-            highest_mod_seq: 9,
-            messages: vec![FakeMessage {
-                uid: 7,
-                flags: Vec::new(),
-                message_id: String::from("a@x"),
-            }],
-            states_exists: true,
-        },
-        true,
-    );
-    setup(&server);
-    let dir = tempfile::tempdir().unwrap();
-    let (mut ctx, store) = bound_imap_inbox(dir.path(), &server, true, None);
-    let blobs = store.blob_stage();
-    let collection = PimdirCollectionId("imap/INBOX".into());
-    let change = PimdirChange::new(&collection, kind(&blobs));
-
-    let mut remote = PimRemote::new(&mut ctx.pool, blobs, "imap");
-    let mut results = remote.push(&collection, vec![change]).unwrap();
-    (server, results.remove(0))
 }
 
 /// A create its server took without naming the message is delivered.
@@ -1072,7 +977,7 @@ fn a_create_appended_without_a_uid_waits_and_is_not_appended_again() {
     assert_eq!(waiting.reason, WaitReason::Delivered);
     assert_eq!(
         serde_json::to_value(&report).unwrap()["waiting"],
-        serde_json::json!([{
+        json!([{
             "side": "imap",
             "collection": "INBOX",
             "id": "alt:undated",
@@ -1217,7 +1122,7 @@ fn a_member_named_apart_from_its_create_is_reported_once() {
 
     assert_eq!(
         serde_json::to_value(&report).unwrap()["disagreed"],
-        serde_json::json!([{
+        json!([{
             "side": "imap",
             "collection": "INBOX",
             "id": "7",
@@ -1288,7 +1193,7 @@ fn a_capped_source_keeps_what_its_listing_leaves_out() {
     itemize_noted(&mut ctx, &mut report);
     assert_eq!(
         serde_json::to_value(&report).unwrap()["unlisted"],
-        serde_json::json!([{ "side": "imap", "collection": "INBOX", "count": 10 }])
+        json!([{ "side": "imap", "collection": "INBOX", "count": 10 }])
     );
     let text = report.to_string();
     assert!(text.contains("Unlisted (1):"), "{text}");
@@ -1296,246 +1201,16 @@ fn a_capped_source_keeps_what_its_listing_leaves_out() {
     assert!(!text.contains("Warnings"), "unlisted is no warning: {text}");
 }
 
-/// A remove carrying a target is a relocation, and its outcome says so,
-/// which is what delivers the target's create (pimdir SYNC §4).
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_relocating_its_member_says_so() {
-    let (server, result) = pushed_to_imap(true, |_| PimdirChangeKind::Remove {
-        handle: PimdirHandle("7".into()),
-        to: Some(PimdirCollectionId("imap/Archive".into())),
-        link_id: Some(PimdirLinkId("b@x".into())),
-        if_match: None,
-    });
-
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(result.relocated, "the member went into the target");
-    assert_eq!(server.sent("UID MOVE"), ["UID MOVE 7 Archive"]);
-    assert!(server.sent("UID EXPUNGE").is_empty());
-}
-
-/// A remove whose target already holds the identity deletes the member
-/// rather than filing it twice.
-///
-/// It states no relocation, so the target's create stays pending (pimdir
-/// SYNC §4, §5).
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_into_a_target_holding_the_identity_deletes() {
-    let (server, result) = pushed_to_imap(true, |_| PimdirChangeKind::Remove {
-        handle: PimdirHandle("7".into()),
-        to: Some(PimdirCollectionId("imap/Archive".into())),
-        link_id: Some(PimdirLinkId("a@x".into())),
-        if_match: None,
-    });
-
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(!result.relocated, "the target held it: nothing relocated");
-    assert!(server.sent("UID MOVE").is_empty(), "filed no second time");
-    assert_eq!(server.sent("UID EXPUNGE"), ["UID EXPUNGE 7"]);
-}
-
-/// A remove under a minted key never asks its target.
-///
-/// The target held the identity before the move, which proves no delivery
-/// (pimdir SYNC §4).
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_under_a_minted_key_relocates_unasked() {
-    let (server, result) = pushed_to_imap(true, |_| PimdirChangeKind::Remove {
-        handle: PimdirHandle("7".into()),
-        to: Some(PimdirCollectionId("imap/Archive".into())),
-        link_id: Some(PimdirLinkId("dup:a@x#7".into())),
-        if_match: None,
-    });
-
-    assert!(result.relocated);
-    assert!(server.sent("UID SEARCH").is_empty());
-    assert_eq!(server.sent("UID MOVE"), ["UID MOVE 7 Archive"]);
-}
-
-/// The source writes of a move, in the order the server read them.
-#[cfg(feature = "imap")]
-fn move_writes(server: &crate::imap::fake::FakeImap) -> Vec<String> {
-    let writes = ["UID MOVE", "UID COPY", "UID STORE", "UID EXPUNGE"];
-    let commands = server.commands.lock().unwrap();
-    commands
-        .iter()
-        .filter(|line| {
-            let upper = line.to_ascii_uppercase();
-            writes.iter().any(|verb| upper.starts_with(verb))
-        })
-        .cloned()
-        .collect()
-}
-
-/// A remove relocating its member on a server without MOVE copies it into
-/// the target, then expunges its own UID alone (RFC 6851 §3.3, RFC 4315).
-///
-/// OVH advertises UIDPLUS but no MOVE, and answers `UID MOVE` with `BAD`.
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_relocating_without_move_copies_then_expunges() {
-    let (server, result) = pushed_to_fake_imap(
-        |server| server.without_move(),
-        |_| PimdirChangeKind::Remove {
-            handle: PimdirHandle("7".into()),
-            to: Some(PimdirCollectionId("imap/Archive".into())),
-            link_id: Some(PimdirLinkId("b@x".into())),
-            if_match: None,
-        },
-    );
-
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(result.relocated, "the member went into the target");
-    assert_eq!(
-        move_writes(&server),
-        [
-            "UID COPY 7 Archive",
-            "UID STORE 7 +FLAGS (\\Deleted)",
-            "UID EXPUNGE 7",
-        ]
-    );
-}
-
-/// A remove under a minted key moves on a server without MOVE too, its
-/// target never asked (owner, 2026-11-21).
-///
-/// An interrupted move may leave a second copy in the target, never none.
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_under_a_minted_key_without_move_copies_unasked() {
-    let (server, result) = pushed_to_fake_imap(
-        |server| server.without_move(),
-        |_| PimdirChangeKind::Remove {
-            handle: PimdirHandle("7".into()),
-            to: Some(PimdirCollectionId("imap/Archive".into())),
-            link_id: Some(PimdirLinkId("dup:a@x#7".into())),
-            if_match: None,
-        },
-    );
-
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(result.relocated);
-    assert!(server.sent("UID SEARCH").is_empty());
-    assert_eq!(server.sent("UID COPY"), ["UID COPY 7 Archive"]);
-    assert_eq!(server.sent("UID EXPUNGE"), ["UID EXPUNGE 7"]);
-}
-
-/// A remove relocating its member on a server with neither MOVE nor
-/// UIDPLUS is held before any write.
-///
-/// A copy could not be followed by an expunge of its source alone, so
-/// nothing is copied, marked or moved (pimdir SYNC §4, §5).
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_relocating_without_move_nor_uidplus_is_held_unwritten() {
-    let (server, result) = pushed_to_fake_imap(
-        |server| {
-            server.without_move();
-            server.without_uidplus();
-        },
-        |_| PimdirChangeKind::Remove {
-            handle: PimdirHandle("7".into()),
-            to: Some(PimdirCollectionId("imap/Archive".into())),
-            link_id: Some(PimdirLinkId("b@x".into())),
-            if_match: None,
-        },
-    );
-
-    assert_ne!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(!result.relocated);
-    assert!(move_writes(&server).is_empty(), "nothing written");
-}
-
-/// An append taken without a UID, which no search finds either, is
-/// accepted with no handle.
-///
-/// The create is delivered and the next listing lands it, where a
-/// rejection had it appended again (pimdir SYNC §4).
-#[test]
-#[cfg(feature = "imap")]
-fn an_append_answered_no_uid_is_accepted_with_no_handle() {
-    const BODY: &str = "From: a@x\r\nSubject: undated\r\n\r\nbody\r\n";
-
-    let (server, result) = pushed_to_imap(true, |blobs| PimdirChangeKind::Add {
-        handle: PimdirLinkId("alt:undated".into()).provisional(),
-        link_id: Some(PimdirLinkId("alt:undated".into())),
-        flags: PimdirFlags::default(),
-        origin: None,
-        supersedes: None,
-        object: Some(blobs.stage_body(BODY.as_bytes()).unwrap().hash),
-    });
-
-    assert_eq!(server.sent("APPEND").len(), 1, "appended once");
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert_eq!(result.assigned, None);
-    assert!(!result.relocated);
-}
-
-/// A remove whose target holds the identity, on a server with no UIDPLUS, is
-/// held rather than relocated.
-///
-/// The server cannot expunge the one message, so the member stays where it
-/// is, neither filed a second time nor marked `\Deleted` (pimdir SYNC §4,
-/// §5).
-#[test]
-#[cfg(feature = "imap")]
-fn a_remove_into_a_target_holding_the_identity_without_uidplus_is_held() {
-    let (server, result) = pushed_to_imap(false, |_| PimdirChangeKind::Remove {
-        handle: PimdirHandle("7".into()),
-        to: Some(PimdirCollectionId("imap/Archive".into())),
-        link_id: Some(PimdirLinkId("a@x".into())),
-        if_match: None,
-    });
-
-    assert_ne!(result.outcome, PimdirPushOutcome::Accepted);
-    assert!(!result.relocated, "the target held it: nothing relocated");
-    assert!(server.sent("UID MOVE").is_empty(), "filed no second time");
-    assert!(
-        server.sent("UID STORE").is_empty(),
-        "nothing marked deleted"
-    );
-}
-
-/// An append to a server with no UIDPLUS is accepted with the UID a search
-/// on its `Message-ID` finds, never failed after it landed (pimdir SYNC §4).
-#[test]
-#[cfg(feature = "imap")]
-fn an_append_to_a_server_without_uidplus_is_found_by_its_message_id() {
-    const BODY: &str = "Message-ID: <new@x>\r\nFrom: a@x\r\nSubject: new\r\n\r\nbody\r\n";
-
-    let (server, result) = pushed_to_imap(false, |blobs| PimdirChangeKind::Add {
-        handle: PimdirLinkId("new@x".into()).provisional(),
-        link_id: Some(PimdirLinkId("new@x".into())),
-        flags: PimdirFlags::default(),
-        origin: None,
-        supersedes: None,
-        object: Some(blobs.stage_body(BODY.as_bytes()).unwrap().hash),
-    });
-
-    assert_eq!(server.sent("APPEND").len(), 1, "appended once");
-    assert_eq!(result.outcome, PimdirPushOutcome::Accepted);
-    assert_eq!(result.assigned, Some(PimdirHandle("8".into())));
-    let searched = server.sent("UID SEARCH");
-    assert!(
-        searched.iter().any(|line| line.contains("new@x")),
-        "{searched:?}"
-    );
-}
-
 /// A create holding no body names no member of its server yet.
 ///
 /// Pending or delivered, its provisional handle is owed no body fetch,
 /// which no server could answer (pimdir SYNC §2).
 #[test]
-#[cfg(feature = "imap")]
 fn a_create_naming_no_member_is_owed_no_body_fetch() {
     const INBOX: &str = "imap/INBOX";
 
-    let server = one_message(1, 7);
     let dir = tempfile::tempdir().unwrap();
-    let (_ctx, mut store) = bound_imap_inbox(dir.path(), &server, true, None);
+    let mut store = bound_inbox_store(dir.path(), None, 25);
     let create = |key: &str| PimdirPlacement {
         collection: PimdirCollectionId(INBOX.into()),
         handle: PimdirLinkId(key.into()).provisional(),
@@ -1582,38 +1257,9 @@ fn a_create_naming_no_member_is_owed_no_body_fetch() {
     assert_eq!(plans[0].1.len(), 25, "the bound members are still owed");
 }
 
-/// An IMAP side over `server` and a store binding 25 inbox messages.
-///
-/// Absences are accepted when `accept`; the bindings sit under
-/// `UIDVALIDITY` 1, UIDs 1 to 25, with `checkpoint` when given.
-#[cfg(feature = "imap")]
-fn bound_imap_inbox(
-    dir: &Path,
-    server: &crate::imap::fake::FakeImap,
-    accept: bool,
-    checkpoint: Option<Vec<u8>>,
-) -> (SourceCtx, PimdirSourceStore) {
-    bound_imap_messages(dir, server, accept, checkpoint, 25)
-}
-
-/// [`bound_imap_inbox`] binding `bound` messages, UIDs 1 to `bound`.
-#[cfg(feature = "imap")]
-fn bound_imap_messages(
-    dir: &Path,
-    server: &crate::imap::fake::FakeImap,
-    accept: bool,
-    checkpoint: Option<Vec<u8>>,
-    bound: u32,
-) -> (SourceCtx, PimdirSourceStore) {
-    use std::sync::{Arc, atomic::AtomicU64};
-
-    use pimalaya_stream::tls::Tls;
-
-    use crate::{
-        account::{ImapAccount, SourceAccountBackend},
-        throttle::Throttle,
-    };
-
+/// A store binding `bound` inbox messages of an IMAP source, UIDs 1 to
+/// `bound`, with `checkpoint` when given.
+fn bound_inbox_store(dir: &Path, checkpoint: Option<Vec<u8>>, bound: u32) -> PimdirSourceStore {
     let mut store = open_store(dir, "imap", "imap").unwrap();
     store
         .ensure_collection("imap/INBOX", "message/rfc822")
@@ -1649,16 +1295,50 @@ fn bound_imap_messages(
         });
     }
     store.write(writes).unwrap();
+    store
+}
+
+/// An IMAP side over `server` and a store binding 25 inbox messages.
+///
+/// Absences are accepted when `accept`; the bindings sit under
+/// `UIDVALIDITY` 1, UIDs 1 to 25, with `checkpoint` when given.
+#[cfg(feature = "imap")]
+fn bound_imap_inbox(
+    dir: &Path,
+    server: &crate::imap::fake::FakeImap,
+    accept: bool,
+    checkpoint: Option<Vec<u8>>,
+) -> (SourceCtx, PimdirSourceStore) {
+    bound_imap_messages(dir, server, accept, checkpoint, 25)
+}
+
+/// [`bound_imap_inbox`] binding `bound` messages, UIDs 1 to `bound`.
+#[cfg(feature = "imap")]
+fn bound_imap_messages(
+    dir: &Path,
+    server: &crate::imap::fake::FakeImap,
+    accept: bool,
+    checkpoint: Option<Vec<u8>>,
+    bound: u32,
+) -> (SourceCtx, PimdirSourceStore) {
+    use std::sync::{Arc, atomic::AtomicU64};
+
+    use crate::{
+        account::{ImapAccount, SourceAccountBackend},
+        throttle::Throttle,
+    };
+
+    let store = bound_inbox_store(dir, checkpoint, bound);
 
     let config: AccountConfig = toml::from_str("imap.server = \"imap://127.0.0.1:1\"").unwrap();
     let perms = config.sources().unwrap()["imap"].permissions();
     let account = SourceAccount {
         backend: SourceAccountBackend::Imap(ImapAccount {
             server: server.url.clone(),
-            tls: Tls::default(),
+            alpn: Vec::new(),
             starttls: false,
             sasl: None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            net: crate::app::net::direct(),
             sasl_ir: None,
             auto_id: None,
         }),
@@ -1768,7 +1448,7 @@ fn a_round_missing_most_of_the_inbox_parks_until_accepted() {
 #[cfg(feature = "imap")]
 fn a_rebuild_missing_most_of_the_inbox_parks_until_accepted() {
     let server = one_message(2, 100);
-    let checkpoint = || Some(crate::imap::backend::encode_checkpoint(1, 25));
+    let checkpoint = || Some(io_imap::pim::sync::checkpoint_encode(1, 25));
 
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, mut store) = bound_imap_inbox(dir.path(), &server, false, checkpoint());
@@ -1805,7 +1485,7 @@ fn a_rebuild_missing_most_of_the_inbox_parks_until_accepted() {
 #[cfg(feature = "imap")]
 fn a_capped_renumbered_mailbox_parks_on_one_absence() {
     let server = one_message(2, 100);
-    let checkpoint = || Some(crate::imap::backend::encode_checkpoint(1, 2));
+    let checkpoint = || Some(io_imap::pim::sync::checkpoint_encode(1, 2));
 
     let dir = tempfile::tempdir().unwrap();
     let (mut ctx, mut store) = bound_imap_messages(dir.path(), &server, false, checkpoint(), 2);
@@ -1844,352 +1524,6 @@ fn a_capped_renumbered_mailbox_parks_on_one_absence() {
     let mut report = SyncOutput::default();
     itemize_noted(&mut ctx, &mut report);
     assert!(report.absences.is_empty());
-}
-
-/// A writable QRESYNC mailbox holding two messages.
-#[cfg(feature = "imap")]
-fn two_messages_qresync() -> crate::imap::fake::FakeImap {
-    use crate::imap::fake::{FakeImap, FakeMailbox, FakeMessage};
-
-    let message = |uid: u32| FakeMessage {
-        uid,
-        flags: Vec::new(),
-        message_id: format!("m{uid}@x"),
-    };
-    FakeImap::start(
-        FakeMailbox {
-            uid_validity: 1,
-            highest_mod_seq: 9,
-            messages: vec![message(1), message(2)],
-            states_exists: true,
-        },
-        true,
-    )
-}
-
-/// The `SELECT` and `EXAMINE` lines `server` read so far.
-#[cfg(feature = "imap")]
-fn selects(server: &crate::imap::fake::FakeImap) -> usize {
-    server.sent("SELECT").len() + server.sent("EXAMINE").len()
-}
-
-/// A settled writable collection is listed once a run: its pull pass,
-/// no push pass after it, the store owing the server nothing.
-#[test]
-#[cfg(feature = "imap")]
-fn a_settled_collection_is_listed_once_a_run() {
-    let server = two_messages_qresync();
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, store) = bound_imap_messages(dir.path(), &server, false, None, 0);
-    let (mut ctxs, mut stores) = (vec![ctx], vec![store]);
-    let blobs = stores[0].blob_stage();
-    let collections = vec![String::from("imap/INBOX")];
-    let pacing = Pacing::new(
-        DownloadOrder::Newest,
-        Some(0),
-        Bodies::All,
-        std::time::Duration::ZERO,
-    );
-    let run = |ctxs: &mut [SourceCtx], stores: &mut [PimdirSourceStore]| {
-        let mut report = SyncOutput::default();
-        let spined = phase1_spine(
-            "imap",
-            &collections,
-            ctxs,
-            stores,
-            &blobs,
-            dir.path(),
-            false,
-            &pacing,
-            None,
-            false,
-            &GoneBodies::default(),
-            Progress::default(),
-            &mut report,
-        )
-        .unwrap();
-        assert_eq!(spined, collections);
-        assert!(report.unsettled.is_empty());
-    };
-
-    run(&mut ctxs, &mut stores);
-    assert_eq!(live_inbox(&stores[0]), 2);
-    let before = selects(&server);
-    run(&mut ctxs, &mut stores);
-
-    assert_eq!(selects(&server) - before, 1, "{:?}", server.sent(""));
-}
-
-/// A run reads the settled collections once, whatever the number of
-/// collections it spines, each still listed once.
-///
-/// Read once a collection, the read cost grew with their square.
-#[test]
-#[cfg(feature = "imap")]
-fn a_run_reads_the_settled_collections_once() {
-    let server = two_messages_qresync();
-    let dir = tempfile::tempdir().unwrap();
-    let (ctx, store) = bound_imap_messages(dir.path(), &server, false, None, 0);
-    let (mut ctxs, mut stores) = (vec![ctx], vec![store]);
-    let blobs = stores[0].blob_stage();
-    let collections: Vec<String> = ["imap/A", "imap/B", "imap/INBOX"]
-        .into_iter()
-        .map(String::from)
-        .collect();
-    for collection in &collections {
-        stores[0]
-            .ensure_collection(collection, "message/rfc822")
-            .unwrap();
-    }
-    let pacing = Pacing::new(
-        DownloadOrder::Newest,
-        Some(0),
-        Bodies::All,
-        std::time::Duration::ZERO,
-    );
-    let reads = || {
-        SETTLED_READS
-            .lock()
-            .unwrap()
-            .get(dir.path())
-            .copied()
-            .unwrap_or_default()
-    };
-    let run = |ctxs: &mut [SourceCtx], stores: &mut [PimdirSourceStore]| {
-        let mut report = SyncOutput::default();
-        phase1_spine(
-            "imap",
-            &collections,
-            ctxs,
-            stores,
-            &blobs,
-            dir.path(),
-            false,
-            &pacing,
-            None,
-            false,
-            &GoneBodies::default(),
-            Progress::default(),
-            &mut report,
-        )
-        .unwrap();
-        assert!(report.unsettled.is_empty());
-    };
-
-    run(&mut ctxs, &mut stores);
-    let (read, listed) = (reads(), selects(&server));
-    run(&mut ctxs, &mut stores);
-
-    assert_eq!(reads() - read, 1, "one read a run");
-    assert_eq!(selects(&server) - listed, 3, "{:?}", server.sent(""));
-}
-
-/// The pair twin: a source and a target holding the same two messages,
-/// each listed once a run once both sides settled.
-#[test]
-#[cfg(feature = "imap")]
-fn a_settled_pair_collection_is_listed_once_a_run() {
-    let left = two_messages_qresync();
-    let right = two_messages_qresync();
-    let dir = tempfile::tempdir().unwrap();
-    let config: AccountConfig = toml::from_str(&format!(
-        "store.root = {:?}\n\
-         sources.left.imap.server = {:?}\n\
-         targets.right.imap.server = {:?}\n",
-        dir.path().display().to_string(),
-        left.url.as_str(),
-        right.url.as_str(),
-    ))
-    .unwrap();
-    let config = config.namespaced("pair").unwrap();
-    StoreState::stamp(dir.path(), "pair", &config.mode().unwrap()).unwrap();
-    let sync = || {
-        let report = run(
-            "pair",
-            &config,
-            None,
-            &PimdirScope::unbounded(),
-            false,
-            1,
-            false,
-            &[],
-            false,
-            false,
-            Pacing::new(
-                DownloadOrder::Newest,
-                Some(0),
-                Bodies::All,
-                std::time::Duration::ZERO,
-            ),
-            false,
-            false,
-            Progress::default(),
-            None,
-            false,
-        )
-        .unwrap();
-        assert!(report.unsettled.is_empty(), "{report:?}");
-        assert_eq!(Exit::from(&report), Exit::Success, "{report:?}");
-    };
-
-    sync();
-    let before = (selects(&left), selects(&right));
-    sync();
-
-    let listed = (selects(&left) - before.0, selects(&right) - before.1);
-    assert_eq!(listed, (1, 1), "{:?} {:?}", left.sent(""), right.sent(""));
-}
-
-/// Queues the add of a message stating `Message-ID: <{id}>` into the inbox,
-/// its header block the fake server's, and drains it as the imap source.
-#[cfg(feature = "imap")]
-fn queued_add(dir: &Path, store: &mut PimdirSourceStore, id: &str) {
-    let body = format!(
-        "Message-ID: <{id}>\r\nDate: Thu, 29 Oct 2026 10:00:00 +0000\r\n\
-         Subject: fake\r\n\r\n"
-    );
-    PimdirProducer::open(dir, "tests")
-        .unwrap()
-        .enqueue_with_body("imap/INBOX", body.as_bytes(), |hash| PimdirAction::Add {
-            link_id: Some(PimdirLinkId(id.into())),
-            flags: PimdirFlags::default(),
-            object: Some(hash),
-            supersedes: None,
-        })
-        .unwrap();
-    let mut report = SyncOutput::default();
-    drain_queues(store, &mut report);
-    assert_eq!(report.drained[0].applied, 1, "{report:?}");
-}
-
-/// A renumbered mailbox binds an unpushed create to the message stating
-/// its `Message-ID`, as a page names it (pimdir SYNC §8).
-///
-/// One item, nothing appended, where the create was appended beside it.
-#[test]
-#[cfg(feature = "imap")]
-fn a_renumbered_mailbox_binds_a_pending_create_to_the_member_it_names() {
-    let server = one_message(2, 100);
-    server.keep_appends();
-    let dir = tempfile::tempdir().unwrap();
-    let checkpoint = Some(crate::imap::backend::encode_checkpoint(1, 5));
-    let (mut ctx, mut store) = bound_imap_messages(dir.path(), &server, false, checkpoint, 0);
-    queued_add(dir.path(), &mut store, "m1@x");
-
-    let blobs = store.blob_stage();
-    sync_side_rebuilding("imap/INBOX", &mut ctx, &mut store, &blobs, true, None).unwrap();
-
-    assert!(server.sent("APPEND").is_empty(), "{:?}", server.sent(""));
-    let held: Vec<_> = load_side(&store, "imap/INBOX")
-        .unwrap()
-        .into_iter()
-        .filter(|placement| placement.status != PimdirStatus::Tombstone)
-        .map(|placement| placement.handle.0)
-        .collect();
-    assert_eq!(held, ["100"]);
-}
-
-/// A renumbered mailbox binds another source's item to the message
-/// stating its `Message-ID` (pimdir SYNC §8).
-///
-/// One item, nothing appended, where the rekey minted a second item apart.
-#[test]
-#[cfg(feature = "imap")]
-fn a_renumbered_mailbox_binds_an_offered_item_to_the_member_it_names() {
-    let server = one_message(2, 100);
-    server.keep_appends();
-    let dir = tempfile::tempdir().unwrap();
-    let checkpoint = Some(crate::imap::backend::encode_checkpoint(1, 5));
-    let (mut ctx, mut store) = bound_imap_messages(dir.path(), &server, false, checkpoint, 0);
-    let mut other = open_store(dir.path(), "other", "imap").unwrap();
-    let body = b"Message-ID: <m1@x>\r\nSubject: fake\r\n\r\nhello\r\n";
-    let object = other.blob_stage().stage_body(body).unwrap();
-    other
-        .write(vec![
-            PimdirWriteOp::StoreObject {
-                object: object.clone(),
-                body: None,
-            },
-            PimdirWriteOp::UpsertPlacement(PimdirPlacement {
-                collection: PimdirCollectionId("imap/INBOX".into()),
-                handle: PimdirHandle("o1".into()),
-                link_id: Some(PimdirLinkId("m1@x".into())),
-                object: Some(object.hash.clone()),
-                level: PimdirLevel::Full,
-                summary: None,
-                sort_key: PimdirSortKey::default(),
-                flags: PimdirFlags::default(),
-                status: PimdirStatus::Clean,
-                conflict_revision: None,
-                conflict_object: None,
-                base: Some(PimdirBase {
-                    flags: PimdirFlags::default(),
-                    revision: None,
-                    object: Some(object.hash.clone()),
-                }),
-                origin: None,
-                server_object_id: None,
-            }),
-        ])
-        .unwrap();
-    drop(other);
-
-    let blobs = store.blob_stage();
-    sync_side_rebuilding("imap/INBOX", &mut ctx, &mut store, &blobs, true, None).unwrap();
-
-    assert!(server.sent("APPEND").is_empty(), "{:?}", server.sent(""));
-    let reader = PimdirReader::open(dir.path()).unwrap();
-    let items = reader.list_items("imap/INBOX", None, 10).unwrap();
-    assert_eq!(items.len(), 1, "{items:?}");
-}
-
-/// A create delivered with no member named lands as a page lands it once
-/// the rebuild of a renumbered mailbox names it (pimdir SYNC §8).
-///
-/// Its server has no UIDPLUS; it is reported created and appended once.
-#[test]
-#[cfg(feature = "imap")]
-fn a_delivered_create_a_rebuild_names_is_reported_created() {
-    use crate::imap::fake::{FakeImap, FakeMailbox, FakeMessage};
-
-    let server = FakeImap::start(
-        FakeMailbox {
-            uid_validity: 1,
-            highest_mod_seq: 1,
-            messages: Vec::new(),
-            states_exists: true,
-        },
-        false,
-    );
-    server.without_uidplus();
-    let dir = tempfile::tempdir().unwrap();
-    let (mut ctx, mut store) = bound_imap_messages(dir.path(), &server, false, None, 0);
-    queued_add(dir.path(), &mut store, "m1@x");
-    let blobs = store.blob_stage();
-    sync_side_rebuilding("imap/INBOX", &mut ctx, &mut store, &blobs, true, None).unwrap();
-    assert_eq!(server.sent("APPEND").len(), 1);
-
-    server.renumber(
-        2,
-        vec![FakeMessage {
-            uid: 50,
-            flags: Vec::new(),
-            message_id: String::from("m1@x"),
-        }],
-    );
-    let (report, _) =
-        sync_side_rebuilding("imap/INBOX", &mut ctx, &mut store, &blobs, true, None).unwrap();
-
-    assert!(
-        report
-            .events
-            .iter()
-            .any(|event| matches!(event, PimdirSyncEvent::Created(h) if h.0 == "50")),
-        "{:?}",
-        report.events
-    );
-    assert_eq!(server.sent("APPEND").len(), 1, "{:?}", server.sent(""));
-    assert_eq!(live_inbox(&store), 1);
 }
 
 /// A queued move into a collection where the other endpoint binds the
@@ -2288,7 +1622,7 @@ fn a_queued_move_reports_its_create_once() {
             .unwrap();
         let checkpoint = |collection: &str| PimdirWriteOp::SetCheckpoint {
             collection: PimdirCollectionId(collection.into()),
-            checkpoint: PimdirCheckpoint(crate::imap::backend::encode_checkpoint(1, 2)),
+            checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 2)),
         };
         store
             .write(vec![checkpoint("imap/INBOX"), checkpoint("imap/Archive")])
@@ -2350,7 +1684,7 @@ fn a_queued_move_itemized_across_its_push_reports_its_create_once() {
         .unwrap();
     let checkpoint = |collection: &str| PimdirWriteOp::SetCheckpoint {
         collection: PimdirCollectionId(collection.into()),
-        checkpoint: PimdirCheckpoint(crate::imap::backend::encode_checkpoint(1, 2)),
+        checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 2)),
     };
     store
         .write(vec![checkpoint("imap/INBOX"), checkpoint("imap/Archive")])
@@ -2403,6 +1737,378 @@ fn a_queued_move_itemized_across_its_push_reports_its_create_once() {
         .filter(|hunk| matches!(hunk, ItemHunk::Add { .. } | ItemHunk::Copy { .. }))
         .collect();
     assert_eq!(adds.len(), 1, "{adds:?}");
+}
+
+/// The IMAP client behind a connection of a pool.
+#[cfg(feature = "imap")]
+#[allow(irrefutable_let_patterns)]
+fn imap(client: &mut Client) -> &mut ImapClient {
+    let Client::Imap(client) = client else {
+        panic!("not an IMAP client");
+    };
+    client
+}
+
+/// A command naming UIDs listed before their mailbox was renumbered is
+/// refused, on every connection of the pool.
+///
+/// Each UID names another message then (RFC 3501 §2.3.1.1): it was flagged or
+/// expunged, or its body kept as the listed one's.
+#[test]
+#[cfg(feature = "imap")]
+fn a_uid_listed_before_a_renumbering_is_neither_written_nor_fetched() {
+    let server = one_message(1, 1);
+    let config = format!("imap.server = \"{}\"", server.url);
+    let config: AccountConfig = toml::from_str(&config).unwrap();
+    let account = Account::resolve_waiting(&config, Default::default()).unwrap();
+    let mut pool = Pool::open(account.get("imap").unwrap(), 2).unwrap();
+
+    let list = |pool: &mut Pool, mailbox: &str| {
+        let client = imap(pool.primary());
+        let request = PimdirEnumerate {
+            listing: PimdirListing::Round {
+                cursor: None,
+                band: false,
+            },
+            scope: PimdirScope::unbounded(),
+        };
+        let held = crate::client::Held {
+            handles: &HashSet::new(),
+            checkpoint: None,
+            coverage: None,
+        };
+        client.enumerate(mailbox, &request, held).unwrap();
+    };
+    let touch = |pool: &mut Pool| -> Vec<bool> {
+        let clients = pool.workers(2).unwrap().iter_mut();
+        let touched = clients.flat_map(|client| {
+            let client = imap(client);
+            let seen = Flag::from_raw("\\Seen");
+            let flagged = client.update_flags("INBOX", &["1"], &[seen], &[]);
+            let named = client.fetch_summaries("INBOX", &["1"]);
+            let mut body = Vec::new();
+            let fetched = client.get_message_stream("INBOX", "1", &mut body);
+            [flagged.is_ok(), named.is_ok(), fetched.is_ok()]
+        });
+        touched.collect()
+    };
+
+    list(&mut pool, "INBOX");
+    assert_eq!(touch(&mut pool), [true; 6]);
+
+    list(&mut pool, "Archive");
+    for client in pool.workers(2).unwrap() {
+        let client = imap(client);
+        client.find_message("Archive", "m1@x").unwrap();
+    }
+    server.change(|mailbox| mailbox.uid_validity = 2);
+    let before = server.commands.lock().unwrap().len();
+    assert_eq!(touch(&mut pool), [false; 6]);
+    let after = server.commands.lock().unwrap()[before..].to_vec();
+    assert!(
+        after.iter().all(|line| line.starts_with("SELECT")),
+        "{after:?}"
+    );
+
+    list(&mut pool, "INBOX");
+    assert_eq!(touch(&mut pool), [true; 6], "listed again");
+}
+
+/// A collection the server deleted stays while it holds what the server never
+/// had, waiting for a person; it retires once it holds nothing of the kind.
+///
+/// Retired with the target of a queued move, the remove was then pushed as a
+/// plain delete: the message was in no folder.
+#[test]
+#[cfg(feature = "imap")]
+fn a_collection_gone_from_its_server_stays_with_the_target_of_a_move() {
+    let server = one_message(1, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let (_ctx, mut store) = bound_imap_messages(dir.path(), &server, false, None, 1);
+    store
+        .ensure_collection("imap/Archive", "message/rfc822")
+        .unwrap();
+    let checkpoint = |collection: &str| PimdirWriteOp::SetCheckpoint {
+        collection: PimdirCollectionId(collection.into()),
+        checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 2)),
+    };
+    store
+        .write(vec![checkpoint("imap/INBOX"), checkpoint("imap/Archive")])
+        .unwrap();
+
+    let queue = |from: &str, action: &dyn Fn(i64) -> PimdirAction| {
+        let items = PimdirReader::open(dir.path())
+            .unwrap()
+            .list_items(from, None, 10)
+            .unwrap();
+        PimdirProducer::open(dir.path(), "tests")
+            .unwrap()
+            .enqueue(from, &action(items[0].seq), None)
+            .unwrap();
+        let mut drained = SyncOutput::default();
+        drain_queues(
+            &mut open_store(dir.path(), "imap", "imap").unwrap(),
+            &mut drained,
+        );
+        assert_eq!(drained.drained.len(), 1, "{drained:?}");
+    };
+    let listed = BTreeMap::from([(String::from("INBOX"), String::from("INBOX"))]);
+    let held = |store: &PimdirSourceStore| {
+        let collections = store.list_collections().unwrap();
+        collections.iter().any(|held| held.id == "imap/Archive")
+    };
+
+    queue("imap/INBOX", &|seq| PimdirAction::Move {
+        seq,
+        to: PimdirCollectionId("imap/Archive".into()),
+    });
+    let mut kept = SyncOutput::default();
+    retire_gone(&mut store, "imap", &listed, &mut kept).unwrap();
+    assert!(held(&store), "the last copy of the message went");
+    assert!(kept.collection_patch.is_empty(), "{kept:?}");
+    assert!(kept.left_waiting() && !kept.incomplete(), "{kept:?}");
+
+    queue("imap/Archive", &|seq| PimdirAction::Remove {
+        seq,
+        if_match: None,
+        resolves: None,
+    });
+    let mut retired = SyncOutput::default();
+    retire_gone(&mut store, "imap", &listed, &mut retired).unwrap();
+    assert!(!held(&store), "{retired:?}");
+    assert!(retired.errors.is_empty(), "{retired:?}");
+}
+
+/// A collection deleted on one endpoint is deleted on the other only once
+/// every message there is one the first had (pimdir SYNC §5).
+///
+/// A message that reached the other endpoint alone since the last run went
+/// with it, in no folder of either.
+#[test]
+#[cfg(feature = "imap")]
+fn a_crossed_delete_waits_for_a_message_the_other_endpoint_never_had() {
+    let (left, right) = (one_message(1, 1), one_message(1, 1));
+    left.list(&["Old"]);
+    right.list(&["Old"]);
+    let config: AccountConfig = toml::from_str(&format!(
+        "sources.left.imap = {{ server = \"{}\", collection.delete = true }}\n\
+         targets.right.imap.server = \"{}\"",
+        left.url, right.url
+    ))
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let run = |scope: PimdirScope| {
+        let account = Account::resolve_waiting(&config, Default::default()).unwrap();
+        let mode = config.mode().unwrap();
+        let endpoints = config.endpoints().unwrap();
+        let run = AccountRun {
+            name: "pair",
+            config: &config,
+            account: &account,
+            mode: &mode,
+            scope: &scope,
+            work_dir: dir.path(),
+            dry_run: false,
+            accept_absences: false,
+            connections: 1,
+            progress: Progress::default(),
+        };
+        let source = endpoints["left"].clone();
+        let (mut state, mut report) = (AccountState::default(), SyncOutput::default());
+        run_targets(
+            run,
+            &endpoints,
+            "left",
+            source,
+            None,
+            &mut state,
+            &mut report,
+        )
+        .unwrap();
+        report
+    };
+    let whole = PimdirScope::unbounded;
+
+    let first = run(whole());
+    assert!(first.errors.is_empty(), "{first:?}");
+
+    right.list(&[]);
+    left.change(|mailbox| {
+        let mut new = mailbox.messages[0].clone();
+        (new.uid, new.message_id) = (2, String::from("m2@x"));
+        mailbox.messages.push(new);
+    });
+    let kept = run(whole());
+    assert!(left.sent("DELETE").is_empty(), "m2@x went with its folder");
+    assert_eq!(kept.errors.len(), 1, "{kept:?}");
+    assert!(kept.collection_patch.is_empty(), "{kept:?}");
+
+    left.change(|mailbox| mailbox.messages.truncate(1));
+    let scoped = run(PimdirScope::since("2026-01-01T00:00:00Z"));
+    assert!(left.sent("DELETE").is_empty(), "a scope lists only a part");
+    assert_eq!(scoped.errors.len(), 1, "{scoped:?}");
+
+    let crossed = run(whole());
+    assert_eq!(left.sent("DELETE").len(), 1, "{crossed:?}");
+    assert!(crossed.errors.is_empty(), "{crossed:?}");
+}
+
+/// A queued folder deletion waits for the messages moved out of the folder,
+/// whose bodies the server alone has.
+///
+/// The intents run before the pushes: the folder deleted first, a message
+/// moved out of it was on no server.
+#[test]
+#[cfg(feature = "imap")]
+fn a_queued_collection_delete_waits_for_what_was_moved_out_of_it() {
+    use io_pimdir::intent::COLLECTION_DELETE;
+
+    let server = one_message(1, 1);
+    server.list(&["INBOX", "Work", "Archive"]);
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, mut store) = bound_imap_messages(dir.path(), &server, false, None, 1);
+    let config = r#"imap = { server = "imap://127.0.0.1:1", collection.delete = true }"#;
+    let config: AccountConfig = toml::from_str(config).unwrap();
+    let (mode, state) = (config.mode().unwrap(), AccountState::default());
+    declare(dir.path(), "imap", &config, &mode, &state).unwrap();
+    ctx.perms = config.sources().unwrap()["imap"].permissions();
+    store.rename_collection("imap/INBOX", "imap/Work").unwrap();
+    store
+        .ensure_collection("imap/Archive", "message/rfc822")
+        .unwrap();
+    let checkpoint = |collection: &str| PimdirWriteOp::SetCheckpoint {
+        collection: PimdirCollectionId(collection.into()),
+        checkpoint: PimdirCheckpoint(io_imap::pim::sync::checkpoint_encode(1, 2)),
+    };
+    store
+        .write(vec![checkpoint("imap/Work"), checkpoint("imap/Archive")])
+        .unwrap();
+
+    let seq = |collection: &str| {
+        let reader = PimdirReader::open(dir.path()).unwrap();
+        reader.list_items(collection, None, 10).unwrap()[0].seq
+    };
+    let queue = |collection: &str, action: PimdirAction| {
+        PimdirProducer::open(dir.path(), "tests")
+            .unwrap()
+            .enqueue(collection, &action, None)
+            .unwrap();
+    };
+    let leave = PimdirAction::Move {
+        seq: seq("imap/Work"),
+        to: PimdirCollectionId("imap/Archive".into()),
+    };
+    queue("imap/Work", leave);
+    let delete = PimdirAction::Unknown {
+        kind: COLLECTION_DELETE.into(),
+        payload: String::from(r#"{"v":1,"source":"imap"}"#),
+        object_hash: None,
+    };
+    queue("imap/Work", delete);
+
+    let mut held = SyncOutput::default();
+    drain_queues(&mut store, &mut held);
+    drain_collection_intents(&mut [&mut ctx], &mut store, false, &mut held);
+    assert!(server.sent("DELETE").is_empty(), "the message went with it");
+    assert!(held.incomplete() && !held.left_waiting(), "{held:?}");
+
+    let gone = PimdirAction::Remove {
+        seq: seq("imap/Archive"),
+        if_match: None,
+        resolves: None,
+    };
+    queue("imap/Archive", gone);
+    let mut deleted = SyncOutput::default();
+    drain_queues(&mut store, &mut deleted);
+    drain_collection_intents(&mut [&mut ctx], &mut store, false, &mut deleted);
+    assert_eq!(server.sent("DELETE").len(), 1, "{deleted:?}");
+    assert!(deleted.errors.is_empty(), "{deleted:?}");
+}
+
+/// A run whose queue did not drain pulls nothing.
+///
+/// An update queued with no body it read replaces the one the store holds:
+/// drained by the next run, it went over the edit this one had pulled, then
+/// over the server's.
+#[test]
+#[cfg(feature = "imap")]
+fn a_run_pulls_nothing_under_a_queue_that_did_not_drain() {
+    let server = one_message(1, 1);
+    let dir = tempfile::tempdir().unwrap();
+    let config = format!(
+        "store.root = {:?}\nimap.server = \"{}\"",
+        dir.path(),
+        server.url
+    );
+    let config: AccountConfig = toml::from_str(&config).unwrap();
+    create_store(dir.path()).unwrap();
+    StoreState::stamp(dir.path(), "live", &config.mode().unwrap()).unwrap();
+
+    let sync = |drained: SyncOutput| {
+        run(
+            "live",
+            &config,
+            None,
+            &PimdirScope::unbounded(),
+            false,
+            1,
+            true,
+            &[],
+            false,
+            false,
+            Pacing::default(),
+            false,
+            false,
+            Progress::default(),
+            Some(drained),
+            false,
+        )
+        .unwrap()
+    };
+
+    let mut undrained = SyncOutput::default();
+    undrained.note_step_failure(FailedStep::Queue, None, &anyhow!("disk I/O error"));
+    let report = sync(undrained);
+    assert!(server.commands.lock().unwrap().is_empty(), "{report:?}");
+    assert!(report.incomplete());
+
+    let report = sync(SyncOutput::default());
+    assert!(!server.sent("SELECT").is_empty(), "{report:?}");
+    assert!(!report.incomplete(), "{report:?}");
+}
+
+/// A body a batch answers empty is read again alone, never stored as the
+/// message.
+#[test]
+#[cfg(feature = "imap")]
+fn a_body_a_batch_answers_empty_is_not_the_message() {
+    let server = one_message(1, 1);
+    server.change(|mailbox| {
+        let mut second = mailbox.messages[0].clone();
+        second.uid = 2;
+        mailbox.messages.push(second);
+    });
+    server.set_header(2, b"");
+    let dir = tempfile::tempdir().unwrap();
+    let (mut ctx, store) = bound_imap_messages(dir.path(), &server, false, None, 2);
+    let blobs = store.blob_stage();
+    let handles = ["1", "2"].map(PimdirHandle::from);
+
+    let client = ctx.pool.primary();
+    let read = hydrate_batch(
+        Kind::Mail,
+        client,
+        "INBOX",
+        &handles,
+        &|_| None,
+        &blobs,
+        None,
+    );
+    let read = read.unwrap();
+
+    let stored: Vec<_> = read.items.iter().map(|item| item.handle.as_str()).collect();
+    assert_eq!(stored, ["1"]);
+    assert_eq!(read.gone, [PimdirHandle::from("2")]);
 }
 
 fn names(names: &[&str]) -> BTreeSet<String> {
@@ -3144,7 +2850,7 @@ fn a_target_s_events_only_calendar_refuses_a_task_before_it_is_queued() {
     record_pair_listing(
         &declaring,
         &mut state,
-        "caldav",
+        &mut open_store(dir.path(), "caldav", "live").unwrap(),
         &mut taskless,
         [&source, &target],
         &[],
@@ -3209,7 +2915,7 @@ fn a_calendar_met_mid_run_is_gated_from_its_first_item_sync() {
     let mut state = AccountState::default();
     declare(dir.path(), "live", &config, &mode, &state).unwrap();
 
-    let store = open_store(dir.path(), "caldav", "live").unwrap();
+    let mut store = open_store(dir.path(), "caldav", "live").unwrap();
     let listed = [
         calendar("events", Some(false)),
         calendar("work", Some(true)),
@@ -3223,7 +2929,7 @@ fn a_calendar_met_mid_run_is_gated_from_its_first_item_sync() {
         roles: None,
     };
     record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3258,7 +2964,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
     let config: AccountConfig = toml::from_str(CALDAV).unwrap();
     let mode = config.mode().unwrap();
     declare(dir.path(), "live", &config, &mode, &state).unwrap();
-    let store = open_store(dir.path(), "caldav", "live").unwrap();
+    let mut store = open_store(dir.path(), "caldav", "live").unwrap();
     store
         .ensure_collection("caldav/events", "text/calendar")
         .unwrap();
@@ -3279,7 +2985,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
     };
 
     let fresh = record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3291,7 +2997,7 @@ fn a_listing_names_the_collections_new_to_the_store() {
 
     assert_eq!(fresh, ["work"]);
     let again = record_listing(
-        &store,
+        &mut store,
         &declaring,
         &mut state,
         "caldav",
@@ -3337,7 +3043,7 @@ fn record_local(dir: &Path, state: &mut AccountState, listed: &[Collection]) {
         config: &config,
         mode: &mode,
     };
-    let store = open_store(dir, "caldav", "live").unwrap();
+    let mut store = open_store(dir, "caldav", "live").unwrap();
     let names = names_by_id(listed);
     let kept: Vec<String> = listed.iter().map(|c| c.id.clone()).collect();
     let listing = Listing {
@@ -3347,7 +3053,7 @@ fn record_local(dir: &Path, state: &mut AccountState, listed: &[Collection]) {
         roles: None,
     };
     record_listing(
-        &store,
+        &mut store,
         &declaring,
         state,
         "caldav",
@@ -3473,7 +3179,7 @@ fn a_pair_s_listed_calendar_refuses_a_task_before_its_first_sync() {
     record_pair_listing(
         &declaring,
         &mut state,
-        "caldav",
+        &mut open_store(dir.path(), "caldav", "live").unwrap(),
         &mut taskless,
         [&source, &target],
         &common,
@@ -3863,7 +3569,7 @@ impl PimdirRemote for MutableRemote {
                         }
                     }
                 }
-                other => anyhow::bail!("unexpected push: {other:?}"),
+                other => bail!("unexpected push: {other:?}"),
             };
             results.push(result);
         }
@@ -4156,7 +3862,7 @@ impl PimdirRemote for CardServer {
 /// pass runs it.
 #[cfg(any(feature = "carddav", feature = "caldav"))]
 fn pull_endpoint(store: &mut PimdirSourceStore, server: &mut CardServer) -> PimdirSyncReport {
-    let verb = sync_verb(
+    let params = sync_params(
         "contacts",
         false,
         PimdirPushRights::all(),
@@ -4164,7 +3870,7 @@ fn pull_endpoint(store: &mut PimdirSourceStore, server: &mut CardServer) -> Pimd
         PimdirScope::unbounded(),
         false,
     );
-    run_verb(store, server, verb).unwrap()
+    pass(store, server, params).unwrap()
 }
 
 /// Two endpoints of one account over one store, `left` and `right`.
@@ -4391,7 +4097,7 @@ fn a_fetched_divergence_settles_by_the_side_s_policy() {
         pull_endpoint(&mut source, &mut CardServer::at("v1", &agreed));
         pull_endpoint(&mut target, &mut CardServer::at("w1", &agreed));
         pull_endpoint(&mut source, &mut CardServer::at("v2", &card("+2", "old")));
-        let verb = sync_verb(
+        let params = sync_params(
             "contacts",
             false,
             PimdirPushRights::all(),
@@ -4400,7 +4106,7 @@ fn a_fetched_divergence_settles_by_the_side_s_policy() {
             false,
         );
         let edited = card("+3", "old");
-        let parked = run_verb(&mut target, &mut CardServer::bare("w2", &edited), verb).unwrap();
+        let parked = pass(&mut target, &mut CardServer::bare("w2", &edited), params).unwrap();
         assert_eq!(parked.conflicts, 1, "the target's pull parked it");
         let unread: Vec<PimdirHandle> = conflicted_placements(&target, "contacts", "right")
             .unwrap()
@@ -4471,7 +4177,7 @@ fn a_one_way_overwrite_keeps_the_target_body_as_a_retained_item() {
     pull_endpoint(&mut source, &mut CardServer::at("v1", &agreed));
     pull_endpoint(&mut target, &mut CardServer::at("w1", &agreed));
     pull_endpoint(&mut source, &mut CardServer::at("v2", &card("+2", "old")));
-    let verb = sync_verb(
+    let params = sync_params(
         "contacts",
         false,
         PimdirPushRights::all(),
@@ -4480,7 +4186,7 @@ fn a_one_way_overwrite_keeps_the_target_body_as_a_retained_item() {
         false,
     );
     let edited = card("+3", "old");
-    let parked = run_verb(&mut target, &mut CardServer::at("w2", &edited), verb).unwrap();
+    let parked = pass(&mut target, &mut CardServer::at("w2", &edited), params).unwrap();
     assert_eq!(parked.conflicts, 1, "the target's pull parked it");
 
     let mut overruled = Vec::new();
@@ -4548,7 +4254,7 @@ fn a_one_way_overwrite_fetches_an_unread_target_body_before_keeping_it() {
     pull_endpoint(&mut source, &mut CardServer::at("v1", &agreed));
     pull_endpoint(&mut target, &mut CardServer::at("w1", &agreed));
     pull_endpoint(&mut source, &mut CardServer::at("v2", &card("+2", "old")));
-    let verb = sync_verb(
+    let params = sync_params(
         "contacts",
         false,
         PimdirPushRights::all(),
@@ -4557,7 +4263,7 @@ fn a_one_way_overwrite_fetches_an_unread_target_body_before_keeping_it() {
         false,
     );
     let edited = card("+3", "old");
-    let parked = run_verb(&mut target, &mut CardServer::bare("w2", &edited), verb).unwrap();
+    let parked = pass(&mut target, &mut CardServer::bare("w2", &edited), params).unwrap();
     assert_eq!(parked.conflicts, 1, "the target's pull parked it");
     let placement = load_side(&target, "contacts").unwrap().remove(0);
     assert_eq!(placement.conflict_object, None, "the target's body unread");
@@ -4617,7 +4323,7 @@ fn a_one_way_target_s_own_edit_is_overwritten_and_its_body_kept() {
 
     pull_endpoint(&mut source, &mut CardServer::at("v1", &agreed));
     pull_endpoint(&mut target, &mut CardServer::at("w1", &agreed));
-    let verb = sync_verb(
+    let params = sync_params(
         "contacts",
         false,
         PimdirPushRights::all(),
@@ -4626,7 +4332,7 @@ fn a_one_way_target_s_own_edit_is_overwritten_and_its_body_kept() {
         false,
     );
     let edited = card("+3", "old");
-    let pulled = run_verb(&mut target, &mut CardServer::at("w2", &edited), verb).unwrap();
+    let pulled = pass(&mut target, &mut CardServer::at("w2", &edited), params).unwrap();
     assert_eq!(pulled.conflicts, 1, "{:?}", pulled.events);
     assert!(
         !pulled
@@ -4963,7 +4669,7 @@ fn a_refused_write_keeps_its_code_and_causes() {
     let json = serde_json::to_value(&report).unwrap();
     assert_eq!(
         json["errors"],
-        serde_json::json!([{
+        json!([{
             "id": "card1",
             "code": "permission-denied",
             "error": "Cannot update card1 in Default",
@@ -5477,10 +5183,10 @@ fn a_server_delete_is_named_once_on_each_endpoint() {
         ..Default::default()
     };
 
-    let parked = run_verb(
+    let parked = pass(
         &mut left,
         &mut left_remote,
-        sync_verb_with("contacts", opts(false), true),
+        sync_params_with("contacts", opts(false), true),
     )
     .unwrap();
     assert_eq!(
@@ -5493,10 +5199,10 @@ fn a_server_delete_is_named_once_on_each_endpoint() {
     assert!(parked.events.is_empty(), "{:?}", parked.events);
 
     let before = flag_snapshot(&left, "contacts", "left").unwrap();
-    let pull = run_verb(
+    let pull = pass(
         &mut left,
         &mut left_remote,
-        sync_verb_with("contacts", opts(true), true),
+        sync_params_with("contacts", opts(true), true),
     )
     .unwrap();
     assert!(
@@ -5603,10 +5309,10 @@ fn sync_with(
     remote: &mut MutableRemote,
     rights: PimdirPushRights,
 ) -> PimdirSyncReport {
-    run_verb(
+    pass(
         store,
         remote,
-        sync_verb(
+        sync_params(
             "contacts",
             true,
             rights,
@@ -5779,24 +5485,19 @@ fn a_moved_card_is_itemized_as_both_its_halves() {
 fn carddav_ctx(dry_run: bool) -> SourceCtx {
     use std::sync::{Arc, atomic::AtomicU64};
 
-    use pimalaya_stream::tls::Tls;
+    use crate::{account::SourceAccountBackend, dav::client::DavClient, throttle::Throttle};
 
-    use crate::{account::SourceAccountBackend, throttle::Throttle};
-
-    let (client, _wire) = crate::dav::client::DavClient::scripted(
-        crate::dav::client::DavKind::Card,
-        "/dav/alice/",
-        Vec::new(),
-    );
+    let (client, _wire) =
+        DavClient::scripted(crate::dav::client::DavKind::Card, "/dav/alice/", Vec::new());
     let account = SourceAccount {
         backend: SourceAccountBackend::Dav(crate::account::DavAccount {
             kind: crate::dav::client::DavKind::Card,
             endpoint: crate::account::DavEndpoint::Server(
                 url::Url::parse("https://dav.example.org/").unwrap(),
             ),
-            tls: Tls::default(),
-            auth: io_webdav::rfc4918::WebdavAuth::None,
-            proxy: pimalaya_stream::proxy::Proxy::None,
+            alpn: Vec::new(),
+            auth: None,
+            net: crate::app::net::direct(),
         }),
         #[cfg(feature = "smtp")]
         smtp: None,
@@ -5978,7 +5679,7 @@ fn a_duplicated_identity_is_two_items_and_no_warning() {
 
     let json = serde_json::to_value(&report).unwrap();
     assert!(json.get("ambiguous").is_none(), "{json}");
-    assert_eq!(json["errors"], serde_json::json!([]), "{json}");
+    assert_eq!(json["errors"], json!([]), "{json}");
 }
 
 /// A target refusing the second copy is the one thing worth a line.
@@ -6968,7 +6669,7 @@ impl PimdirRemote for FullListingRemote {
         _collection: &PimdirCollectionId,
         _changes: Vec<PimdirChange>,
     ) -> Result<Vec<PimdirPushResult>, Self::Error> {
-        anyhow::bail!("the listing remote is never pushed to")
+        bail!("the listing remote is never pushed to")
     }
 }
 
@@ -6989,10 +6690,10 @@ fn spine(
         .collect();
 
     let mut report = SyncOutput::default();
-    let pull = run_verb(
+    let pull = pass(
         store,
         remote,
-        sync_verb(
+        sync_params(
             collection,
             false,
             PimdirPushRights::all(),
@@ -7156,7 +6857,7 @@ impl PimdirRemote for NoWire {
         _collection: &PimdirCollectionId,
         _request: PimdirEnumerate,
     ) -> Result<PimdirEnumerated, Self::Error> {
-        anyhow::bail!("no wire")
+        bail!("no wire")
     }
 
     fn fetch(
@@ -7165,7 +6866,7 @@ impl PimdirRemote for NoWire {
         _handles: Vec<PimdirHandle>,
         _tier: PimdirTier,
     ) -> Result<Vec<PimdirFetchedItem>, Self::Error> {
-        anyhow::bail!("no wire")
+        bail!("no wire")
     }
 
     fn push(
@@ -7173,7 +6874,7 @@ impl PimdirRemote for NoWire {
         _collection: &PimdirCollectionId,
         _changes: Vec<PimdirChange>,
     ) -> Result<Vec<PimdirPushResult>, Self::Error> {
-        anyhow::bail!("no wire")
+        bail!("no wire")
     }
 }
 
@@ -7231,7 +6932,7 @@ fn an_interrupted_hydration_keeps_the_batches_it_applied() {
     let mut workers = [&mut store];
     let outcome = hydrate_pool(&mut workers, batches, |store, batch| {
         if fetched.fetch_add(1, Ordering::Relaxed) == 2 {
-            anyhow::bail!("connection lost");
+            bail!("connection lost");
         }
         let collection = &batch.collection;
         let items = batch
@@ -7471,7 +7172,7 @@ impl PimdirRemote for PagedRemote {
             .unwrap_or(0);
         if self.fail_at == Some(index) {
             self.fail_at = None;
-            anyhow::bail!("connection reset by peer");
+            bail!("connection reset by peer");
         }
 
         let items = self.pages[index]
@@ -7505,7 +7206,7 @@ impl PimdirRemote for PagedRemote {
         _handles: Vec<PimdirHandle>,
         _tier: PimdirTier,
     ) -> Result<Vec<PimdirFetchedItem>, Self::Error> {
-        anyhow::bail!("every member arrives named")
+        bail!("every member arrives named")
     }
 
     fn push(
@@ -7513,7 +7214,7 @@ impl PimdirRemote for PagedRemote {
         _collection: &PimdirCollectionId,
         changes: Vec<PimdirChange>,
     ) -> Result<Vec<PimdirPushResult>, Self::Error> {
-        anyhow::bail!("nothing is staged, so nothing pushes: {changes:?}")
+        bail!("nothing is staged, so nothing pushes: {changes:?}")
     }
 }
 
@@ -7554,7 +7255,7 @@ fn mailbox_with_an_old_message(dir: &Path) -> PimdirSourceStore {
 }
 
 fn scoped_sync(store: &mut PimdirSourceStore, remote: &mut PagedRemote) -> Result<()> {
-    let verb = sync_verb(
+    let params = sync_params(
         "imap/INBOX",
         true,
         PimdirPushRights::all(),
@@ -7562,7 +7263,7 @@ fn scoped_sync(store: &mut PimdirSourceStore, remote: &mut PagedRemote) -> Resul
         PimdirScope::since("2026-09-07T00:00:00Z"),
         false,
     );
-    run_verb(store, remote, verb).map(|_| ())
+    pass(store, remote, params).map(|_| ())
 }
 
 fn handles_of(store: &PimdirSourceStore) -> BTreeSet<String> {
@@ -7689,7 +7390,7 @@ fn a_band_round_keeps_the_undated_mail_it_does_not_list() {
 
     remote.pages = vec![vec![("5", Some("Mon, 02 Mar 2026 10:00:00 +0000"))]];
     let requests = remote.requests.len();
-    let verb = sync_verb(
+    let params = sync_params(
         "imap/INBOX",
         true,
         PimdirPushRights::all(),
@@ -7697,7 +7398,7 @@ fn a_band_round_keeps_the_undated_mail_it_does_not_list() {
         PimdirScope::since("2026-01-01T00:00:00Z"),
         false,
     );
-    run_verb(&mut store, &mut remote, verb).unwrap();
+    pass(&mut store, &mut remote, params).unwrap();
 
     assert!(
         remote.requests[requests..]
@@ -7800,7 +7501,7 @@ fn paged_sync(
     remote: &mut PagedRemote,
     pager: &mut dyn Pager,
 ) -> Result<()> {
-    let verb = sync_verb(
+    let params = sync_params(
         "imap/INBOX",
         false,
         PimdirPushRights::all(),
@@ -7808,7 +7509,7 @@ fn paged_sync(
         PimdirScope::since("2026-09-07T00:00:00Z"),
         false,
     );
-    run_verb_paged(store, remote, verb, Some(pager)).map(|_| ())
+    run_sync(store, remote, params, Some(pager)).map(|_| ())
 }
 
 fn bodied(store: &PimdirSourceStore) -> BTreeSet<String> {
@@ -7955,7 +7656,7 @@ fn paused_sync(
     remote: &mut PagedRemote,
     pager: &mut dyn Pager,
 ) -> bool {
-    let verb = sync_verb(
+    let params = sync_params(
         "imap/INBOX",
         false,
         PimdirPushRights::all(),
@@ -7963,10 +7664,7 @@ fn paused_sync(
         PimdirScope::since("2026-09-07T00:00:00Z"),
         false,
     );
-    match run_verb_paged(store, remote, verb, Some(pager)).unwrap() {
-        Paged::Done(_) => false,
-        Paged::Paused(_) => true,
-    }
+    run_sync(store, remote, params, Some(pager)).unwrap().1
 }
 
 /// A paused round leaves the store as a run killed after its first page
@@ -8440,7 +8138,7 @@ fn a_running_verb_keeps_the_collector_out() {
         refused: Vec::new(),
     };
 
-    let verb = sync_verb(
+    let params = sync_params(
         "imap/INBOX",
         true,
         PimdirPushRights::all(),
@@ -8448,7 +8146,7 @@ fn a_running_verb_keeps_the_collector_out() {
         PimdirScope::since("2026-09-07T00:00:00Z"),
         false,
     );
-    run_verb(&mut store, &mut remote, verb).unwrap();
+    pass(&mut store, &mut remote, params).unwrap();
 
     assert!(!remote.refused.is_empty(), "the verb listed");
     assert!(

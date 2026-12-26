@@ -24,17 +24,28 @@ pub mod state;
 pub mod storage;
 pub mod submit;
 
-use std::sync::OnceLock;
+use std::{convert::Infallible, fmt::Display, future::Future, pin::pin, sync::OnceLock};
 
 use anyhow::{Result, anyhow};
+use io_free::{
+    buffer::ReadBufferNone,
+    io::Io,
+    pump::{Pump, PumpState},
+};
 use io_pimdir::{
     client::PimdirSourceStore,
     codec::{self, PimdirPayloadOutcome},
     collection::PimdirCollectionId,
-    coroutine::*,
+    coroutine::{
+        PimdirCollectionEnumerateParams, PimdirEngine, PimdirEngineOutput, PimdirEngineYield,
+        PimdirRemoteOutput, PimdirRemoteYield,
+    },
     hub::PimdirSourceId,
     placement::PimdirHandle,
+    rekey::{PimdirRekeyReport, pimdir_rekey},
     remote::{PimdirEnumerated, PimdirListing, PimdirRemote},
+    sync::{PimdirSyncParams, PimdirSyncReport, pimdir_sync},
+    upgrade::{PimdirUpgradeParams, PimdirUpgradeReport, pimdir_upgrade},
 };
 use pimalaya_cli::signal::Shutdown;
 
@@ -79,26 +90,55 @@ pub fn states_unknown_version(kind: &str, payload: &str) -> bool {
     codec::payload_outcome(kind, payload) == PimdirPayloadOutcome::Unknown
 }
 
-/// Runs an io-pimdir coroutine to completion over borrowed seams.
+/// Reconciles a collection with its remote ([`pimdir_sync`]).
 ///
-/// io-pimdir's `PimdirSourceStore::run`, but borrowing the remote, so the
-/// driver keeps its long-lived store handle and client across the
-/// ephemeral coroutine.
-pub fn run_verb<R, C, T, E>(
+/// `pager` is told each page that landed. The answer is the report, and
+/// whether the pager paused the sync, the report then telling what landed.
+pub fn run_sync<R>(
     store: &mut PimdirSourceStore,
     remote: &mut R,
-    coroutine: C,
-) -> Result<T>
+    params: PimdirSyncParams,
+    pager: Option<&mut dyn Pager>,
+) -> Result<(PimdirSyncReport, bool)>
 where
     R: PimdirRemote,
-    R::Error: std::fmt::Display,
-    E: std::fmt::Display,
-    C: PimdirCoroutine<Yield = PimdirYield, Return = Result<T, E>>,
+    R::Error: Display,
 {
-    match run_verb_paged(store, remote, coroutine, None)? {
-        Paged::Done(out) => Ok(out),
-        Paged::Paused(_) => unreachable!("only a pager pauses a verb"),
-    }
+    let mut report = PimdirSyncReport::default();
+    let verb = |io| pimdir_sync(io, params, &mut report);
+    let done = run_verb(store, remote, verb, pager)?;
+    Ok((report, done.is_none()))
+}
+
+/// Raises placements of a collection to a tier ([`pimdir_upgrade`]).
+pub fn run_upgrade<R>(
+    store: &mut PimdirSourceStore,
+    remote: &mut R,
+    params: PimdirUpgradeParams,
+) -> Result<PimdirUpgradeReport>
+where
+    R: PimdirRemote,
+    R::Error: Display,
+{
+    let verb = async |io| Ok::<_, Infallible>(pimdir_upgrade(io, params).await);
+    let done = run_verb(store, remote, verb, None)?;
+    Ok(done.expect("only a pager pauses a verb"))
+}
+
+/// Rebuilds a collection onto its new handles ([`pimdir_rekey`]).
+pub fn run_rekey<R>(
+    store: &mut PimdirSourceStore,
+    remote: &mut R,
+    collection: &str,
+    accept_absences: bool,
+) -> Result<PimdirRekeyReport>
+where
+    R: PimdirRemote,
+    R::Error: Display,
+{
+    let verb = |io| pimdir_rekey(io, collection.into(), accept_absences);
+    let done = run_verb(store, remote, verb, None)?;
+    Ok(done.expect("only a pager pauses a verb"))
 }
 
 /// Whether a verb goes on listing, as its [`Pager`] answers at rest.
@@ -113,18 +153,11 @@ pub enum Rest {
     Pause,
 }
 
-/// How a paged verb ended: completed, or paused by its pager, the
-/// coroutine handed back so its partial report can be read.
-pub enum Paged<T, C> {
-    Done(T),
-    Paused(C),
-}
-
 /// Watches a verb's listing page by page.
 ///
 /// Called where the store is at rest: no write of the verb is pending, and
-/// nothing it loaded outlives the next page (the sync coroutine reloads what
-/// a page names), so another verb may write the collection there.
+/// nothing it loaded outlives the next page (the sync reloads what a page
+/// names), so another verb may write the collection there.
 pub trait Pager {
     /// The listing is about to ask for `next`, or the verb completed (`None`).
     ///
@@ -147,53 +180,61 @@ pub trait Pager {
     fn listed(&mut self);
 }
 
-/// [`run_verb`], telling `pager` each time a page of the listing has landed,
-/// and stopping where it answers [`Rest::Pause`].
+/// Runs a verb over borrowed seams, `None` once `pager` paused it.
 ///
-/// A page is written whole, its pushes settled, before the coroutine asks
-/// again, so dropping the coroutine there leaves what a kill would. The verb
-/// counts as in flight throughout (pimdir STORAGE §5).
-pub fn run_verb_paged<R, C, T, E>(
+/// A page is written whole, its pushes settled, before the verb asks again,
+/// so dropping it there leaves what a kill would. The verb counts as in
+/// flight throughout (pimdir STORAGE §5).
+fn run_verb<R, F, Fut, T, E>(
     store: &mut PimdirSourceStore,
     remote: &mut R,
-    mut coroutine: C,
+    verb: F,
     mut pager: Option<&mut dyn Pager>,
-) -> Result<Paged<T, C>>
+) -> Result<Option<T>>
 where
     R: PimdirRemote,
-    R::Error: std::fmt::Display,
-    E: std::fmt::Display,
-    C: PimdirCoroutine<Yield = PimdirYield, Return = Result<T, E>>,
+    R::Error: Display,
+    F: FnOnce(Io<PimdirEngine>) -> Fut,
+    Fut: Future<Output = Result<T, E>>,
+    E: Display,
 {
     let _running = store.running();
-    let mut arg: Option<PimdirArg> = None;
+    let verb = pin!(verb(Io::new()));
+    let mut pump = Pump::<PimdirEngine, _, _>::new(verb, ReadBufferNone::default());
     let mut page: Option<(PimdirCollectionId, Vec<PimdirHandle>)> = None;
     let mut first = true;
 
     loop {
-        let yielded = match coroutine.resume(arg.take()) {
-            PimdirCoroutineState::Complete(Ok(out)) => {
+        let (request, answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(Ok(out)) => {
                 if let (Some(pager), Some((collection, landed))) = (pager.as_deref_mut(), page) {
                     pager.at_rest(store, &collection, landed, false, None);
                 }
-                return Ok(Paged::Done(out));
+                return Ok(Some(out));
             }
-            PimdirCoroutineState::Complete(Err(err)) => {
+            PumpState::Complete(Err(err)) => {
                 return Err(anyhow!("Offline engine error: {err}"));
             }
-            PimdirCoroutineState::Yielded(yielded) => yielded,
         };
 
-        let serviced = store
-            .service(yielded)
-            .map_err(|err| anyhow!("Storage error: {err}"))?;
+        let request = match request {
+            PimdirEngineYield::Store(request) => {
+                let served = store
+                    .serve(request)
+                    .map_err(|err| anyhow!("Storage error: {err}"))?;
+                answer.reply(PimdirEngineOutput::Store(served));
+                continue;
+            }
+            PimdirEngineYield::Remote(request) => request,
+        };
 
-        arg = Some(match serviced {
-            Ok(arg) => arg,
-            Err(PimdirYield::WantsEnumerate {
-                collection,
-                request,
-            }) => {
+        answer.reply(PimdirEngineOutput::Remote(match request {
+            PimdirRemoteYield::Enumerate(params) => {
+                let PimdirCollectionEnumerateParams {
+                    collection,
+                    request,
+                } = params;
                 if let Some(pager) = pager.as_deref_mut() {
                     let resumed = first
                         && matches!(
@@ -206,7 +247,7 @@ where
                     let landed = page.take().map(|(_, landed)| landed).unwrap_or_default();
                     let next = Some(&request.listing);
                     if pager.at_rest(store, &collection, landed, resumed, next) == Rest::Pause {
-                        return Ok(Paged::Paused(coroutine));
+                        return Ok(None);
                     }
                     pager.listing();
                 }
@@ -220,26 +261,18 @@ where
                     let handles = snapshot.items.iter().map(|item| item.handle.clone());
                     page = Some((collection, handles.collect()));
                 }
-                PimdirArg::Enumerate(listed)
+                PimdirRemoteOutput::Enumerate(listed)
             }
-            Err(PimdirYield::WantsFetch {
-                collection,
-                handles,
-                tier,
-            }) => PimdirArg::Fetch(
+            PimdirRemoteYield::Fetch(params) => PimdirRemoteOutput::Fetch(
                 remote
-                    .fetch(&collection, handles, tier)
+                    .fetch(&params.collection, params.handles, params.tier)
                     .map_err(|err| anyhow!("Remote fetch error: {err:#}"))?,
             ),
-            Err(PimdirYield::WantsPush {
-                collection,
-                changes,
-            }) => PimdirArg::Push(
+            PimdirRemoteYield::Push(params) => PimdirRemoteOutput::Push(
                 remote
-                    .push(&collection, changes)
+                    .push(&params.collection, params.changes)
                     .map_err(|err| anyhow!("Remote push error: {err:#}"))?,
             ),
-            Err(_) => unreachable!("a storage yield is serviced by the store"),
-        });
+        }));
     }
 }

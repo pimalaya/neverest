@@ -25,6 +25,8 @@ use io_gmail::v1::{
     rest::{history::GmailHistory, messages::GmailMessage},
 };
 
+use crate::gmail::{batch::BatchSize, client::MESSAGE_GET_UNITS};
+
 /// The reads one batch carries by default.
 ///
 /// Gmail runs them side by side, so its per-user concurrency limit binds: on
@@ -95,7 +97,7 @@ impl GmailSettings {
         if settings.batches_in_flight == 0 {
             bail!("gmail.batches-in-flight is 0, it takes 1 or more");
         }
-        let floor = super::client::MESSAGE_GET_UNITS * settings.batch_size as u32;
+        let floor = MESSAGE_GET_UNITS * settings.batch_size as u32;
         if settings.units_per_minute < floor {
             bail!(
                 "gmail.units-per-minute is {}, below the {floor} units a batch of {} reads costs",
@@ -113,8 +115,8 @@ pub struct GmailRun {
     /// The batch settings.
     pub settings: GmailSettings,
     /// The reads the next batch carries, adapted across the run's
-    /// connections ([`super::batch::BatchSize`]).
-    pub batch_size: Mutex<super::batch::BatchSize>,
+    /// connections ([`BatchSize`]).
+    pub batch_size: Mutex<BatchSize>,
     /// The batches in flight now.
     in_flight: Mutex<usize>,
     /// Signalled when a batch lands.
@@ -144,7 +146,7 @@ impl GmailRun {
     pub fn new(settings: GmailSettings) -> Self {
         Self {
             settings,
-            batch_size: Mutex::new(super::batch::BatchSize::new(settings.batch_size)),
+            batch_size: Mutex::new(BatchSize::new(settings.batch_size)),
             in_flight: Mutex::new(0),
             landed: Condvar::new(),
             metas: Mutex::new(Bounded::new(METAS_CAP)),
@@ -470,7 +472,9 @@ mod tests {
         time::Duration,
     };
 
-    use super::*;
+    use serde_json::json;
+
+    use crate::gmail::run::*;
 
     fn records(json: serde_json::Value) -> Vec<GmailHistory> {
         serde_json::from_value(json).unwrap()
@@ -479,9 +483,10 @@ mod tests {
     /// A mailbox's history: an arrival in the inbox, a star on a message
     /// filed under a label, a message moved out of the inbox, one deleted.
     fn mailbox() -> History {
-        let message = |id: &str, labels: &[&str]| serde_json::json!({ "message": { "id": id, "labelIds": labels } });
-        let change = |id: &str, labels: &[&str], changed: &[&str]| serde_json::json!({ "message": { "id": id, "labelIds": labels }, "labelIds": changed });
-        let records = records(serde_json::json!([
+        let message =
+            |id: &str, labels: &[&str]| json!({ "message": { "id": id, "labelIds": labels } });
+        let change = |id: &str, labels: &[&str], changed: &[&str]| json!({ "message": { "id": id, "labelIds": labels }, "labelIds": changed });
+        let records = records(json!([
             { "id": "101", "messagesAdded": [message("a", &["INBOX", "UNREAD"])] },
             { "id": "102", "labelsAdded": [change("b", &["Label_1", "STARRED"], &["STARRED"])] },
             { "id": "103", "labelsRemoved": [change("c", &["Label_1"], &["INBOX"])] },

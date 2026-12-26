@@ -4,9 +4,9 @@
 
 use io_pimdir::client::reader::PimdirReader;
 
-use super::*;
 #[cfg(any(feature = "smtp", feature = "msgraph", feature = "gmail"))]
 use crate::sync::capability::SentFiling;
+use crate::sync::driver::*;
 
 /// A rename the server performed under a new id carries the collection
 /// and every one under it in the store; one keeping its id is renamed.

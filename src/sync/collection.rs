@@ -134,7 +134,7 @@ pub fn pending(store: &PimdirStore) -> anyhow::Result<Vec<CollectionIntent>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::sync::collection::*;
 
     fn intent(kind: &'static str, payload: &str) -> CollectionIntent {
         CollectionIntent {

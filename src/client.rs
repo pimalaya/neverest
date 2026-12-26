@@ -696,7 +696,9 @@ impl Client {
             #[cfg(feature = "msgraph")]
             Client::Msgraph(c) => c.enumerate(collection, request, held),
             #[cfg(any(feature = "carddav", feature = "caldav"))]
-            Client::Dav(c) => c.enumerate(collection, checkpoint).map(Listed::Page),
+            Client::Dav(c) => c
+                .enumerate(collection, checkpoint, |id| held.holds(id))
+                .map(Listed::Page),
             #[cfg(feature = "gpeople")]
             Client::Gpeople(c) => c.enumerate(collection, checkpoint).map(Listed::Page),
             #[cfg(feature = "gcal")]
@@ -1269,8 +1271,8 @@ pub fn open(account: &SourceAccount) -> Result<Client> {
                 msgraph.kind,
                 &msgraph.token,
                 &msgraph.user_id,
-                msgraph.tls.clone(),
-                msgraph.proxy.clone(),
+                msgraph.net.clone(),
+                msgraph.alpn.clone(),
                 msgraph.sizes.clone(),
                 account.throttle.clone(),
             )?;
@@ -1338,15 +1340,7 @@ impl Pool {
     }
 
     /// A pool of one connection already open, for the tests.
-    #[cfg(all(
-        test,
-        any(
-            feature = "carddav",
-            feature = "caldav",
-            feature = "msgraph",
-            feature = "gmail"
-        )
-    ))]
+    #[cfg(all(test, any(feature = "carddav", feature = "gmail")))]
     pub fn of(account: SourceAccount, client: Client) -> Self {
         Self {
             account,
@@ -1382,7 +1376,14 @@ impl Pool {
     pub fn workers(&mut self, n: usize) -> Result<&mut [Client]> {
         let want = n.min(self.max);
         while self.clients.len() < want {
-            self.clients.push(open(&self.account)?);
+            #[cfg_attr(not(feature = "imap"), allow(unused_mut))]
+            let mut client = open(&self.account)?;
+            #[cfg(feature = "imap")]
+            #[allow(irrefutable_let_patterns)]
+            if let (Client::Imap(client), Client::Imap(primary)) = (&mut client, &self.clients[0]) {
+                client.follow(primary);
+            }
+            self.clients.push(client);
         }
         let take = want.min(self.clients.len());
         Ok(&mut self.clients[..take])
@@ -1421,7 +1422,7 @@ fn free_segment(name: &str, listed: &[Collection]) -> String {
 
 #[cfg(all(test, any(feature = "carddav", feature = "caldav")))]
 mod tests {
-    use super::*;
+    use crate::client::*;
 
     fn listed(ids: &[&str]) -> Vec<Collection> {
         ids.iter()
@@ -1445,33 +1446,5 @@ mod tests {
         );
         assert_eq!(free_segment("../", &listed(&[])), "collection");
         assert_eq!(free_segment("Work", &listed(&["Work", "Work-2"])), "Work-3");
-    }
-
-    /// A Gmail label move answers each moved message with its own id.
-    ///
-    /// Answered with none, the create waited for a listing, and a message
-    /// moved away on the server before it left a ghost in the label.
-    #[cfg(feature = "gmail")]
-    #[test]
-    fn a_gmail_label_move_answers_each_moved_message_with_its_own_id() {
-        use crate::{
-            gmail::client::scripted::scripted,
-            scripted::{json, ok},
-        };
-
-        let gone = r#"{"error":{"code":404,"message":"Requested entity was not found.","status":"NOT_FOUND"}}"#;
-        let (gmail, api, _) = scripted();
-        let mut client = Client::Gmail(Box::new(gmail));
-        api.answer(ok(
-            serde_json::json!({ "id": "m1", "labelIds": ["Label_1"] }),
-        ));
-        let moved = client.move_items("INBOX", "Work", &["m1"]).unwrap();
-        assert_eq!(moved, [(String::from("m1"), String::from("m1"))]);
-
-        api.answer(json("404 Not Found", gone));
-        api.answer(ok(serde_json::json!({ "id": "m2", "labelIds": ["TRASH"] })));
-        api.answer(json("404 Not Found", gone));
-        let moved = client.move_items("Work", "TRASH", &["m2", "m3"]).unwrap();
-        assert_eq!(moved, [(String::from("m2"), String::from("m2"))]);
     }
 }

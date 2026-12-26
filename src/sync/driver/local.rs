@@ -184,7 +184,7 @@ pub(super) fn run_local(
         mode,
     };
     let fresh = record_listing(
-        &stores[0],
+        &mut stores[0],
         &declaring,
         state,
         source_name,
@@ -317,14 +317,7 @@ pub(super) fn quiet_collections(
         return Ok(Vec::new());
     }
 
-    let writes: Vec<PimdirWriteOp> = quiet
-        .iter()
-        .filter(|quiet| !named.contains(quiet))
-        .map(|(name, next)| PimdirWriteOp::SetCheckpoint {
-            collection: PimdirCollectionId(hub_id(&namespace, name)),
-            checkpoint: PimdirCheckpoint(next.clone().into_bytes()),
-        })
-        .collect();
+    let writes = quiet_writes(&namespace, &named, &quiet);
     if !writes.is_empty() {
         store
             .write(writes)
@@ -337,6 +330,23 @@ pub(super) fn quiet_collections(
         .into_iter()
         .map(|(name, _)| hub_id(&namespace, &name))
         .collect())
+}
+
+/// The checkpoint moves of the `quiet` collections, each where its source
+/// stands now: none for one `named` already at that checkpoint.
+fn quiet_writes(
+    namespace: &str,
+    named: &[(String, String)],
+    quiet: &[(String, String)],
+) -> Vec<PimdirWriteOp> {
+    quiet
+        .iter()
+        .filter(|quiet| !named.contains(quiet))
+        .map(|(name, next)| PimdirWriteOp::SetCheckpoint {
+            collection: PimdirCollectionId(hub_id(namespace, name)),
+            checkpoint: PimdirCheckpoint(next.clone().into_bytes()),
+        })
+        .collect()
 }
 
 /// What a declaration reads: the store, the account and its mode.
@@ -355,18 +365,20 @@ impl Declaring<'_> {
             warn!("cannot declare what the sources hold after a listing: {err:#}");
         }
     }
+}
 
-    /// Records `source` as syncing `collections` from their listing on.
-    ///
-    /// The declaration that follows then holds before their first checkpoint
-    /// ([`register_syncing`]); a failure is logged, the first item sync
-    /// records it.
-    pub(super) fn register(&self, source: &str, collections: &[String]) {
-        match register_syncing(self.dir, source, collections) {
-            Ok(0) => {}
-            Ok(n) => debug!("{source} registered as syncing {n} new collection(s)"),
-            Err(err) => warn!("cannot record {source} as syncing what it listed: {err:#}"),
-        }
+/// Records the source `store` acts as syncing `collections` from their
+/// listing on.
+///
+/// The declaration that follows then holds before their first checkpoint
+/// (pimdir STORAGE §15.6), a held checkpoint kept; a failure is logged, the
+/// first item sync records it.
+pub(super) fn register_listed(store: &mut PimdirSourceStore, collections: &[String]) {
+    let source = store.source().to_owned();
+    match store.register(collections) {
+        Ok(0) => {}
+        Ok(n) => debug!("{source} registered as syncing {n} new collection(s)"),
+        Err(err) => warn!("cannot record {source} as syncing what it listed: {err}"),
     }
 }
 
@@ -389,7 +401,7 @@ pub(super) struct Listing<'a> {
 /// then the source registered and declared again, so a calendar met first is
 /// gated from its listing on (pimdir STORAGE §15.6), dry runs aside.
 pub(super) fn record_listing(
-    store: &PimdirSourceStore,
+    store: &mut PimdirSourceStore,
     declaring: &Declaring<'_>,
     state: &mut AccountState,
     source: &str,
@@ -422,7 +434,7 @@ pub(super) fn record_listing(
 
     if !dry_run {
         let kept: Vec<String> = listing.kept.iter().map(|id| hub_id(source, id)).collect();
-        declaring.register(source, &kept);
+        register_listed(store, &kept);
         declaring.again(state);
     }
     Ok(fresh)
@@ -431,9 +443,9 @@ pub(super) fn record_listing(
 /// Retires each collection of `source` the store holds and its server no
 /// longer lists, reporting it (a `retire` collection hunk).
 ///
-/// One a queued or parked row anchors on stays, waiting for a person
-/// (io-pimdir `delete_collection`). An empty listing retires nothing, nor
-/// is a collection another source binds retired: the pair's to read.
+/// One a queued or parked row anchors on, or holding what its server never
+/// had, stays, waiting for a person. An empty listing retires nothing, nor is
+/// a collection another source binds retired: the pair's to read.
 pub(super) fn retire_gone(
     store: &mut PimdirSourceStore,
     source: &str,
@@ -474,6 +486,16 @@ pub(super) fn retire_gone(
             side: source.to_owned(),
             collection: wire_name(source, &collection).to_owned(),
         };
+        let unsent = unshared_items(store, &collection, source)?;
+        if unsent > 0 {
+            let err = anyhow!(
+                "The server deleted the collection, kept while it holds {unsent} item(s) the \
+                 server never had: move or delete them"
+            );
+            warn!("{collection} was deleted on the server: {err}");
+            report.note_collection_hunk(hunk, Some(err));
+            continue;
+        }
         match store.delete_collection(&collection) {
             Ok(_) => {
                 info!("{collection} was deleted on the server, retired from the store");
@@ -711,4 +733,31 @@ fn open_source_contexts(
         });
     }
     Ok(ctxs)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::sync::driver::local::*;
+
+    /// A label its history names nothing for has its checkpoint moved where
+    /// the mailbox stands, by hub id; one already there is written nothing.
+    #[test]
+    fn a_label_its_history_names_nothing_for_is_left_out() {
+        let at = |name: &str, id: &str| (String::from(name), String::from(id));
+        let named = [at("INBOX", "500"), at("Work", "500")];
+
+        let writes = quiet_writes("gmail", &named, &[at("INBOX", "520"), at("Work", "500")]);
+
+        let moved: Vec<(&str, &[u8])> = writes
+            .iter()
+            .map(|write| match write {
+                PimdirWriteOp::SetCheckpoint {
+                    collection,
+                    checkpoint,
+                } => (collection.0.as_str(), checkpoint.0.as_slice()),
+                other => panic!("a checkpoint move only: {other:?}"),
+            })
+            .collect();
+        assert_eq!(moved, [("gmail/INBOX", &b"520"[..])]);
+    }
 }

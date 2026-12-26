@@ -258,6 +258,68 @@ pub(super) fn held_by_both<'a>(
     Ok(held)
 }
 
+/// How many live items of `collection` hold what `source` never had, which
+/// goes with the collection.
+///
+/// A create not pushed to it (the target of a move included), an edit, a
+/// conflict, an item another source brought.
+pub(super) fn unshared_items(
+    store: &PimdirSourceStore,
+    collection: &str,
+    source: &str,
+) -> Result<usize> {
+    let hub = store
+        .load_hub(collection)
+        .with_context(|| format!("Load {collection}"))?;
+    let source = source_id(source);
+
+    let unshared = hub.items.values().filter(|item| {
+        let binding = item.sources.get(&source);
+        let shared = binding
+            .and_then(|binding| binding.base.as_ref())
+            .is_some_and(|base| {
+                hub.immutable || item.object.is_none() || base.object == item.object
+            });
+        let conflicted = item.conflicted || item.sources.values().any(|b| b.conflicted);
+        !item.deleted && (conflicted || !shared)
+    });
+    Ok(unshared.count())
+}
+
+/// Refuses to delete `collection` on the server of `ctx`, `gone` no longer
+/// listing it, unless every item it holds is one `gone` had (pimdir SYNC §5).
+///
+/// It is pulled first, for what reached it since the last run; a listing
+/// that shows only part of it proves nothing.
+pub(super) fn check_crossed_delete(
+    collection: &str,
+    gone: &str,
+    ctx: &mut SourceCtx,
+    store: &mut PimdirSourceStore,
+    blobs: &PimdirBlobStage,
+) -> Result<()> {
+    let here = ctx.name.clone();
+    sync_side_rebuilding(collection, ctx, store, blobs, false, None)
+        .with_context(|| format!("Read the collection on {here} before deleting it"))?;
+
+    let wire = wire_name(&ctx.namespace, collection);
+    let partial = !ctx.scope.is_unbounded() || ctx.capped || ctx.noted.partial(collection, wire);
+    if partial {
+        bail!(
+            "{gone} deleted the collection, kept on {here}: the run lists only part of it, and \
+             cannot tell whether {gone} had the rest"
+        );
+    }
+
+    match unshared_items(store, collection, gone)? {
+        0 => Ok(()),
+        unshared => bail!(
+            "{gone} deleted the collection, kept on {here} while it holds {unshared} item(s) \
+             {gone} never had: move or delete them"
+        ),
+    }
+}
+
 pub(super) fn apply_collection_hunk(
     hunk: &CollectionHunk,
     left: &mut SourceCtx,

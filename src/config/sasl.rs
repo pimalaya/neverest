@@ -3,7 +3,7 @@
 //! The `sasl` table of an IMAP source or an SMTP channel, naming one
 //! mechanism.
 
-use pimalaya_config::{secret::Secret, toml::shell_expanded_string};
+use pimalaya_config::{secret::Secret, shell::expanded};
 use serde::{Deserialize, Serialize};
 
 /// The one SASL mechanism a session authenticates with.
@@ -38,7 +38,7 @@ pub struct SaslAnonymousConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslLoginConfig {
     /// The identity the mechanism authenticates as.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     pub username: String,
     /// The password, resolved once per run.
     pub password: Secret,
@@ -52,7 +52,7 @@ pub struct SaslPlainConfig {
     /// authentication one.
     pub authzid: Option<String>,
     /// The authentication identity.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     #[serde(alias = "username")]
     pub authcid: String,
     /// The password, resolved once per run.
@@ -65,7 +65,7 @@ pub struct SaslPlainConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslOauthbearerConfig {
     /// The identity the mechanism authenticates as.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     pub username: String,
     /// The access token, resolved once per run.
     pub token: Secret,
@@ -76,7 +76,7 @@ pub struct SaslOauthbearerConfig {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslXoauth2Config {
     /// The identity the mechanism authenticates as.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     pub username: String,
     /// The access token, resolved once per run.
     pub token: Secret,
@@ -87,7 +87,7 @@ pub struct SaslXoauth2Config {
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct SaslScramSha256Config {
     /// The identity the mechanism authenticates as.
-    #[serde(deserialize_with = "shell_expanded_string")]
+    #[serde(deserialize_with = "expanded")]
     pub username: String,
     /// The password, resolved once per run.
     pub password: Secret,

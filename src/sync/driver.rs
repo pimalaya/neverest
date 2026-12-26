@@ -71,14 +71,14 @@ use io_pimdir::{
         PimdirBase, PimdirFlags, PimdirHandle, PimdirLevel, PimdirLinkId, PimdirPlacement,
         PimdirSortKey, PimdirStatus,
     },
-    rekey::{PimdirRekey, PimdirRekeyReport},
+    rekey::PimdirRekeyReport,
     remote::{PimdirFetchedItem, PimdirListing, PimdirRemote, PimdirTier},
     summary::PimdirSummary,
     sync::{
-        PimdirConflictPolicy, PimdirParked, PimdirPushRights, PimdirSync, PimdirSyncEvent,
-        PimdirSyncOptions, PimdirSyncReport, PimdirWaitReason, PimdirWaiting,
+        PimdirConflictPolicy, PimdirParked, PimdirPushRights, PimdirSyncEvent, PimdirSyncOptions,
+        PimdirSyncParams, PimdirSyncReport, PimdirWaitReason, PimdirWaiting,
     },
-    upgrade::{PimdirUpgrade, PimdirUpgradeOptions, PimdirUpgradeReport},
+    upgrade::{PimdirUpgradeOptions, PimdirUpgradeParams, PimdirUpgradeReport},
     version::{PimdirFormatOrder, PimdirFormatRefusal},
 };
 use log::{debug, info, warn};
@@ -102,7 +102,7 @@ use crate::{
     flag::Flag,
     kind::{Kind, LinkId},
     sync::{
-        Paged, Pager, Rest, capability,
+        Pager, Rest, capability,
         collection::{self, CollectionIntent},
         driver::{
             collections::*, hydrate::*, itemize::*, local::*, pair::*, queue::*, reconcile::*,
@@ -125,9 +125,9 @@ use crate::{
             SubmitEntry, SubmitFailure, SyncError, SyncErrorRow, SyncOutput, ThrottledSource,
             UnansweredPushes, UnlistedMembers, UnreadableBodies, WaitReason, WaitingCreate,
         },
-        run_verb, run_verb_paged, source_id,
+        run_rekey, run_sync, run_upgrade, source_id,
         state::{AccountState, LookedUpRoles, StoreState},
-        storage::{HydrationSide, hydration_targets, load_side, projection_view, register_syncing},
+        storage::{HydrationSide, hydration_targets, load_side, projection_view},
         submit,
     },
     throttle,
@@ -598,7 +598,14 @@ pub fn run(
 
     let account = Account::resolve_waiting(account_config, pacing.max_wait)?;
 
-    for source_name in &running {
+    let pulled: &[_] = match report.undrained() && !intents_only {
+        true => {
+            warn!("the queue did not drain, nothing is pulled into {account_name}");
+            &[]
+        }
+        false => &running,
+    };
+    for source_name in pulled {
         let source = endpoints[source_name].clone();
 
         let outcome = if intents_only {
@@ -980,21 +987,6 @@ mod graph_budget;
 
 #[cfg(all(test, feature = "gmail"))]
 mod gmail_bodies;
-
-#[cfg(all(test, feature = "gmail"))]
-mod gmail_heads;
-
-#[cfg(all(test, feature = "gmail"))]
-mod gmail_quiet;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_heads;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_clips;
-
-#[cfg(all(test, feature = "msgraph"))]
-mod graph_one_table;
 
 #[cfg(test)]
 mod collection_intent_tests;

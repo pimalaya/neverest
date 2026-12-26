@@ -243,7 +243,7 @@ A configuration holding no account SHALL fail pointing at the sample the same wa
 - THEN the welcome prints on stderr, giving the commands that create the file and `neverest account check`, and the run exits 1
 
 ### Requirement: The command line is the family's
-`-c/--config` SHALL be pimalaya-cli's shared flag: one path per flag, never split, repeatable, the first file the base and the next ones deep-merged on top in order. No environment variable SHALL name the configuration (`NEVEREST_CONFIG` is not read). `-a/--account` SHALL stay repeatable, unlike the other Pimalaya CLIs, where it names the one account a command runs on: a neverest run covers several accounts.
+`-c/--config` SHALL be pimalaya-cli's shared flag: one path per flag, never split, read at its exact bytes (a path that is not UTF-8 included), repeatable, the first file the base and the next ones deep-merged on top in order. No environment variable SHALL name the configuration (`NEVEREST_CONFIG` is not read). `-a/--account` SHALL stay repeatable, unlike the other Pimalaya CLIs, where it names the one account a command runs on: a neverest run covers several accounts.
 
 `completion`, `manual` and `json-schema` SHALL come in that order, with pimalaya-cli's abouts, and SHALL require their names or `--dir`, as pimalaya-cli declares them: clap refuses a run with neither as a command line, exit 2, coded `usage-invalid` under `--json`. The help SHALL end with pimalaya-cli's footer. clap SHALL be built with the feature set the family uses (`derive`, `error-context`, `help`, `std`, `suggestions`, `usage`), so the help and errors are plain text read from no environment.
 
@@ -258,6 +258,11 @@ Neverest SHALL have no `repl` and no `mcp`: its commands are batch operations ov
 - GIVEN `-c 'a:b.toml'`, a file that does not exist
 - WHEN `neverest check` runs
 - THEN it fails naming `a:b.toml` whole
+
+#### Scenario: A path that is not UTF-8
+- GIVEN `-c` naming an existing file whose name holds the octet `0xff`, on Unix
+- WHEN the configuration loads
+- THEN that file is read, never one named by the path's lossy spelling (src/config.rs `a_path_that_is_not_utf8_is_read_exactly`)
 
 ### Requirement: The account group is the family's
 Neverest SHALL carry pimalaya-cli's `account` group (pimalaya-cli cairn/spec/commands.md), over the accounts `-a` names, every one when it names none, as every neverest command:
@@ -289,7 +294,7 @@ Backends read from one table SHALL share its feature: `msgraph` covers Graph mai
 
 All of them SHALL ship in the default feature set, `msgraph` included again: it was held out under `msgraph-waits-for-its-domains` because a Graph account meant mail and nothing said so, and declaring the domain is what lifts that.
 
-A missing backend SHALL surface at runtime, never at build time: every feature combination compiles, the configuration surface stays whole (every source config still parses), and an unavailable backend fails when the source is *opened*, coded `backend-not-built` and naming the cargo feature that builds it; a JMAP source, which no feature opens yet, fails saying so. A build with neither `smtp` nor `msgraph` has no send channel and SHALL warn rather than perform a submit intent. Each optional backend crate SHALL take its TLS provider from neverest's own `native-tls` / `rustls-aws` / `rustls-ring` / `vendored` features rather than pinning one.
+A missing backend SHALL surface at runtime, never at build time: every feature combination compiles, the configuration surface stays whole (every source config still parses), and an unavailable backend fails when the source is *opened*, coded `backend-not-built` and naming the cargo feature that builds it; a JMAP source, which no feature opens yet, fails saying so. A build with neither `smtp` nor `msgraph` has no send channel and SHALL warn rather than perform a submit intent. Neverest's `native-tls`, `rustls-aws` and `rustls-ring` features SHALL forward to io-net-std alone, and `vendored` to io-pimdir and io-net-std, the backend crates declaring no TLS feature.
 
 #### Scenario: A CalDAV source in a CardDAV-only build
 - **GIVEN** a build with `carddav` and without `caldav`, and an account with a `caldav` table
@@ -420,7 +425,7 @@ The key SHALL be the configured shape itself, a shell line or a program with its
 
 A credential that fails to resolve SHALL fail its endpoint, not the account: the error SHALL be raised when that endpoint is read, and reported where a source that could not be opened is already reported, so the account's other sources still sync.
 
-The wait SHALL be visible. A credential store answers in seconds when its agent is locked, so the resolution SHALL be reported while it runs, and each spawned command SHALL be logged with the time it took. Neither the resolved value nor the command arguments SHALL be logged, a command line being free to carry the secret itself.
+The wait SHALL be visible. A credential store answers in seconds when its agent is locked, so the resolution SHALL be reported while it runs, and each spawned command SHALL be logged with the time it took. A command SHALL run on the bootstrap catalogue, lent the terminal when standard input is one, so that it can prompt. Neither the resolved value nor the command arguments SHALL be logged, a command line being free to carry the secret itself.
 
 An account is resolved once and never re-read within a run. This is exact for a one-shot sync and SHALL NOT be relied on by a long-lived caller, which would resolve a new account rather than refresh this one.
 
@@ -604,10 +609,10 @@ Every text a command prints, result, notice or failure, SHALL pass through pimal
 - **THEN** the file holds the check's result alone, `imap:     FAIL (…)` under `Account:  <name>`, no progress line and no escape sequence
 
 ### Requirement: IMAP enumeration is incremental (QRESYNC)
-Enumeration SHALL carry a per-mailbox checkpoint `(UIDVALIDITY, HIGHESTMODSEQ)`. On a server that enabled QRESYNC on connect, its `ENABLED` naming it (RFC 5161; advertising it is not enough, iCloud answering `ENABLE` a bare `OK` and then reporting no change to a QRESYNC `SELECT`), with a checkpoint whose UIDVALIDITY still matches, a delta SHALL be a QRESYNC `SELECT (QRESYNC (uidvalidity highestmodseq))`: only the messages changed since the modseq, the meta read for the ones the store does not bind, plus the vanished UIDs, issuing **no FETCH when nothing changed**. Without a usable checkpoint (first sync, malformed bytes) or on a server that did not enable QRESYNC it SHALL answer a round, page by page, so an arrival, a flag change and an expunge are never stepped over. A checkpoint whose UIDVALIDITY moved SHALL fail the delta and name a rekey, never answer a round.
+Enumeration SHALL carry a per-mailbox checkpoint `(UIDVALIDITY, HIGHESTMODSEQ)`. On a server that enabled QRESYNC on connect, its `ENABLED` naming it (RFC 5161; advertising it is not enough, iCloud answering `ENABLE` a bare `OK` and then reporting no change to a QRESYNC `SELECT`), with a checkpoint whose UIDVALIDITY still matches, a delta SHALL be a QRESYNC `SELECT (QRESYNC (uidvalidity highestmodseq))`: only the messages changed since the modseq, the meta read for the ones the store does not bind, plus the vanished UIDs, issuing **no FETCH when nothing changed**. A message whose line does not decode SHALL keep its state, and the checkpoint SHALL stay, so the next delta lists it again. Without a usable checkpoint (first sync, malformed bytes) or on a server that did not enable QRESYNC it SHALL answer a round, page by page, so an arrival, a flag change and an expunge are never stepped over. A checkpoint whose UIDVALIDITY moved SHALL fail the delta and name a rekey, never answer a round.
 
 ### Requirement: A connection SELECTs a mailbox once per run of commands
-An IMAP connection SHALL cache the mailbox it currently has `SELECT`ed and skip a redundant `SELECT` when the next command targets the same mailbox, so a run of commands on one mailbox, most importantly a batch of body fetches, pays a single `SELECT`, not one per command. Every select path SHALL record the selection so a cached skip is always correct. For a hydrate of N bodies across a W-connection pool this makes `SELECT`s ~W rather than ~N, halving the fetch path's round trips over a high-latency link without changing what is fetched. (Pipelining the body `FETCH`es themselves, mbsync-style, is a further io-imap change, not yet done.)
+An IMAP connection SHALL cache the mailbox it currently has `SELECT`ed and skip a redundant `SELECT` when the next command targets the same mailbox, so a run of commands on one mailbox, most importantly a batch of body fetches, pays a single `SELECT`, not one per command. Every select path SHALL record the selection so a cached skip is always correct. A command naming UIDs (a flag store, the read of a body or of a summary, a move, an expunge) SHALL be refused where the `SELECT` of its connection states another `UIDVALIDITY` than the run last listed the mailbox under, each UID naming another message then (RFC 3501 §2.3.1.1): the next run lists the mailbox again (src/sync/driver/tests.rs `a_uid_listed_before_a_renumbering_is_neither_written_nor_fetched`). For a hydrate of N bodies across a W-connection pool this makes `SELECT`s ~W rather than ~N, halving the fetch path's round trips over a high-latency link without changing what is fetched. (Pipelining the body `FETCH`es themselves, mbsync-style, is a further io-imap change, not yet done.)
 
 ### Requirement: Bodies transfer with bounded memory
 A body SHALL be fetched and appended by streaming, fetched straight into the blob store and appended straight from it, so no full message is held in memory; peak memory is bounded to a chunk regardless of message size, including in the batched fetch (each message opens its own streaming sink; the socket-to-blob copy uses a 128 KB buffer). The `Message-ID` link id and the summary SHALL be read from the streamed header prefix, so no extra pass over the body is needed. A card or a calendar resource SHALL be named and summarised from every octet it streams, never from a prefix: a `UID` may follow a blank line or an inline `PHOTO` of any size, and one read from a prefix keyed the same contact by two hashes on the two endpoints of a pair. Such a body is held whole while it streams, its kind bounding its size as a message's does not. (The local m2dir backend is not yet chunked; the IMAP path is.)
@@ -648,7 +653,7 @@ A batch SHALL be applied to a collection only where its sync is at rest: while i
 - **THEN** today's mail is fetched and readable first
 
 ### Requirement: Hydration may run concurrently, largest-first
-Full-tier hydration SHALL fetch bodies in **batches**: one `UID FETCH <set> (UID BODY.PEEK[])` streaming K bodies (`BATCH_SIZE`, default 64) in a single response, so N bodies cost ~N/K round trips per connection rather than one round trip per message. Each message is routed to its own streaming sink by the **UID on its own FETCH line**, so an out-of-order server response still lands correctly; a body line without a parseable UID SHALL fail the batch so the caller falls back to per-message fetches rather than misroute. In the one-source sync, hydration follows the listing page by page on the connections it leaves idle, then ends in one account-wide phase (see the two phases above), each batch applied as it lands: bodies are ordered **largest-first** globally by default (or newest first on request, see the download order) using each item's size from the store meta (no size probe), chunked into per-mailbox batches, biggest first, and work-stolen across the pool over one queue with no per-mailbox barrier; the cross-source copy path, lacking sizes, falls back to UID order. On any batch error the fetch SHALL fall back to per-message fetches; content-addressing makes the partial retry idempotent. The pool is **persistent**: connections are opened up front and kept for the run, so their auth is paid once, not per batch. The budget is per backend and SHALL stay under the backend's per-account cap: IMAP takes `connections`, 4 by default, configurable per account and overridable by a `sync --connections` flag; Microsoft Graph takes its `pool-size`, else 3, never more than `connections` (Graph serves four requests at once a mailbox, a `$batch`'s inner requests among them); `pool-size` SHALL be a key of a Graph domain table alone, any other backend refusing it as unknown, since none reads it; Gmail, Google Calendar, Google People, CalDAV and CardDAV keep one. Each connection is its own client: what one caches (Graph's folder ids, listed rows, Drafts id) serves it alone, and what they share (the throttle, the downloaded-bytes count) is shared across threads. Body bytes stream lock-free into the blob store; the engine serialises the index write on the single-writer store afterwards. The largest-first order takes its sizes from the store meta, never a server size probe.
+Full-tier hydration SHALL fetch bodies in **batches**: one `UID FETCH <set> (UID BODY.PEEK[])` streaming K bodies (`BATCH_SIZE`, default 64) in a single response, so N bodies cost ~N/K round trips per connection rather than one round trip per message. Each message is routed to its own streaming sink by the **UID on its own FETCH line**, so an out-of-order server response still lands correctly; a body line without a parseable UID SHALL fail the batch so the caller falls back to per-message fetches rather than misroute. In the one-source sync, hydration follows the listing page by page on the connections it leaves idle, then ends in one account-wide phase (see the two phases above), each batch applied as it lands: bodies are ordered **largest-first** globally by default (or newest first on request, see the download order) using each item's size from the store meta (no size probe), chunked into per-mailbox batches, biggest first, and work-stolen across the pool over one queue with no per-mailbox barrier; the cross-source copy path, lacking sizes, falls back to UID order. On any batch error, and for a body the batch answers empty, the fetch SHALL fall back to per-message fetches; content-addressing makes the partial retry idempotent. The pool is **persistent**: connections are opened up front and kept for the run, so their auth is paid once, not per batch. The budget is per backend and SHALL stay under the backend's per-account cap: IMAP takes `connections`, 4 by default, configurable per account and overridable by a `sync --connections` flag; Microsoft Graph takes its `pool-size`, else 3, never more than `connections` (Graph serves four requests at once a mailbox, a `$batch`'s inner requests among them); `pool-size` SHALL be a key of a Graph domain table alone, any other backend refusing it as unknown, since none reads it; Gmail, Google Calendar, Google People, CalDAV and CardDAV keep one. Each connection is its own client: what one caches (Graph's folder ids, listed rows, Drafts id) serves it alone, and what they share (the throttle, the downloaded-bytes count) is shared across threads. Body bytes stream lock-free into the blob store; the engine serialises the index write on the single-writer store afterwards. The largest-first order takes its sizes from the store meta, never a server size probe.
 
 > Initial seed spec (Cairn adopted 2026-07-31): captures the sync driver's core
 > guarantees; the CLI surface, mailbox diff, and report are further capabilities
@@ -1072,6 +1077,8 @@ Under `one-way` there is no divergence to reconcile: the source is the truth and
 ### Requirement: A collection deleted on one endpoint is deleted on the other
 A collection one endpoint of a pair lists and the other does not SHALL be read three ways, the store being the base: where the store knows both endpoints held it (a binding or a checkpoint of each, pimdir SYNC §5), the other endpoint deleted it, and the delete SHALL cross to the one still holding it only when that endpoint's `collection.delete` allows it, which it does not unless configured; otherwise it is new on the endpoint listing it, and SHALL be created on the other, as that endpoint's `collection.create` allows. A delete the remaining endpoint forbids SHALL leave the collection where it is, and SHALL NOT create it again where it was deleted.
 
+A delete SHALL cross only when every live item the store holds in the collection is one the other endpoint had, as it stands, the remaining endpoint's collection being listed first in the same run (pimdir SYNC §5). A create, an edit or a conflict the other endpoint never had SHALL keep the collection, and so SHALL a listing showing part of it only: a scope, a capped source, a listing parked, cut short or naming a member with an error. The delete SHALL then be reported as a `collection-patch` error holding its hunk, by a dry run too, and the run SHALL exit 4.
+
 Absence is the only signal a collection deletion leaves on IMAP and DAV, and a listing may drop a collection nobody deleted, so a server collection is deleted from an absence only where the user asked for it (pimdir SYNC §5).
 
 Once the delete has crossed, the collection SHALL be dropped from the store with what it holds, the operator having removed it from the account: a collection made again later under its name then reads as new rather than as deleted on the other side. A dry run reports the hunk and changes nothing.
@@ -1088,18 +1095,28 @@ Without a base, a collection deleted on one endpoint was created again from the 
 - **WHEN** the account is synced
 - **THEN** it is deleted on the other, the report naming the delete, and the next run creates nothing
 
+#### Scenario: A folder deleted on one endpoint, written to on the other
+- **GIVEN** a folder both endpoints held, deleted on one, a message having reached the other since, the other configured with `collection.delete = true`
+- **WHEN** the account is synced
+- **THEN** the folder and its message stay, the report's `errors` hold the `delete` hunk and the run exits 4 (src/sync/driver/tests.rs `a_crossed_delete_waits_for_a_message_the_other_endpoint_never_had`)
+
 #### Scenario: An address book made again is new
 - **GIVEN** an address book deleted on both endpoints by a crossed delete, then made again on one
 - **WHEN** the account is synced
 - **THEN** it is created on the other
 
 ### Requirement: A collection deleted on a lone source's server is retired
-An account with no target SHALL retire from the store each collection of its source the store holds and the source's listing no longer names, with what it holds, and report it as a `retire` collection hunk (text `retire collection <name>, deleted on <source>`): the store mirrors the server, and `collection.delete` gates pushing a delete to another endpoint, not forgetting one the server made. A collection a queued or parked row anchors on SHALL be kept instead, the store refusing to drop a row with no receipt (io-pimdir `delete_collection`, `Queued`), and reported as a `collection-patch` error holding that hunk, which waits for a person (exit 3) until the row is applied or cancelled. A listing naming no collection SHALL retire nothing, a failing server and an emptied account answering alike; a collection another source binds is the pair's to read ("A collection deleted on one endpoint is deleted on the other"). `--declare-only` retires nothing, moving no item. A dry run retires on its replica and reports alike. It stayed in the store with its items, the report empty, before (live night of 2026-11-23, owner ruling R3 of 2026-11-24).
+An account with no target SHALL retire from the store each collection of its source the store holds and the source's listing no longer names, with what it holds, and report it as a `retire` collection hunk (text `retire collection <name>, deleted on <source>`): the store mirrors the server, and `collection.delete` gates pushing a delete to another endpoint, not forgetting one the server made. A collection a queued or parked row anchors on SHALL be kept instead, the store refusing to drop a row with no receipt (io-pimdir `delete_collection`, `Queued`), and reported as a `collection-patch` error holding that hunk, which waits for a person (exit 3) until the row is applied or cancelled. One holding a live item its server never had as it stands (a create not pushed, the target of a move included, an edit, a conflict) SHALL be kept and reported alike until that item is moved or deleted: dropped with the collection, a move's other half would push a plain delete. A listing naming no collection SHALL retire nothing, a failing server and an emptied account answering alike; a collection another source binds is the pair's to read ("A collection deleted on one endpoint is deleted on the other"). `--declare-only` retires nothing, moving no item. A dry run retires on its replica and reports alike. It stayed in the store with its items, the report empty, before (live night of 2026-11-23, owner ruling R3 of 2026-11-24).
 
 #### Scenario: A folder deleted on the server
 - **GIVEN** a one-source IMAP account whose store holds a folder with one message
 - **WHEN** the folder is deleted on the server (IMAP `DELETE`) and the account syncs twice
 - **THEN** the first run reports `retire collection <folder>, deleted on imap` and the store holds the folder no more; the second reports nothing
+
+#### Scenario: A folder deleted before a message moved there is pushed
+- **GIVEN** a message the store moved into a folder, the folder deleted on the server before the push
+- **WHEN** the account syncs
+- **THEN** the folder stays in the store with the message, nothing is deleted from the folder the message left, and the run exits 3 (src/sync/driver/tests.rs `a_collection_gone_from_its_server_stays_with_the_target_of_a_move`)
 
 #### Scenario: A deleted book a parked row anchors on
 - **GIVEN** a book whose store holds a parked row, deleted on the server
@@ -1161,7 +1178,7 @@ A collection key or a member id that would address the server root, the home set
 - **THEN** no request is sent, and the collection's row fails naming the id
 
 ### Requirement: A DAV key keeps the segment the server served
-Every collection key and member id neverest takes from io-webdav SHALL keep the spelling the server served, the key io-webdav 0.9.1 gave. It SHALL be read from the href io-webdav carries beside each id (io-webdav 0.11), never from the id, which io-webdav decodes wherever encoding it gives the segment back (`My%20Cal` read as `My Cal`, as a raw `My Cal` is): a collection listed directly under the home set by the last segment of its href, query and fragment dropped, and the default calendar a scheduling inbox names by that of its URL's path, a collection outside the home set by io-webdav's path id, which keeps the server's spelling; a member a multiget answers, read or gone, by the id the enumeration reads from its href (A resource has one spelling); a created member by the last segment of the `Location` its server sent, else of the URL the create was sent to; a moved member by the last segment of the `Destination` io-webdav sent. A segment served escaped and one served raw (a space or a non-ASCII byte, which RFC 3986 keeps out of an href but a server may send) SHALL stay two keys, each spelled as served. The reports io-webdav caches while listing, under its own id, SHALL be found under the key, through the id io-webdav reads from that segment, so a collection advertising no `sync-collection` is listed with no REPORT first.
+Every collection key and member id neverest takes from io-webdav SHALL keep the spelling the server served, the key io-webdav 0.9.1 gave. It SHALL be read from the href io-webdav carries beside each id (io-webdav 0.11), never from the id, which io-webdav decodes wherever encoding it gives the segment back (`My%20Cal` read as `My Cal`, as a raw `My Cal` is): a collection listed directly under the home set by the last segment of its href, query and fragment dropped, and the default calendar a scheduling inbox names by that of its URL's path, a collection outside the home set by io-webdav's path id, which keeps the server's spelling; a member a multiget answers, read or gone, by the id the enumeration reads from its href (A resource has one spelling); a created member by the last segment of the `Location` its server sent, else of the URL the create was sent to; a moved member by the last segment of the `Destination` io-webdav sent. A collection segment served escaped and one served raw (a space or a non-ASCII byte, which RFC 3986 keeps out of an href but a server may send) SHALL stay two keys, each spelled as served. A member served raw SHALL keep its raw key when the store holds it under that key, and SHALL be keyed escaped otherwise, io-pim giving the id decoded. The reports io-webdav caches while listing, under its own id, SHALL be found under the key, through the id io-webdav reads from that segment, so a collection advertising no `sync-collection` is listed with no REPORT first.
 
 #### Scenario: A calendar named with a space
 - **GIVEN** a calendar the server lists as `/dav/cal/My%20Cal/`, synced under io-webdav 0.9.1 as `My%20Cal`, holding a member listed as `r%C3%A9union%201.ics`
@@ -1200,13 +1217,23 @@ A listing the server truncates SHALL be reported as a delta rather than as a com
 - THEN the run reports the refusal rather than retrying it as a listing
 
 ### Requirement: A DAV connection survives a server that closes it
-A DAV source SHALL reopen its connection and run the exchange again when the server closed it between requests (an HTTP/1.0 answer, a `Connection: close`), carrying the discovery it already paid for over to the new connection. Only an end-of-stream or reset failure SHALL be retried, being the shape of a request the server never read, so a create or a delete is never replayed against a server that acted on it.
+A DAV source's connection is the HTTP host's: one per origin, checked before it is reused and opened again when the server closed it between requests (an HTTP/1.0 answer, a `Connection: close`), the discovery already paid for kept. A request that only reads (`PROPFIND`, `REPORT`, `GET`) lost on a reused connection before any octet of its answer SHALL be sent again once on a new connection. A request that writes (`PUT`, `DELETE`, `MOVE`, `MKCOL`, `MKCALENDAR`, `PROPPATCH`) lost that way SHALL NOT be sent again: it fails with its network error, the write is reported rejected and kept in the store, and the next run settles it after listing.
+
+#### Scenario: A server answering HTTP/1.0
+- GIVEN a CardDAV server closing the connection after each answer
+- WHEN a source syncs
+- THEN every request goes out on a connection the host opened for it, and the run reports as it would on a server keeping the connection
+
+#### Scenario: A create lost as it left
+- GIVEN a server closing the connection as a `PUT` arrives
+- WHEN the run pushes that create
+- THEN the `PUT` is written once, the run exits 3 with the create reported rejected, and the next run finds the member and writes nothing
 
 ### Requirement: A backend without flags reports them known-empty
 A backend with no flag concept (CardDAV, CalDAV) SHALL report an item's flags as *known-empty*, never as *unknown*. The distinction is normative (pimdir STORAGE §13): reporting unknown makes the engine treat the flag set as unfetched and re-probe the item on every run.
 
 ### Requirement: A refused delete is held, never reverted
-Every source SHALL sync beside the other sources of its hub (io-pimdir `PimdirSync::beside_other_sources`), holding a refused delete rather than reverting it. Both refusals (`push` off, or `item.delete = false`) run through that one disposition, and each source here is bound to the store's hub, which fixes the answer: reverting a tombstone states that the source still holds the member, and a hub reads that as the item being alive (add-beats-delete across sources), so it clears the deletion for every source and mirrors the item back to the one it was deleted on.
+Every source SHALL sync beside the other sources of its hub (io-pimdir `PimdirSyncParams::beside_others`), holding a refused delete rather than reverting it. Both refusals (`push` off, or `item.delete = false`) run through that one disposition, and each source here is bound to the store's hub, which fixes the answer: reverting a tombstone states that the source still holds the member, and a hub reads that as the item being alive (add-beats-delete across sources), so it clears the deletion for every source and mirrors the item back to the one it was deleted on.
 
 A source configured to take no deletes would then resurrect on both what the user removed on one, which is the opposite of what that setting is for.
 
@@ -1226,7 +1253,7 @@ The collector SHALL NOT run after a sweep that took nothing: its cost is a walk 
 - THEN the item is purged, the object row is dropped, and the blob is gone from the tree
 
 ### Requirement: A verb counts as in flight while neverest drives it
-neverest's own drive loop (src/sync/mod.rs `run_verb_paged`, which `run_verb` calls) SHALL hold io-pimdir's in-flight guard (`PimdirSourceStore::running`) from the coroutine's first resume to its completion, pause or failure, as io-pimdir's `run` does, so a collection of the process (`collect_garbage`, `evict_before`, `release_before`) refuses as `InFlight` rather than take a body one chunk streamed and the next attaches (pimdir STORAGE §5).
+neverest's own drive loop (src/sync/mod.rs `run_verb`) SHALL pump io-pimdir's engine coroutines (`pimdir_sync`, `pimdir_upgrade`, `pimdir_rekey`) itself, answering their store requests by `PimdirSourceStore::serve` and their remote requests by the source's `PimdirRemote`, and SHALL hold io-pimdir's in-flight guard (`PimdirSourceStore::running`) from the coroutine's first resume to its completion, pause or failure, as io-pimdir's `run` does, so a collection of the process (`collect_garbage`, `evict_before`, `release_before`) refuses as `InFlight` rather than take a body one chunk streamed and the next attaches (pimdir STORAGE §5).
 
 #### Scenario: The collector asked between two pages refuses
 - GIVEN a paged mail round driven by `run_verb` and a second handle of the process on the store
@@ -1259,10 +1286,12 @@ A pair collection whose sync fails SHALL be recorded as a `collection-patch` err
 ### Requirement: A store step that fails is reported
 A step of a run that fails outside any hunk SHALL be recorded as a `failures` error, one a failure: `step`, one of `queue` (the queue could not be read or drained), `bodies` (downloaded bodies could not land in the store, or a pair's full hydration failed) and `conflicts` (the waiting conflicts could not be counted) and `listing` (the server cut a listing short, or listed a member with an error); `collection`, `null` for a store-wide step; beside the item error's `code`, `error` and `sources`, its `id` `null`. A `failures` error SHALL make the run incomplete (exit 4) and SHALL be printed among the errors. A step that fails SHALL NOT read as having done nothing: rows a failed read could not classify SHALL NOT be counted as drained.
 
+A run whose queue could not be drained SHALL open no source to list, pull or push: a queued update stating no body it read replaces the one the store holds (pimdir STORAGE §15.3), so the next drain would put it over what this run pulled, then push it over the server's. `--intents-only`, which pulls nothing, still performs its intents.
+
 #### Scenario: A drain that fails
 - GIVEN a store whose queue cannot be drained
 - WHEN a sync runs
-- THEN `errors` holds a `failures` row of the `queue` step with the error and the run exits 4
+- THEN `errors` holds a `failures` row of the `queue` step with the error, no source is listed and the run exits 4
 
 ### Requirement: A body fetch answers for every handle it was asked about
 A batched body fetch SHALL be treated as complete only when it answers for every handle it carried, a handle the server answered gone being answered (see "A body gone from the server is owed nothing more"). A batch answering for fewer SHALL fall back to a per-item fetch for the remainder, exactly as a batch that errors already does, and SHALL report the shortfall; a per-item fetch the server answers gone SHALL be answered gone, never fail the batch.
@@ -1326,7 +1355,7 @@ CardDAV and CalDAV SHALL be implemented by one client adapter, parameterised by 
 The adapter SHALL report its own media type to the client seam, so one backend variant still declares two kinds and the store records the right one per collection.
 
 ### Requirement: A path key expands at deserialize, never at a call site
-Every path-valued configuration key (`store.root`, every `tls.cert`) SHALL be shell-expanded by pimalaya-config's own deserializer, a leading `~` and every `$VAR` or `${VAR}` alike, as in every Pimalaya CLI, so a value reaching any call site is already resolved. A key SHALL NOT be expanded at the point it is read: one reader forgetting is a lookup for a literal `./~/…` path, which fails naming a file the user never wrote. A variable that is not set SHALL leave the value as written.
+Every path-valued configuration key (`store.root`, every `tls.cert`) SHALL be shell-expanded as pimalaya-config's loader deserializes the file (`toml::load`, the fields marked `shell::expanded`), a named source's included, a leading `~` and every `$VAR` or `${VAR}` alike, as in every Pimalaya CLI, so a value reaching any call site is already resolved. A key SHALL NOT be expanded at the point it is read: one reader forgetting is a lookup for a literal `./~/…` path, which fails naming a file the user never wrote. A variable that is not set SHALL leave the value as written.
 
 An absent optional key SHALL stay absent rather than expanding an empty path, which is what `#[serde(default)]` beside the deserializer buys.
 
@@ -1761,7 +1790,7 @@ Neverest SHALL perform the `collection-rename` and `collection-delete` intents (
 
 A rename SHALL keep the collection's parent: IMAP SHALL `RENAME` the mailbox to `name` under the parent its name holds, joined by the delimiter its `LIST` row states, the mailboxes under it following; Gmail SHALL rename the label to `parent/name` and every label nested under it, the deepest first, Gmail nesting a label by its name alone; CalDAV and CardDAV SHALL set the display name by `PROPPATCH`, the key kept. A collection already so named, or one gone where a collection of the new name stands, SHALL be success; a sibling already named `name`, a name blank or holding the separator, `INBOX`, a Gmail system label and a collection gone with nothing in its place SHALL park the row.
 
-A delete SHALL remove the collection with the items it holds and never another: a collection the server lists under it (an IMAP mailbox below it, a Gmail label nested in it) SHALL park the row naming them, deleting nothing. IMAP SHALL `DELETE` the mailbox; Gmail SHALL delete the label, its messages staying in All Mail as Gmail deletes no message with its label; CalDAV and CardDAV SHALL delete the collection. A collection already gone SHALL be success; `INBOX` and a Gmail system label SHALL park the row. A refusal, a collection outside the performer's namespace or an undecodable payload SHALL park the row; any other failure SHALL leave it pending. Each attempt is reported under `intents`.
+A delete SHALL remove the collection with the items it holds and never another: a collection the server lists under it (an IMAP mailbox below it, a Gmail label nested in it) SHALL park the row naming them, deleting nothing. IMAP SHALL `DELETE` the mailbox; Gmail SHALL delete the label, its messages staying in All Mail as Gmail deletes no message with its label; CalDAV and CardDAV SHALL delete the collection. A collection already gone SHALL be success; `INBOX` and a Gmail system label SHALL park the row. A refusal, a collection outside the performer's namespace or an undecodable payload SHALL park the row; any other failure SHALL leave it pending. A delete SHALL stay pending while an item moved or copied out of the collection, its body not held, is not pushed: the server alone has it, in that collection. Each attempt is reported under `intents`.
 
 On an account syncing its source alone, the store SHALL follow a performed intent at once. A rename giving the collection a new id (IMAP and Gmail key a collection by its name) SHALL move it and every collection under it to their new ids through `rename_collection`, each named as its next listing names it, so their items keep their bindings rather than leaving under the old id and arriving again under the new one; a DAV rename SHALL rename the collection in place. A delete SHALL drop the collection from the store once its row is acknowledged, its receipt going with it, a row still queued on it keeping it there. On a paired account the store SHALL NOT follow: a pair settles the collections its endpoints list itself (see the collection requirement of a pair), and a rename SHALL park, the pair mirroring collections by name and reading a rename as a delete and a create.
 
@@ -1841,7 +1870,9 @@ A sent copy neverest files (pimdir STORAGE Annex B.2) is in the store when the r
 - **THEN** the message leaves through the SMTP channel, the run exits 0, and the report names nothing unreached and no collection
 
 ### Requirement: A send that may have been delivered is never sent again
-A `submit` that fails after the whole message was handed over and before a verdict came back SHALL be unconfirmed: over SMTP once the data's final `.` was written and flushed and no reply read, the `RSET` following a refused `DATA` command being no data; over Graph `sendMail` once the request was written whole and flushed and no answer read whole (none, one cut short, one that does not parse), or when 500, 502, 503 or 504 answered; over Gmail `messages.send` on any failure with no status but a request it could not build, a 2xx that does not parse included, or when 500, 502, 503 or 504 answered. A `sendMail` or a `messages.send` SHALL never be sent again on a dead connection; only a 429, which Graph and Gmail answer before acting (Gmail's rate-limit 403 waited on as one), SHALL send it again. An unconfirmed `submit` SHALL be parked as an intent whose outcome is unknown (pimdir STORAGE §13, §15.2, io-pimdir `unconfirm_action`), its error beginning with the reserved prefix `unconfirmed: `, which the store's `unconfirm_action` statement alone writes, so its producer reads it unconfirmed rather than refused; it SHALL be reported in `submitted` with `unconfirmed: true` and an `error` beginning `unconfirmed: `, SHALL make the run that parked it exit 3, and SHALL never be sent again by any run.
+A `submit` that fails after the whole message was handed over and before a verdict came back SHALL be unconfirmed: over SMTP once the data's final `.` was written and flushed and no reply read, the `RSET` following a refused `DATA` command being no data; over Graph `sendMail` and Gmail `messages.send` once the request was written whole and flushed and no answer read whole (none, one cut short, one that does not parse), or when 500, 502, 503 or 504 answered; a request that did not go whole (refused before any octet left, a connection that could not be opened, a write that failed) is not taken and stays pending. A `sendMail` or a `messages.send` SHALL never be sent again on a dead connection; only a 429, which Graph and Gmail answer before acting (Gmail's rate-limit 403 waited on as one), SHALL send it again. An unconfirmed `submit` SHALL be parked as an intent whose outcome is unknown (pimdir STORAGE §13, §15.2, io-pimdir `unconfirm_action`), its error beginning with the reserved prefix `unconfirmed: `, which the store's `unconfirm_action` statement alone writes, so its producer reads it unconfirmed rather than refused; it SHALL be reported in `submitted` with `unconfirmed: true` and an `error` beginning `unconfirmed: `, SHALL make the run that parked it exit 3, and SHALL never be sent again by any run.
+
+Over SMTP, the final `.` written with no reply read SHALL be read from io-smtp's `SmtpDataError::Unconfirmed`, the host answering a write only once its octets went out. Over Graph and Gmail, what the request did on its connection SHALL be read from the HTTP host's exchange record, which each run of the host starts empty, so a request refused before any octet left is never read as written. The text an unconfirmed row keeps after its prefix is the library's message, no contract (io-smtp's `SMTP DATA body sent, reply failed: ...`).
 
 Before the first byte of a message leaves, the run SHALL count the attempt in the store and SHALL write the intent's id to `submitting` under the store's local/, durably, clearing it once the outcome is recorded; a run finding the mark with that intent still pending SHALL park it as unconfirmed before sending anything, whichever account it belongs to. A store created SHALL start with no mark; a reset of one account SHALL leave it, the mark naming a row of the store.
 
@@ -1999,7 +2030,7 @@ The report SHALL list under `downloaded` the octets of bodies and listed meta ea
 A request creating something (an uploaded or copied message, an event, a contact, a label, an imported message, a send, an invitation reply or cancel, a DAV create) SHALL be sent again on a 429 or a Google rate limit only, which a provider answers before acting, never on a 503 or another 5xx, after which it may have landed. A Graph body batch answered 500, 502 or 504 SHALL be sent again without making the source give up as throttled.
 
 ### Requirement: A Google stream that failed is reopened
-A Gmail, Google Calendar or Google People request whose stream failed mid-exchange (an I/O error, a reset, an early EOF) SHALL mark the stream dead, so the next request opens a new one instead of writing to the broken one. The three share one request loop (src/throttle.rs `google_send`) carrying this rule with the throttling ones.
+A Gmail, Google Calendar or Google People request whose connection failed mid-exchange SHALL leave that connection closed, the next request opening a new one. The rule is the HTTP host's, shared by every HTTP connector; src/throttle.rs `google_send` keeps the pacing and the waits and reopens no stream. A request that only reads, lost on a reused connection before any octet of its answer, SHALL be sent again once on a new connection.
 
 #### Scenario: A reset between two requests
 - GIVEN a Google Calendar or Google People session whose connection is reset during a request
@@ -2015,7 +2046,7 @@ A `gpeople` source SHALL read the persons a page or a hydration asks for through
 - **THEN** their bodies are read in 3 requests
 
 ### Requirement: A Graph connection is reused only after a whole answer
-A Graph session SHALL send its next request on the same connection only after an exchange that read a whole answer on a connection the server neither ended nor asked to close, and SHALL reopen a connection idle for more than 60 seconds, below the two minutes after which Graph closes one. Any other failure (a read that timed out, a reset, an answer cut short) SHALL drop the connection, so a late answer is never read as the next request's. A request that only reads (a `GET`, a `$batch` of gets) that met a reused connection already dead before any octet of its answer (reset, aborted, broken pipe, end of stream) SHALL be sent again once, on a new connection (RFC 9112 §9.3.1); a read that timed out SHALL NOT be sent again, nor SHALL a request that creates, sends or moves.
+The connection is the HTTP host's, kept and reopened by the io-http layer of the library's session, which probes a reused connection before writing on it, so one the server closed while it idled receives no request. A Graph session SHALL send its next request on the same connection only after an exchange that read a whole answer on a connection the server neither ended nor asked to close, and SHALL close the connections idle for more than 60 seconds before the next request, below the two minutes after which Graph closes one. What an exchange did on its connection (opened it, wrote the request whole, began an answer, met the end of the stream) SHALL be read from the network requests its catalogue's net module answers, from the start of each attempt, a proxy's handshake left out. Any other failure (a read that timed out, a reset, an answer cut short) SHALL drop the connection, so a late answer is never read as the next request's. A request that only reads (a `GET`, a `$batch` of gets) that met a reused connection already dead before any octet of its answer (reset, aborted, broken pipe, end of stream) SHALL be sent again once, on a new connection (RFC 9112 §9.3.1); a read that timed out SHALL NOT be sent again, nor SHALL a request that creates, sends or moves.
 
 #### Scenario: A connection closed while it idled
 - **GIVEN** a Graph session whose connection the server closed after its last answer
@@ -2094,7 +2125,7 @@ On a source whose handle names one item across its collections (a Gmail message 
 - **THEN** `Work` holds the same body and nothing is downloaded
 
 ### Requirement: A landed body stands for its attachments
-Every body a run lands SHALL reach the store through io-pimdir's write (`PimdirSourceStore::write`, the `WantsWrite` of a sync, an upgrade or a mutation), which records in the same transaction a file holding no body per part of a message disposed as an attachment, in the account's attachments collection, with its name, media type, decoded size and section, and an `attachment` reference from the message (pimdir STORAGE §14.3, io-pimdir `14a8fca`). neverest SHALL write the store by no other way. A body the account already holds (a copy, a move, a second Gmail label) records none, and a body held before is not walked again. A body entering under a `Message-ID` another row of the account holds another body under, a message it does not agree with on subject, date and sender, records none either: the keys stay the first message's (pimdir STORAGE §11.1, §14.3).
+Every body a run lands SHALL reach the store through io-pimdir's write (`PimdirSourceStore::write`, the `Write` request of a sync, an upgrade or a mutation), which records in the same transaction a file holding no body per part of a message disposed as an attachment, in the account's attachments collection, with its name, media type, decoded size and section, and an `attachment` reference from the message (pimdir STORAGE §14.3, io-pimdir `14a8fca`). neverest SHALL write the store by no other way. A body the account already holds (a copy, a move, a second Gmail label) records none, and a body held before is not walked again. A body entering under a `Message-ID` another row of the account holds another body under, a message it does not agree with on subject, date and sender, records none either: the keys stay the first message's (pimdir STORAGE §11.1, §14.3).
 
 #### Scenario: Primed, paged or after the listing
 - **GIVEN** an IMAP folder holding a message with two attachments, one with an inline image only, one with an attachment two levels down a `multipart/signed`, and a plain one
@@ -2120,7 +2151,7 @@ What a listing stated SHALL be kept in the sidecar (neverest.json, `taskless`) b
 
 A run SHALL declare again as soon as a listing is recorded and its collections are in the store, before any item of theirs moves, so a calendar met for the first time carries its `calendar.component.vtodo` row from the listing on rather than from the end of the run. A created calendar is met by the listing that follows its creation, the same run's.
 
-The store reads a source as syncing a collection from its `sources` row or a binding there (pimdir STORAGE §15.6, `load_capabilities`), and a declaration holds only where its source syncs. Before that declaration, a run SHALL therefore record the source as syncing each collection it is about to sync and holds no state in yet (local: every collection kept, all of them under `sync --declare-only`; paired: every collection common to the pair, the target left unrecorded as it stays undeclared): a `sources` row with no checkpoint, which reads as no sync state, written through the canonical `upsert_checkpoint` only after the canonical `load_checkpoint` found no row, in one transaction, so a checkpoint already there SHALL never be overwritten. A dry run records nothing. A failure SHALL be logged, the first item sync recording the source anyway.
+The store reads a source as syncing a collection from its `sources` row or a binding there (pimdir STORAGE §15.6, `load_capabilities`), and a declaration holds only where its source syncs. Before that declaration, a run SHALL therefore record the source as syncing each collection it is about to sync and holds no state in yet (local: every collection kept, all of them under `sync --declare-only`; paired: every collection common to the pair, the target left unrecorded as it stays undeclared): a `sources` row with no checkpoint, which reads as no sync state, written through io-pimdir's `PimdirSourceStore::register` on the source's own store handle, one owner write under the store's lock adding a row only where none is held, so a checkpoint already there SHALL never be overwritten. A dry run records nothing. A failure SHALL be logged, the first item sync recording the source anyway.
 
 #### Scenario: An events-only calendar refuses a task before the push
 - **GIVEN** a CalDAV source whose last listing read `events` with the component set `VEVENT` alone and `work` with `VEVENT` and `VTODO`
@@ -2169,7 +2200,7 @@ A DAV delete answered 404 or 410 SHALL be accepted (pimdir SYNC §4): pushes are
 A `Remove` relocating a CalDAV member into another calendar SHALL move it with WebDAV `MOVE`, keeping its `UID` in one place. Where the server cannot move it (405, 501, 404), and on CardDAV, the member SHALL be re-created at the target and deleted from the source on its ETag, the delete running only once the create was accepted, so a failure leaves the member where it was.
 
 ### Requirement: A truncated `sync-collection` listing is incomplete
-A `sync-collection` answer the server truncates (RFC 6578 §3.6, a `507` row) SHALL be followed from the sync token it carries until an answer is not truncated, a bounded number of times. A listing whose last answer was still truncated, the bound reached or the answer carrying no token, SHALL be returned incomplete, read as a delta: what it lists lands and no member is inferred removed from its absence. A truncated answer without a token SHALL end the listing, never restart it from its start, and the checkpoint SHALL stay the one the listing started from.
+A `sync-collection` answer the server truncates (RFC 6578 §3.6, a `507` row) SHALL be followed from the sync token it carries until an answer is not truncated, a bounded number of times. A listing whose last answer was still truncated, the bound reached or the answer carrying no token, SHALL be returned incomplete, read as a delta: what it lists lands and no member is inferred removed from its absence. The last answer naming a member SHALL say where it stands: one removed, then written again before the next answer, is changed. A truncated answer without a token SHALL end the listing, never restart it from its start, and the checkpoint SHALL stay the one the listing started from.
 
 A listing returned incomplete for a truncation, a `sync-collection` or a `PROPFIND` one, SHALL be reported as a `failures` error of the `listing` step naming the collection, and the run SHALL exit 4, every run the server cuts it again: the members past the cut never reached the store, and a run saying it is in sync hides them.
 
@@ -2696,12 +2727,24 @@ An `imap` table SHALL take `sasl-ir`, forcing the RFC 4959 initial response on o
 - THEN the session sends `ID ("name" "neverest")` after authenticating
 
 ### Requirement: A connection goes through the configured proxy
-An account SHALL take `proxy.url`, `proxy.username` and `proxy.password` (a secret), and so SHALL every backend table and every `smtp` table, as the sibling CLIs do: `url` a `socks5://`, `socks5h://` or `http://` proxy URL, `password` requiring `username`. Every connection a source opens, its send channel's included, SHALL go through the proxy its own table names, else the account's, else the one the `all_proxy` and `https_proxy` environment variables name when the connection opens, else none.
+An account SHALL take `proxy.url`, `proxy.username` and `proxy.password` (a secret), and so SHALL every backend table and every `smtp` table, as the sibling CLIs do (pimalaya-config cairn/spec/net.md): `url` a `socks5://`, `socks5h://`, `socks://` or `http://` proxy URL, `password` requiring `username`. Every connection a source opens, its send channel's included, SHALL go through the proxy its own table names, else the account's, else the one the environment names when the connection opens, else none: the first set of `all_proxy`, `ALL_PROXY`, `https_proxy` and `HTTPS_PROXY`, whatever the protocol (tests/proxy.rs). A loopback target (`localhost`, a name under `.localhost`, `127.0.0.1`, `::1`), or one `no_proxy` (else `NO_PROXY`) names, SHALL bypass the environment's proxy. Each endpoint's tables SHALL be projected once a run onto the view its connections open with (src/account.rs `net_view`), the decision itself being io-net-std's at each connection.
+
+A `proxy.url` or a proxy variable naming `https://` SHALL be refused, TLS to the proxy not being spoken. The first variable set SHALL be the only one read (`all_proxy` before `https_proxy`, lowercase before uppercase), and a value that is no proxy URL SHALL fail the connection, never fall through to the next variable or to a direct connection. The username and password of a proxy URL SHALL be percent-decoded; credentials that could never authenticate (a SOCKS5 username without a password, an HTTP username holding a colon) SHALL be refused; an error about a proxy URL SHALL show its scheme, host and port only.
 
 #### Scenario: One source through a SOCKS proxy
 - GIVEN an account naming `proxy.url = "http://proxy.example.org:3128"` and one source naming `proxy.url = "socks5h://127.0.0.1:1080"`
 - WHEN a sync opens the account's sources
-- THEN that source connects through the SOCKS proxy and every other through the HTTP one
+- THEN that source connects through the SOCKS proxy and every other through the HTTP one (src/account.rs `the_closest_proxy_wins_and_none_reads_the_environment`)
+
+#### Scenario: A typo in the environment
+- GIVEN `all_proxy=htp://proxy.corp:3128` and an account naming no proxy
+- WHEN a source is opened
+- THEN it fails naming `all_proxy`, and nothing is connected, directly or otherwise
+
+#### Scenario: `https_proxy` alone
+- GIVEN `https_proxy=htp://proxy.corp:3128`, no other proxy variable, and an IMAP source naming no proxy
+- WHEN the source is opened
+- THEN it fails naming `https_proxy`, as an HTTPS source does (tests/proxy.rs)
 
 ### Requirement: A conflict's id prints as a string
 `conflict list`, `conflict show` and `conflict resolve` SHALL print the item's public id (the store's `seq`) under `id` as a string, as every Pimalaya binary prints a store id, and the item's handle on the source under `remoteId` (`handle` is the queue row's key, pimalaya-cli cairn/spec/output.md), `source` and `remoteId` `null` for the item's own conflict (pimdir SYNC §9), two endpoints disagreeing, which is no one source's and is addressed by its `id` alone; `conflict show` and `conflict resolve` SHALL take the `id` on the command line as `conflict list` prints it. A sync report's conflict row SHALL print the same `id`, `null` while the store names the item by none, the same `collection` as `conflict list` spells it, the store's `<account>/<namespace>/<name>`, the `side` and the handle as `remoteId`, so a script resolves the conflict a run reported. An id no conflict of the account has SHALL fail coded `conflict-not-found`, exiting 1.
@@ -2749,7 +2792,7 @@ The rules below were kept in inline comments until the-v1-review removed every `
 Every `tls` table (a backend's, `smtp`'s) SHALL read an optional `client` table naming a PEM certificate (`cert`, optionally followed by its intermediates) and its PEM private key (`key`, PKCS#8 under native-tls), both shell-expanded, and the connection SHALL present them when the server asks for one, as himalaya does. A `client` table missing either key SHALL be refused at load.
 
 ### Requirement: An account's TLS reaches every endpoint field by field
-An account SHALL take a `tls` table, as himalaya does and with its keys (`provider`, `rustls.crypto`, `cert`, `client.cert`, `client.key`; pimalaya-config cairn/spec/toml.md, *Every binary spells its TLS table alike*), and every `tls` table of its endpoints (sugar, `sources.<name>`, `targets.<name>`) and of their `smtp` channels SHALL take each field it leaves unset from the account's: the provider, the rustls crypto, the trusted certificate, and the client certificate and its key as one unit. A field an endpoint sets SHALL win. The inheritance SHALL hold wherever an endpoint is opened or checked, the namespaced account a run builds included. The type SHALL stay neverest's own, a copy of himalaya's: a shared type would be rewritten whole by a binary extending one field.
+An account SHALL take a `tls` table, as himalaya does and with its keys (`provider`, `rustls.crypto`, `cert`, `client.cert`, `client.key`; pimalaya-config cairn/spec/net.md), and every `tls` table of its endpoints (sugar, `sources.<name>`, `targets.<name>`) and of their `smtp` channels SHALL take each field it leaves unset from the account's: the provider, the rustls crypto, the trusted certificate, and the client certificate and its key as one unit. A field an endpoint sets SHALL win. The inheritance SHALL hold wherever an endpoint is opened or checked, the namespaced account a run builds included. The type SHALL be pimalaya-config's `TlsConfig`, which every binary reading no extra TLS key shares.
 
 #### Scenario: One CA for every endpoint, one provider overridden
 - GIVEN an account naming `tls.provider = "native-tls"` and `tls.cert = "/etc/ca.pem"`, an `imap` source naming `tls.provider = "rustls"` and an `smtp` channel naming no `tls`
@@ -2763,3 +2806,56 @@ A `conflict show` or `conflict resolve` naming an id no conflict of the account 
 - GIVEN a configured account no `init` ran over
 - WHEN `neverest --json sync --queue-only` runs
 - THEN its row reads `code: "account-uninitialized"` and the run exits 4
+
+### Requirement: IMAP and DAV go through io-pim
+An IMAP or a DAV client SHALL be an io-pim endpoint over its library's binding: the session opened, the pages and the bodies SHALL come from it (`PimEndpointSync`), the writes and the collection operations SHALL be the library's commands on its session. A session a failure lost SHALL be refused to every call until the client recovers or reopens it, no call reconnecting in silence. A listing the server answers in parts SHALL be drained by the client, at most 32 reports a call on DAV.
+
+#### Scenario: A connection lost between two calls
+- GIVEN an IMAP connection lost in the middle of a fetch
+- WHEN the next call runs before `recover`
+- THEN it fails and nothing is written
+
+### Requirement: Neverest is an io-free host
+Every coroutine of io-imap, io-smtp, io-webdav, io-msgraph, io-gmail, io-gcal and io-gpeople SHALL run on an io-free catalogue (`app!`), through its library's extension traits (`ImapRun`, `ImapBodyRun`, `SmtpRun`, `WebdavRun`, `MsgraphRun`, `GmailRun`, `GcalRun`, `GpeopleRun`) or, for a coroutine they do not list, through `Run::run` and the library session's own `run`. The REST and SMTP connections SHALL share one catalogue (src/app.rs: neverest's net module over io-net-std, and io-env-std and io-random-std), IMAP and DAV SHALL each have their own (src/imap/host.rs and src/dav/host.rs: those plus the module serving io-pim's bodies, src/pim.rs, a process module an endpoint asks for, and on IMAP the module of the message appended), built around each command from the parts their host keeps, and the configuration loader and the secret commands SHALL run on a bootstrap catalogue (src/app/boot.rs: io-fs-std, io-env-std and io-process-std). No pump loop, no host construction and no proxy decision SHALL be written in src/.
+
+A connection SHALL be one `App`, owned by its client and never shared between threads; a source's pool of connections SHALL be as many `App`, sharing the one view its endpoint resolved for the run (an `Arc`, freed with the last connection, never leaked). A streamed IMAP command SHALL lend the sync's storage to the body module for that command alone, so no message body is held whole. io-pimdir's verbs keep their own coroutine model: neverest's drive loop (src/sync/mod.rs `run_verb_paged`) SHALL answer each remote yield by one blocking call of the connector, inside which the connector runs its io-free coroutines to completion.
+
+#### Scenario: A build with one backend
+- GIVEN a build with `--no-default-features --features rustls-ring,imap`
+- WHEN it is compiled
+- THEN its graph holds one version of each family crate, and no HTTP connector is built
+
+#### Scenario: Four connections of one source
+- GIVEN an IMAP source with `connections = 4`
+- WHEN a run downloads bodies
+- THEN each worker thread runs its own `App`, and the four share only the source's view and throttle
+
+### Requirement: Network deadlines
+A read asking no deadline SHALL wait 60 seconds at most on IMAP, SMTP, CardDAV and CalDAV, and 30 seconds at most on Gmail, Google Calendar, Google People and Microsoft Graph. The connect, the TLS handshake and each write SHALL wait 60 seconds at most on every host. A socket operation a signal interrupted SHALL run again, and a socket not ready before its deadline SHALL be asked again for the time left.
+
+#### Scenario: A silent server
+- GIVEN an IMAP server that accepts the connection and never greets
+- WHEN a source is opened
+- THEN the open fails once 60 seconds have passed, and the source is reported unreached
+
+### Requirement: A lost connection ends an IMAP or SMTP session
+Once a command failed with an error its library reads as a lost connection (a network failure, a deadline passed, a response cut short or too long), the session SHALL refuse every later command unwritten, until the connector opens a new one, so the late bytes of one command never answer the next.
+
+#### Scenario: A late answer
+- GIVEN an IMAP command whose read timed out, the server answering it afterwards
+- WHEN the connector runs its next command without reconnecting
+- THEN the command is refused unwritten
+
+### Requirement: The HTTP host follows no redirect
+The HTTP host SHALL hand a 3xx answer back to the coroutine that asked, and SHALL decide a redirect a coroutine proposes as that coroutine proposes it, having no policy of its own. A DAV discovery answered by a redirect SHALL fail, and no credential SHALL follow a redirect. A URL a server states on another origin SHALL be asked by its path on the configured one.
+
+### Requirement: The SCRAM nonce is drawn for each connection
+A connection authenticating with `scram-sha-256` SHALL carry a client nonce of its own, at least 18 octets of printable ASCII without a comma, drawn from the operating system's secure source (the catalogue's random module, which io-imap's and io-smtp's sessions ask when the credentials carry no nonce) as the connection authenticates: the account is resolved once a run and opens several connections, which SHALL NOT share a nonce. An empty nonce SHALL never reach a server.
+
+#### Scenario: Two connections of one source
+- GIVEN an IMAP source authenticating with `scram-sha-256` and opening two connections
+- WHEN both authenticate
+- THEN each sends a nonce of its own
+
+### Requirement: Minimum Rust version
+neverest SHALL build on Rust 1.92, the family's single MSRV, and its Cargo.toml SHALL declare it.

@@ -57,7 +57,7 @@ impl PercentGate {
 
 #[cfg(test)]
 mod tests {
-    use super::PercentGate;
+    use crate::sync::progress::PercentGate;
 
     #[test]
     fn a_percent_passes_once() {

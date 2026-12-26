@@ -253,13 +253,11 @@ impl std::error::Error for Refusal {}
 fn http_status(err: &anyhow::Error) -> Option<u16> {
     err.chain().find_map(|cause| {
         #[cfg(feature = "gcal")]
-        if let Some(io_gcal::v3::client::GcalClientStdError::Send(send)) = cause.downcast_ref() {
+        if let Some(send) = cause.downcast_ref::<io_gcal::v3::send::GcalSendError>() {
             return send.status();
         }
         #[cfg(feature = "msgraph")]
-        if let Some(io_msgraph::v1::client::MsgraphClientStdError::Send(send)) =
-            cause.downcast_ref()
-        {
+        if let Some(send) = cause.downcast_ref::<io_msgraph::v1::send::MsgraphSendError>() {
             return send.status();
         }
         let _ = cause;
@@ -295,7 +293,7 @@ pub fn pending(store: &PimdirStore) -> anyhow::Result<Vec<InvitationIntent>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::sync::invitation::*;
 
     fn intent(kind: &str, payload: &str) -> InvitationIntent {
         InvitationIntent {

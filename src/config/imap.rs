@@ -4,9 +4,10 @@
 
 use std::collections::BTreeMap;
 
+use pimalaya_config::net::TlsConfig;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{is_default, sasl::SaslConfig, tls::TlsConfig};
+use crate::config::{is_default, sasl::SaslConfig};
 
 source_config! {
     /// An IMAP source (RFC 9051), each mailbox a collection.

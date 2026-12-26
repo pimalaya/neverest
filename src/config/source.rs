@@ -4,6 +4,7 @@
 //! its sends leave by.
 
 use anyhow::{Result, bail};
+use pimalaya_config::net::{ProxyConfig, TlsConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{
@@ -16,9 +17,8 @@ use crate::config::{
     permissions::{
         CollectionSourceConfig, FlagSourcePermissions, ItemSourcePermissions, SourcePermissions,
     },
-    proxy::ProxyConfig,
     smtp::SmtpConfig,
-    tls::{TlsConfig, secured},
+    tls::secured,
 };
 
 /// Generates a [`SourceConfig`] accessor forwarding to the shared field on

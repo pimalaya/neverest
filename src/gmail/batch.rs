@@ -366,18 +366,20 @@ pub fn read_all<B: Batcher>(
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
 
-    use io_gmail::{
-        coroutine::*,
-        v1::{
-            batch::{GmailBatch, GmailBatchRequest},
-            client::GmailClientStd,
-            rest::messages::encode_raw,
-            send::{GmailSendError, GmailSendOutput},
-        },
+    use io_free::run::Run;
+    use io_gmail::v1::{
+        batch::{GmailBatchRequest, GmailBatchResponseError, gmail_batch},
+        rest::messages::encode_raw,
+        send::GmailApiError,
     };
+    use serde_json::json;
 
-    use super::*;
-    use crate::error::{ErrorCode, Failure};
+    use crate::{
+        error::{ErrorCode, Failure},
+        gmail::{batch::*, client::scripted::host},
+        http::HttpHost,
+        scripted::Server,
+    };
 
     /// The per-minute quota refusal Gmail answered on 2026-10-07, its
     /// project number made up.
@@ -394,7 +396,7 @@ mod tests {
     #[test]
     fn real_refusals_are_classed_by_reason() {
         let class = |status, body: &str| {
-            let api = io_gmail::v1::send::GmailApiError::parse(status, body.as_bytes());
+            let api = GmailApiError::parse(status, body.as_bytes());
             google_refusal(&GoogleAnswer {
                 status: api.status,
                 message: &api.message,
@@ -410,7 +412,7 @@ mod tests {
 
     /// A metadata answer as Gmail writes it, for one message.
     fn metadata_json(id: &str) -> String {
-        serde_json::json!({
+        json!({
             "id": id,
             "threadId": "t1",
             "labelIds": ["INBOX", "Label_7", "UNREAD"],
@@ -436,7 +438,7 @@ mod tests {
     }
 
     fn raw_json(id: &str) -> String {
-        serde_json::json!({
+        json!({
             "id": id,
             "labelIds": ["INBOX"],
             "sizeEstimate": source_of(id).len(),
@@ -446,29 +448,7 @@ mod tests {
     }
 
     fn minimal_json(id: &str, size: u64) -> String {
-        serde_json::json!({ "id": id, "labelIds": ["INBOX"], "sizeEstimate": size }).to_string()
-    }
-
-    /// Runs a Gmail coroutine against one canned answer.
-    fn drive<C, T>(mut coroutine: C, answer: &[u8]) -> Result<GmailSendOutput<T>, GmailSendError>
-    where
-        C: GmailCoroutine<Yield = GmailYield, Return = Result<GmailSendOutput<T>, GmailSendError>>,
-    {
-        let mut answered = false;
-        let mut arg: Option<&[u8]> = None;
-        loop {
-            match coroutine.resume(arg.take()) {
-                GmailCoroutineState::Complete(result) => return result,
-                GmailCoroutineState::Yielded(GmailYield::WantsWrite(_)) => {}
-                GmailCoroutineState::Yielded(GmailYield::WantsRead) => {
-                    arg = Some(match answered {
-                        false => answer,
-                        true => &[],
-                    });
-                    answered = true;
-                }
-            }
-        }
+        json!({ "id": id, "labelIds": ["INBOX"], "sizeEstimate": size }).to_string()
     }
 
     /// A batch answer: one part per `(id, status, body)`, in the order
@@ -501,32 +481,40 @@ mod tests {
             .map(|id| GmailBatchRequest::message_get(id, "me", id, read.format(), read.headers()))
             .collect::<Result<_, _>>()
             .unwrap();
-        let client = GmailClientStd::new(
-            std::io::Cursor::new(Vec::new()),
-            "token",
-            Default::default(),
-        );
-        let batch = GmailBatch::new(&client.auth, &requests).unwrap();
-        drive(batch, &batch_answer(parts)).unwrap().response
+        let mut gmail = host(Server::replying([batch_answer(parts)]));
+        let HttpHost { app, session } = &mut gmail;
+        let answers = app.run(|io| {
+            session.run(io, async |http, auth, _| {
+                gmail_batch(http, auth, &requests).await
+            })
+        });
+        answers.unwrap()
     }
 
-    /// An id with no part in the answer (e5) is busy.
+    /// Each inner answer of a batch, as io-gmail reads it, is taken by its
+    /// status and reasons; a read with no part in the answer (e5) is busy.
     #[test]
     fn an_inner_answer_is_read_gone_busy_minute_daily_or_failed() {
-        let parts = [
-            ("a1", "200 OK", metadata_json("a1")),
-            ("b2", "404 Not Found", r#"{"error":{"code":404}}"#.into()),
-            ("c3", "429 Too Many Requests", CONCURRENCY.into()),
-            ("d4", "403 Forbidden", MINUTE_QUOTA.into()),
-            ("f6", "403 Forbidden", DAILY_QUOTA.into()),
-            ("g7", "401 Unauthorized", "{}".into()),
-            ("h8", "503 Service Unavailable", "{}".into()),
+        let api = |status, body: &str| {
+            let api = GmailApiError::parse(status, body.as_bytes());
+            GmailBatchResponseError::Api(api)
+        };
+        let read: GmailMessage = serde_json::from_str(&metadata_json("a1")).unwrap();
+        let answers = [
+            ("a1", Ok(read)),
+            ("b2", Err(api(404, r#"{"error":{"code":404}}"#))),
+            ("c3", Err(api(429, CONCURRENCY))),
+            ("d4", Err(api(403, MINUTE_QUOTA))),
+            ("e5", Err(GmailBatchResponseError::Missing)),
+            ("f6", Err(api(403, DAILY_QUOTA))),
+            ("g7", Err(api(401, "{}"))),
+            ("h8", Err(api(503, "{}"))),
         ];
-        let ids = ["a1", "b2", "c3", "d4", "e5", "f6", "g7", "h8"];
-        let taken: BTreeMap<String, String> = batched(&ids, Read::Metadata, &parts)
+
+        let taken: BTreeMap<&str, &str> = answers
             .into_iter()
-            .map(|answer| {
-                let kind = match inner(answer.result) {
+            .map(|(id, result)| {
+                let kind = match inner(result) {
                     Inner::Read(_) => "read",
                     Inner::Gone => "gone",
                     Inner::Busy => "busy",
@@ -534,10 +522,11 @@ mod tests {
                     Inner::Daily => "daily",
                     Inner::Failed { .. } => "failed",
                 };
-                (answer.id, kind.to_string())
+                (id, kind)
             })
             .collect();
-        let expected: BTreeMap<String, String> = [
+
+        let expected = BTreeMap::from([
             ("a1", "read"),
             ("b2", "gone"),
             ("c3", "busy"),
@@ -546,10 +535,7 @@ mod tests {
             ("f6", "daily"),
             ("g7", "failed"),
             ("h8", "busy"),
-        ]
-        .into_iter()
-        .map(|(id, kind)| (id.to_string(), kind.to_string()))
-        .collect();
+        ]);
         assert_eq!(taken, expected);
     }
 

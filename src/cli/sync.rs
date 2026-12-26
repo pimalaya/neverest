@@ -937,6 +937,7 @@ mod tests {
         },
         summary,
     };
+    use serde_json::json;
 
     use crate::{cli::sync::*, conflict::merger::SPAWNS};
 
@@ -1376,7 +1377,7 @@ mod tests {
         let json = serde_json::to_value(&output).unwrap();
 
         assert_eq!(json["error"], "Open imap", "{json}");
-        assert_eq!(json["sources"], serde_json::json!(["connection refused"]));
+        assert_eq!(json["sources"], json!(["connection refused"]));
         let text = output.to_string();
         assert!(
             text.contains("work failed: Open imap: connection refused"),
@@ -1440,7 +1441,7 @@ mod tests {
 
         assert_eq!(
             json["parked"][0],
-            serde_json::json!({
+            json!({
                 "row": 3,
                 "handle": "s1.1.3",
                 "kind": "set-flags",
@@ -1469,8 +1470,8 @@ mod tests {
         let report = &json["report"];
 
         assert_eq!(json["account"], "work", "{json}");
-        assert_eq!(report["collectionPatch"], serde_json::json!([]), "{json}");
-        assert_eq!(report["itemPatch"], serde_json::json!([]), "{json}");
+        assert_eq!(report["collectionPatch"], json!([]), "{json}");
+        assert_eq!(report["itemPatch"], json!([]), "{json}");
         for key in ["account", "collection", "item"] {
             assert!(report.get(key).is_none(), "{key}: {json}");
         }

@@ -59,7 +59,8 @@ pub enum CollectionHunk {
     },
     /// A collection `side`'s server no longer lists, retired from the store.
     ///
-    /// As an error, kept while a queued or parked row anchors on it.
+    /// As an error, kept while a queued or parked row anchors on it, or
+    /// while it holds what its server never had.
     Retire {
         /// The endpoint whose server deleted it.
         side: String,

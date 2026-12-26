@@ -72,50 +72,29 @@ fn rebuild_collection(
     store: &mut PimdirSourceStore,
     blobs: &PimdirBlobStage,
 ) -> Result<PimdirRekeyReport> {
-    let rekey = PimdirRekey::new(collection.to_string()).accept_absences(ctx.accept_absences);
     let mut remote =
         PimRemote::new(&mut ctx.pool, blobs.clone(), ctx.namespace.clone()).with_capped(ctx.capped);
-    let rebuilt =
-        run_verb(store, &mut remote, rekey).with_context(|| format!("Rebuild {collection}"));
+    let rebuilt = run_rekey(store, &mut remote, collection, ctx.accept_absences)
+        .with_context(|| format!("Rebuild {collection}"));
     ctx.noted.truncated.extend(remote.take_truncated());
     ctx.noted.errored.extend(remote.take_errored());
     rebuilt
 }
 
-/// The `sync` verb one side runs, under its options.
+/// The params of the sync one side runs, under options stated whole.
 ///
 /// Being hub-bound fixes the delete disposition: a refused delete is held, not
 /// reverted. Reverting says "this source still holds the member", and an add
 /// beats a delete, so a side taking no deletes would resurrect on both sides.
-#[cfg(test)]
-pub(super) fn sync_verb(
-    collection: &str,
-    push: bool,
-    rights: PimdirPushRights,
-    conflict: PimdirConflictPolicy,
-    scope: PimdirScope,
-    scope_bound: bool,
-) -> PimdirSync {
-    let opts = PimdirSyncOptions {
-        push,
-        rights,
-        conflict,
-        scope,
-        ..Default::default()
-    };
-
-    sync_verb_with(collection, opts, scope_bound)
-}
-
-/// [`sync_verb`] under options stated whole.
-pub(super) fn sync_verb_with(
+pub(super) fn sync_params_with(
     collection: &str,
     opts: PimdirSyncOptions,
     scope_bound: bool,
-) -> PimdirSync {
-    PimdirSync::new(collection.to_string(), opts)
-        .beside_other_sources(true)
-        .scope_bound(scope_bound)
+) -> PimdirSyncParams {
+    let mut params = PimdirSyncParams::new(collection, opts);
+    params.beside_others = true;
+    params.scope_bound = scope_bound;
+    params
 }
 
 /// Runs one side's `sync` against its server and returns its report, and
@@ -138,17 +117,17 @@ pub(super) fn sync_side(
         )
         .map(Bound::from_loaded)
         .map_err(|err| anyhow!("Load {collection} error: {err}"))?;
-    let verb = sync_verb_with(
+    let mut params = sync_params_with(
         collection,
         ctx.sync_options(push),
         ctx.pool.primary().scope_bound(),
-    )
-    .heads(ctx.pool.primary().heads());
+    );
+    params.heads = ctx.pool.primary().heads();
     let mut remote = PimRemote::new(&mut ctx.pool, blobs.clone(), ctx.namespace.clone())
         .with_bound(collection, bound)
         .with_bodies(!ctx.dry_run)
         .with_capped(ctx.capped);
-    let report = run_verb_paged(store, &mut remote, verb, pager);
+    let report = run_sync(store, &mut remote, params, pager);
     let renumbered = remote.rekey_asked();
     let refused = remote.take_refused();
     let rejected = remote.take_rejected();
@@ -161,11 +140,7 @@ pub(super) fn sync_side(
         Err(err) if renumbered => Err(err.context(Renumbered)),
         report => report,
     };
-    let (report, paused) =
-        match report.with_context(|| format!("Sync {} {collection}", ctx.name))? {
-            Paged::Done(report) => (report, false),
-            Paged::Paused(verb) => (verb.report().clone(), true),
-        };
+    let (report, paused) = report.with_context(|| format!("Sync {} {collection}", ctx.name))?;
 
     let wire = wire_name(&ctx.namespace, collection);
     let unnamed = unnamed_creates(&report, wire, &ctx.rejected, &ctx.refused);
@@ -211,10 +186,10 @@ pub(super) struct Settled {
 }
 
 impl Settled {
-    /// The set as the store at `dir` holds it now.
-    pub(super) fn read(store: &PimdirSourceStore, dir: &Path) -> Result<Self> {
+    /// The set as `store` holds it now.
+    pub(super) fn read(store: &PimdirSourceStore) -> Result<Self> {
         Ok(Self {
-            collections: Mutex::new(settled_set(store, dir)?),
+            collections: Mutex::new(settled_set(store)?),
             stale: AtomicBool::new(false),
         })
     }
@@ -235,10 +210,21 @@ impl Settled {
         collection: &str,
         ctx: &SourceCtx,
         store: &PimdirSourceStore,
-        dir: &Path,
         quiet: bool,
     ) -> Result<bool> {
-        if !ctx.writable() {
+        self.owes_nothing(collection, ctx.writable(), quiet, || settled_set(store))
+    }
+
+    /// [`Self::owes_no_push`] for a side that is `writable` or not, reading
+    /// the set again through `read` once a change made it stale.
+    fn owes_nothing(
+        &self,
+        collection: &str,
+        writable: bool,
+        quiet: bool,
+        read: impl FnOnce() -> Result<HashSet<String>>,
+    ) -> Result<bool> {
+        if !writable {
             return Ok(true);
         }
         if !quiet {
@@ -249,7 +235,7 @@ impl Settled {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if self.stale.swap(false, Ordering::SeqCst) {
-            *collections = settled_set(store, dir)?;
+            *collections = read()?;
         }
         Ok(collections.contains(collection))
     }
@@ -271,28 +257,27 @@ pub(super) fn quiet(report: &PimdirSyncReport) -> bool {
         && report.rejected_creates.is_empty()
 }
 
+/// Whether a reconcile round of both sides of a pair left the collection
+/// as it found it: each side's pass quiet, `resolved` conflicts none.
+pub(super) fn pair_quiet(
+    left: &PimdirSyncReport,
+    right: &PimdirSyncReport,
+    resolved: usize,
+) -> bool {
+    quiet(left) && quiet(right) && resolved == 0
+}
+
 /// The collections the store calls settled for its source (pimdir SYNC §5).
 ///
 /// Read once a run, and again only after a change ([`Settled`]): a read a
 /// collection grew with their square.
-pub(super) fn settled_set(store: &PimdirSourceStore, dir: &Path) -> Result<HashSet<String>> {
-    #[cfg(test)]
-    {
-        let mut reads = SETTLED_READS.lock().unwrap_or_else(PoisonError::into_inner);
-        *reads.entry(dir.to_path_buf()).or_default() += 1;
-    }
-    #[cfg(not(test))]
-    let _ = dir;
+pub(super) fn settled_set(store: &PimdirSourceStore) -> Result<HashSet<String>> {
     let settled = store
         .settled_collections()
         .map_err(pimdir_error)
         .context("Read the settled collections")?;
     Ok(settled.into_iter().map(|(id, _)| id.0).collect())
 }
-
-/// How many times each store directory's settled collections were read.
-#[cfg(test)]
-pub(super) static SETTLED_READS: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 
 /// One side's placements the engine left marked conflicted in `collection`.
 pub(super) fn conflicted_placements(
@@ -410,9 +395,9 @@ pub(super) fn resolve_conflicts(
             .map_err(|err| anyhow!("Load {collection} error: {err}"))?;
         let mut remote = PimRemote::new(&mut ctx.pool, blobs.clone(), ctx.namespace.clone())
             .with_bound(collection, bound);
-        let upgrade =
-            PimdirUpgrade::new(collection.to_string(), wanted, PimdirTier::Full).options(options);
-        let upgraded = run_verb(store, &mut remote, upgrade)
+        let mut params = PimdirUpgradeParams::new(collection, wanted, PimdirTier::Full);
+        params.options = options;
+        let upgraded = run_upgrade(store, &mut remote, params)
             .with_context(|| format!("Fetch the diverging bodies of {} {collection}", ctx.name))?;
         ctx.noted.note_events(collection, &upgraded.events);
     }
@@ -554,9 +539,9 @@ pub(super) fn fetch_diverging<R: PimdirRemote<Error = anyhow::Error>>(
         "fetch {} diverging body(ies) in {collection}",
         handles.len()
     );
-    let upgrade =
-        PimdirUpgrade::new(collection.to_string(), handles, PimdirTier::Full).options(options);
-    run_verb(store, remote, upgrade)
+    let mut params = PimdirUpgradeParams::new(collection, handles, PimdirTier::Full);
+    params.options = options;
+    run_upgrade(store, remote, params)
         .with_context(|| format!("Fetch the diverging bodies of {source} {collection}"))
 }
 
@@ -724,4 +709,89 @@ pub(super) fn merge_conflicts(
         .extend(overruled.filter(|body| owned(&body.collection)));
 
     Ok(merged)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use crate::sync::driver::reconcile::*;
+
+    /// A set holding `collections`, read as fresh.
+    fn settled(collections: &[&str]) -> Settled {
+        let collections = collections.iter().map(|c| c.to_string()).collect();
+        Settled {
+            collections: Mutex::new(collections),
+            stale: AtomicBool::new(false),
+        }
+    }
+
+    /// A read of the settled set that fails the test.
+    fn unread() -> Result<HashSet<String>> {
+        panic!("the set is not read again")
+    }
+
+    /// A settled writable collection is listed once a run: a quiet pull
+    /// owes it no push pass.
+    ///
+    /// A pull that moved anything owes one; a side writing nothing back never
+    /// does.
+    #[test]
+    fn a_settled_collection_is_listed_once_a_run() {
+        let pulled = PimdirSyncReport {
+            pulled: 1,
+            ..Default::default()
+        };
+        assert!(quiet(&PimdirSyncReport::default()));
+        assert!(!quiet(&pulled));
+
+        let set = settled(&["imap/INBOX"]);
+        assert!(set.owes_nothing("imap/INBOX", true, true, unread).unwrap());
+        assert!(!set.owes_nothing("imap/INBOX", true, false, unread).unwrap());
+        assert!(!set.owes_nothing("imap/Sent", true, true, unread).unwrap());
+        assert!(set.owes_nothing("imap/Sent", false, false, unread).unwrap());
+    }
+
+    /// A run reads the settled collections once, whatever the number of
+    /// collections it spines, and again only after a change.
+    ///
+    /// Read once a collection, the read cost grew with their square.
+    #[test]
+    fn a_run_reads_the_settled_collections_once() {
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(HashSet::from([String::from("imap/B")]))
+        };
+        let set = settled(&["imap/A", "imap/B", "imap/INBOX"]);
+
+        for collection in ["imap/A", "imap/B", "imap/INBOX"] {
+            assert!(set.owes_nothing(collection, true, true, read).unwrap());
+        }
+        assert_eq!(reads.get(), 0, "the set read at the start serves the run");
+
+        set.changed();
+        assert!(!set.owes_nothing("imap/A", true, true, read).unwrap());
+        assert!(set.owes_nothing("imap/B", true, true, read).unwrap());
+        assert_eq!(reads.get(), 1, "a change reads the set once more");
+    }
+
+    /// The pair twin: a collection both sides settled is listed once a
+    /// run, only when both pulls were quiet and no conflict was resolved.
+    #[test]
+    fn a_settled_pair_collection_is_listed_once_a_run() {
+        let quiet = PimdirSyncReport::default();
+        let pushed = PimdirSyncReport {
+            pushed: 1,
+            ..Default::default()
+        };
+        assert!(pair_quiet(&quiet, &quiet, 0));
+        assert!(!pair_quiet(&quiet, &pushed, 0));
+        assert!(!pair_quiet(&pushed, &quiet, 0));
+        assert!(!pair_quiet(&quiet, &quiet, 1));
+
+        let [left, right] = [settled(&["imap/INBOX"]), settled(&["imap/INBOX"])];
+        let owes_nothing = |set: &Settled| set.owes_nothing("imap/INBOX", true, true, unread);
+        assert!(owes_nothing(&left).unwrap() && owes_nothing(&right).unwrap());
+    }
 }

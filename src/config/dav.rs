@@ -2,10 +2,10 @@
 //!
 //! The `carddav` and `caldav` tables of a source (RFC 6352, RFC 4791).
 
-use pimalaya_config::{secret::Secret, toml::shell_expanded_string};
+use pimalaya_config::{net::TlsConfig, secret::Secret, shell::expanded};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{default_http_alpn, is_default_http_alpn, tls::TlsConfig};
+use crate::config::{default_http_alpn, is_default_http_alpn};
 
 source_config! {
     /// A CardDAV source (RFC 6352), each address book a collection.
@@ -96,7 +96,7 @@ pub enum DavAuthConfig {
     None,
     /// A username and a password, HTTP Basic.
     Basic {
-        #[serde(deserialize_with = "shell_expanded_string")]
+        #[serde(deserialize_with = "expanded")]
         username: String,
         password: Secret,
     },

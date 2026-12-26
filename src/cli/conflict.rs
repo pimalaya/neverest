@@ -439,7 +439,7 @@ mod tests {
     use pimalaya_cli::output::Bytes;
     use serde::Serialize;
 
-    use super::*;
+    use crate::cli::conflict::*;
     use crate::{conflict::merger::SPAWNS, sync::storage::load_side};
 
     /// The account the seeded store is grouped under.

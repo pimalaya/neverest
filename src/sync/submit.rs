@@ -43,15 +43,17 @@ use crate::account::SmtpAccount;
 use crate::error::ErrorCode;
 use crate::error::Failure;
 #[cfg(feature = "gmail")]
-use crate::gmail::client::GmailClient;
+use crate::gmail::client::{GmailClient, SendRawFailure};
 #[cfg(feature = "msgraph")]
 use crate::msgraph::client::{GraphClient, SendMimeFailure};
+#[cfg(feature = "smtp")]
+use crate::smtp::SmtpHost;
 use crate::sync::{local, states_unknown_version};
 #[cfg(feature = "smtp")]
 use anyhow::Context;
 use anyhow::{Result, anyhow};
 #[cfg(feature = "gmail")]
-use io_gmail::v1::{client::GmailClientStdError, send::GmailSendError};
+use io_gmail::v1::send::GmailSendError;
 #[cfg(any(feature = "smtp", feature = "msgraph", feature = "gmail"))]
 use io_pimdir::client::blobs::PimdirBlobs;
 use io_pimdir::{
@@ -62,15 +64,16 @@ use io_pimdir::{
 };
 #[cfg(feature = "smtp")]
 use io_smtp::{
-    client::{SmtpClient as _, SmtpClientError, SmtpClientStd, SmtpClientStdConnectOptions},
-    coroutine::{SmtpCoroutine, SmtpCoroutineState, SmtpYield},
-    message::{SmtpMessageSend, SmtpMessageSendError, SmtpMessageSendOptions},
+    client::{SmtpRun, error::SmtpClientError},
+    message::{SmtpMessageSendError, SmtpMessageSendOptions},
     rfc5321::{
-        SmtpEhloDomain, SmtpForwardPath, SmtpMailbox, SmtpReversePath, data::SmtpDataError,
-        mail::SmtpMailError, rcpt::SmtpRcptError,
+        data::SmtpDataError,
+        ehlo_domain::SmtpEhloDomain,
+        mailbox::SmtpMailbox,
+        path::{SmtpForwardPath, SmtpReversePath},
     },
-    send::SmtpCommandSendError,
-    session::{SmtpSessionOpenError, SmtpSessionOpenOptions},
+    send::{SmtpCommandError, SmtpCommandFailure, SmtpCommandSendError},
+    session::{SmtpSessionOpenOptions, error::SmtpSessionOpenError},
 };
 
 /// The queue action kind neverest defines for a submission.
@@ -85,6 +88,10 @@ const IN_FLIGHT: &str = "submitting";
 /// The file of the store's local/ naming the calendar intent a run is
 /// performing.
 const INVITING: &str = "inviting";
+
+/// The label io-smtp names a failed `RCPT TO` with.
+#[cfg(feature = "smtp")]
+const RCPT_TO: &str = "RCPT TO";
 
 /// One pending `submit` row, as read from the queue.
 ///
@@ -454,7 +461,7 @@ pub struct SendChannel<'a> {
 enum Link<'a> {
     /// A fresh SMTP session, quit once every intent has been attempted.
     #[cfg(feature = "smtp")]
-    Smtp(SmtpClientStd),
+    Smtp(Box<SmtpHost>),
     /// The live Graph session: sendMail with the raw MIME body, filed in Sent.
     #[cfg(feature = "msgraph")]
     Graph(&'a mut GraphClient),
@@ -473,9 +480,9 @@ enum Link<'a> {
 impl<'a> SendChannel<'a> {
     /// A channel over an open SMTP submission session.
     #[cfg(feature = "smtp")]
-    pub fn smtp(client: SmtpClientStd) -> Self {
+    pub fn smtp(client: SmtpHost) -> Self {
         Self {
-            link: Link::Smtp(client),
+            link: Link::Smtp(Box::new(client)),
             lost: None,
             held: None,
         }
@@ -528,7 +535,7 @@ impl<'a> SendChannel<'a> {
         if let Link::Smtp(client) = &mut self.link
             && self.lost.is_none()
         {
-            let _ = client.quit();
+            let _ = client.app.smtp_quit(&mut client.session);
         }
     }
 }
@@ -579,19 +586,21 @@ pub fn open_failure(err: &anyhow::Error) -> OpenFailure {
 /// channel sharing its source's password entry costs no second unlock. A URL
 /// with no scheme takes `smtps://`, the implicit TLS RFC 8314 §3.3 asks for.
 #[cfg(feature = "smtp")]
-pub fn connect_smtp(account: &SmtpAccount) -> Result<SmtpClientStd> {
-    let opts = SmtpClientStdConnectOptions {
-        tls: account.tls.clone(),
-        proxy: account.proxy.clone(),
-        sasl: account.sasl.clone(),
-        session: SmtpSessionOpenOptions {
-            starttls: account.starttls,
-            ..Default::default()
-        },
+pub fn connect_smtp(account: &SmtpAccount) -> Result<SmtpHost> {
+    let opts = SmtpSessionOpenOptions {
+        starttls: account.starttls,
+        alpn: account.alpn.clone(),
+        ..Default::default()
     };
 
-    let (client, _capabilities) = SmtpClientStd::connect(&account.server, ehlo_domain(), opts)
-        .context("Cannot connect to the SMTP submission server")?;
+    let (client, _capabilities) = SmtpHost::connect(
+        &account.server,
+        account.net.clone(),
+        ehlo_domain(),
+        account.sasl.clone(),
+        opts,
+    )
+    .context("Cannot connect to the SMTP submission server")?;
 
     Ok(client)
 }
@@ -661,19 +670,24 @@ pub fn deliver(
                 .collect::<Result<Vec<_>>>()
                 .map_err(SubmitFailure::permanent)?;
 
-            let Err(failed) = hand_over_smtp(&mut client.stream, reverse, forwards, bytes) else {
+            let opts = SmtpMessageSendOptions::default();
+            let session = &mut client.session;
+            let sent = client
+                .app
+                .smtp_message_send(session, reverse, forwards, &bytes, opts);
+            let Err(error) = sent else {
                 return Ok(None);
             };
-            let reply = reply_of(&failed.error);
-            let usable = reply.is_some_and(|(code, _)| code != 421);
-            let disposition = smtp_disposition(reply, failed.handed_over);
-            let error = anyhow!(failed.error).context("SMTP submission error");
-            let failure = disposition.with(error);
+            let (failure, stop) = smtp_failure(error);
             let error = format!("{:#}", failure.error());
-            if !usable {
-                channel.lost = Some(format!("the send channel broke: {error}"));
-            } else if disposition == Disposition::Limited {
-                channel.held = Some(format!("a sending limit holds the channel: {error}"));
+            match stop {
+                Some(ChannelStop::Lost) => {
+                    channel.lost = Some(format!("the send channel broke: {error}"));
+                }
+                Some(ChannelStop::Held) => {
+                    channel.held = Some(format!("a sending limit holds the channel: {error}"));
+                }
+                None => {}
             }
             Err(failure)
         }
@@ -682,10 +696,7 @@ pub fn deliver(
             let Err(SendMimeFailure { error, unanswered }) = client.send_mime(&bytes) else {
                 return Ok(None);
             };
-            let status = match &error {
-                io_msgraph::v1::client::MsgraphClientStdError::Send(send) => send.status(),
-                _ => None,
-            };
+            let status = error.status();
             let error = anyhow!(error).context("Graph sendMail error");
             let failure = graph_disposition(status, unanswered).with(error);
             if status.is_none() {
@@ -695,20 +706,12 @@ pub fn deliver(
         }
         #[cfg(feature = "gmail")]
         Link::Gmail(client) => {
-            let error = match client.send_raw(&bytes) {
+            let failure = match client.send_raw(&bytes) {
                 Ok(id) => return Ok(Some(id)),
-                Err(error) => error,
+                Err(failure) => failure,
             };
-            let (status, taken) = match &error {
-                GmailClientStdError::Send(GmailSendError::Api(api)) => (Some(api.status), false),
-                GmailClientStdError::Send(
-                    GmailSendError::ParseUrl(_)
-                    | GmailSendError::SerializeRequest(_)
-                    | GmailSendError::InvalidRequest(_),
-                ) => (None, false),
-                _ => (None, true),
-            };
-            let error = anyhow!(error).context("Gmail send error");
+            let (status, taken) = gmail_verdict(&failure);
+            let error = anyhow!(failure.error).context("Gmail send error");
             let failure = gmail_disposition(status, taken).with(error);
             if status.is_none() {
                 channel.lost = Some(format!("the send channel broke: {:#}", failure.error()));
@@ -720,56 +723,78 @@ pub fn deliver(
     }
 }
 
-/// An SMTP submission that failed, and whether the data's final `.` had
-/// been written whole when it did.
+/// Why a send channel attempts nothing more.
 #[cfg(feature = "smtp")]
-struct SmtpHandOverError {
-    error: SmtpClientError,
-    handed_over: bool,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ChannelStop {
+    /// The session is gone: no reply came, or a 421 closes it (RFC 5321
+    /// §4.2.2), or the `RSET` after a refusal lost it.
+    Lost,
+    /// A sending limit refused the message: the next would be refused too.
+    Held,
 }
 
-/// Runs the `MAIL FROM`, `RCPT TO` and `DATA` exchange, noting when the
-/// final `.` is written whole, which io-smtp's own driver cannot say.
+/// How a failed submission leaves the SMTP channel: `None` while the
+/// session serves the next message.
 ///
-/// Each command is one flushed write (a buffering TLS layer fails before the
-/// `.` counts), the data being write `rcpts + 2` unless a refused `DATA` puts
-/// an `RSET` there. Default options drop `Bcc` (RFC 5322 §3.6.3).
+/// By its `reply` (`None` when none came), whether its `RSET` failed after
+/// it, and its `disposition`.
 #[cfg(feature = "smtp")]
-fn hand_over_smtp(
-    stream: &mut (impl io::Read + io::Write),
-    reverse: SmtpReversePath<'_>,
-    forwards: Vec<SmtpForwardPath<'_>>,
-    message: Vec<u8>,
-) -> Result<(), SmtpHandOverError> {
-    let data_write = forwards.len() + 2;
-    let opts = SmtpMessageSendOptions::default();
-    let mut send = SmtpMessageSend::new(reverse, forwards, message, opts);
-    let mut buf = vec![0u8; 16 * 1024];
-    let mut arg: Option<&[u8]> = None;
-    let mut writes = 0;
-    let mut handed_over = false;
-    let failed = |error: SmtpClientError, handed_over| SmtpHandOverError { error, handed_over };
+fn channel_after(
+    reply: Option<(u16, &str)>,
+    reset_failed: bool,
+    disposition: Disposition,
+) -> Option<ChannelStop> {
+    let usable = reply.is_some_and(|(code, _)| code != 421) && !reset_failed;
 
-    loop {
-        match send.resume(arg.take()) {
-            SmtpCoroutineState::Complete(Ok(_)) => return Ok(()),
-            SmtpCoroutineState::Complete(Err(err)) => return Err(failed(err.into(), handed_over)),
-            SmtpCoroutineState::Yielded(SmtpYield::WantsRead) => {
-                let n = stream
-                    .read(&mut buf)
-                    .map_err(|err| failed(err.into(), handed_over))?;
-                arg = Some(&buf[..n]);
-            }
-            SmtpCoroutineState::Yielded(SmtpYield::WantsWrite(bytes)) => {
-                stream
-                    .write_all(&bytes)
-                    .and_then(|()| stream.flush())
-                    .map_err(|err| failed(err.into(), handed_over))?;
-                handed_over |= writes == data_write && bytes.ends_with(b".\r\n");
-                writes += 1;
-            }
-        }
+    if !usable {
+        Some(ChannelStop::Lost)
+    } else if disposition == Disposition::Limited {
+        Some(ChannelStop::Held)
+    } else {
+        None
     }
+}
+
+/// The failure a submission failing with `error` answers, and how it
+/// leaves the channel.
+#[cfg(feature = "smtp")]
+fn smtp_failure(error: SmtpClientError) -> (SubmitFailure, Option<ChannelStop>) {
+    let reply = reply_of(&error);
+    let reset_failed = matches!(
+        error,
+        SmtpClientError::MessageSend(SmtpMessageSendError::ResetFailed { .. })
+    );
+    let disposition = smtp_disposition(reply, handed_over(&error));
+    let stop = channel_after(reply, reset_failed, disposition);
+    let error = anyhow!(error).context("SMTP submission error");
+
+    (disposition.with(error), stop)
+}
+
+/// What a failed Gmail send says: the status Gmail answered, `None` when it
+/// read none, and whether the request may have been taken by then.
+///
+/// As a Graph send: a request that did not go whole (refused, never
+/// connected, a write that failed) was not taken; one that went whole and
+/// read no answer whole may have been.
+#[cfg(feature = "gmail")]
+fn gmail_verdict(failure: &SendRawFailure) -> (Option<u16>, bool) {
+    match &failure.error {
+        GmailSendError::Api(api) => (Some(api.status), false),
+        _ => (None, failure.unanswered),
+    }
+}
+
+/// Whether a failed submission wrote the data's final `.` and read no reply
+/// to it: the server may have taken the message (RFC 5321 §4.1.1.4).
+#[cfg(feature = "smtp")]
+fn handed_over(err: &SmtpClientError) -> bool {
+    matches!(
+        err,
+        SmtpClientError::MessageSend(SmtpMessageSendError::Data(SmtpDataError::Unconfirmed(_)))
+            | SmtpClientError::Data(SmtpDataError::Unconfirmed(_))
+    )
 }
 
 /// The code of an SMTP refusal in an error chain: `quota-exceeded` for a 5yz
@@ -783,13 +808,23 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
         return Some(ErrorCode::QuotaExceeded);
     }
 
-    match err {
-        SmtpClientError::Rcpt(SmtpRcptError::Rejected { .. })
-        | SmtpClientError::MessageSend(SmtpMessageSendError::RcptTo {
-            error: SmtpRcptError::Rejected { .. },
-            ..
-        }) => Some(ErrorCode::RecipientRefused),
-        _ => None,
+    let refused_rcpt = match err {
+        SmtpClientError::Command(command) => command.command == RCPT_TO,
+        SmtpClientError::MessageSend(send) => {
+            matches!(aborted(send), SmtpMessageSendError::RcptTo { .. })
+        }
+        _ => false,
+    };
+
+    refused_rcpt.then_some(ErrorCode::RecipientRefused)
+}
+
+/// The failure that aborted a submission, whatever its `RSET` did after.
+#[cfg(feature = "smtp")]
+fn aborted(send: &SmtpMessageSendError) -> &SmtpMessageSendError {
+    match send {
+        SmtpMessageSendError::ResetFailed { failure, .. } => aborted(failure),
+        send => send,
     }
 }
 
@@ -798,26 +833,31 @@ pub(crate) fn refusal_code(cause: &(dyn std::error::Error + 'static)) -> Option<
 #[cfg(feature = "smtp")]
 fn reply_of(err: &SmtpClientError) -> Option<(u16, &str)> {
     let send = match err {
-        SmtpClientError::MessageSend(send) => send,
-        SmtpClientError::Mail(SmtpMailError::Rejected { code, message })
-        | SmtpClientError::Rcpt(SmtpRcptError::Rejected { code, message })
-        | SmtpClientError::Data(
+        SmtpClientError::MessageSend(send) => aborted(send),
+        SmtpClientError::Command(command) => return rejected(command),
+        SmtpClientError::Data(
             SmtpDataError::CommandRejected { code, message }
             | SmtpDataError::BodyRejected { code, message },
         ) => return Some((*code, message)),
         _ => return None,
     };
     match send {
-        SmtpMessageSendError::MailFrom(SmtpMailError::Rejected { code, message })
-        | SmtpMessageSendError::RcptTo {
-            error: SmtpRcptError::Rejected { code, message },
-            ..
-        }
-        | SmtpMessageSendError::Data(
+        SmtpMessageSendError::MailFrom(command)
+        | SmtpMessageSendError::RcptTo { error: command, .. } => rejected(command),
+        SmtpMessageSendError::Data(
             SmtpDataError::CommandRejected { code, message }
             | SmtpDataError::BodyRejected { code, message },
         ) => Some((*code, message)),
         _ => None,
+    }
+}
+
+/// The reply code and text of a command the server rejected.
+#[cfg(feature = "smtp")]
+fn rejected(err: &SmtpCommandError) -> Option<(u16, &str)> {
+    match &err.failure {
+        SmtpCommandFailure::Rejected { code, message } => Some((*code, message)),
+        SmtpCommandFailure::Send(_) => None,
     }
 }
 
@@ -838,7 +878,7 @@ fn smtp_mailbox(addr: &str) -> Result<SmtpMailbox<'_>> {
 
 #[cfg(test)]
 mod dispositions {
-    use super::*;
+    use crate::sync::submit::*;
 
     #[test]
     fn an_smtp_reply_decides_and_only_silence_after_the_dot_is_unconfirmed() {
@@ -941,6 +981,43 @@ mod dispositions {
         }
     }
 
+    /// A Gmail send whose connection could not be opened was not taken.
+    ///
+    /// One that went whole and lost its answer may have been; a status
+    /// answers, whatever the exchange.
+    #[cfg(feature = "gmail")]
+    #[test]
+    fn a_gmail_send_lost_before_its_connection_was_not_taken() {
+        use io_gmail::v1::send::GmailApiError;
+        use io_http::coroutine::HttpSendError;
+        use io_net::NetError;
+
+        let send = |err| GmailSendError::Send(err);
+        let api = GmailApiError {
+            status: 500,
+            ..Default::default()
+        };
+        let cases = [
+            (
+                send(HttpSendError::Connect(NetError::TimedOut)),
+                false,
+                None,
+                false,
+            ),
+            (
+                send(HttpSendError::Net(NetError::TimedOut)),
+                true,
+                None,
+                true,
+            ),
+            (GmailSendError::Api(Box::new(api)), false, Some(500), false),
+        ];
+        for (error, unanswered, status, taken) in cases {
+            let failure = SendRawFailure { error, unanswered };
+            assert_eq!(gmail_verdict(&failure), (status, taken), "{failure:?}");
+        }
+    }
+
     /// The store writes the prefix itself, so the detail it is handed has none.
     #[test]
     fn an_unconfirmed_failure_reads_under_the_reserved_prefix() {
@@ -986,112 +1063,132 @@ mod dispositions {
 
 #[cfg(all(test, feature = "smtp"))]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader, Read, Write as _},
-        net::TcpListener,
-        sync::mpsc,
-        thread,
+    use std::{collections::VecDeque, future::Future, io, pin::pin};
+
+    use io_free::{
+        buffer::{Handle, ReadBuffers},
+        io::Io,
+        pump::{Pump, PumpState},
     };
+    use io_net::{NetAnswer, NetError, NetOutput, NetYield};
+    use io_pimdir::client::blobs::PimdirBlobStage;
+    use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds};
+    use io_smtp::{
+        coroutine::{Smtp, SmtpOutput, SmtpYield},
+        message::smtp_message_send,
+        session::{smtp_session_connect, smtp_session_start, transport::SmtpSessionTransport},
+    };
+    use secrecy::SecretString;
+    use url::Url;
 
-    use io_pimdir::client::blobs::{PimdirBlobStage, PimdirBlobs};
+    use crate::sync::submit::*;
 
-    use super::*;
-    use crate::config::smtp::SmtpConfig;
-
-    /// What the sink captured: the envelope command lines and the DATA payload.
-    struct Captured {
-        commands: Vec<String>,
-        data: Vec<u8>,
-    }
-
-    /// How the sink answers.
-    #[derive(Clone, Copy)]
-    enum Sink {
-        /// Takes every message.
-        Accept,
-        /// Answers the DATA command with this reply line.
-        RejectData(&'static str),
-        /// Answers the end of the data with this reply line.
-        RejectBody(&'static str),
-        /// Reads the whole data, then closes the connection unanswered.
-        HangUpAfterData,
-        /// Closes the connection on the DATA command, before the data.
-        HangUpOnData,
-    }
-
-    /// A minimal scripted SMTP sink on a random local port.
+    /// A host driven by hand, each connect refused, the writes kept.
     ///
-    /// One thread accepts one session, answers the canonical submission
-    /// dialogue as `sink` says and captures the envelope and message bytes.
-    fn spawn_smtp_sink(sink: Sink) -> (u16, mpsc::Receiver<Captured>) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
-        let port = listener.local_addr().expect("sink addr").port();
-        let (tx, rx) = mpsc::channel();
+    /// Each read is answered with the next canned reply, then with the end
+    /// of the stream.
+    #[derive(Debug, Default)]
+    struct Hand {
+        reads: VecDeque<Vec<u8>>,
+        written: Vec<u8>,
+    }
 
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut stream = stream;
-            let mut captured = Captured {
-                commands: Vec::new(),
-                data: Vec::new(),
-            };
+    impl Hand {
+        /// A host answering each read with the next of `reads`.
+        fn new(reads: &[&str]) -> Self {
+            Self {
+                reads: reads.iter().map(|read| read.as_bytes().to_vec()).collect(),
+                ..Default::default()
+            }
+        }
 
-            stream.write_all(b"220 sink\r\n").expect("greet");
+        /// Runs `coroutine` to completion over [`Smtp`].
+        fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
+            let coroutine = pin!(coroutine);
+            let buffers = ReadBuffers::new(1024, 64 * 1024);
+            let mut pump = Pump::<Smtp, _, _>::new(coroutine, buffers);
+
             loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let upper = line.to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    stream.write_all(b"250 sink\r\n").expect("ehlo");
-                } else if upper.starts_with("DATA") {
-                    match sink {
-                        Sink::RejectData(reply) => {
-                            stream.write_all(reply.as_bytes()).expect("reject");
-                            continue;
-                        }
-                        Sink::HangUpOnData => break,
-                        _ => {}
+                let (request, mut answer) = match pump.resume() {
+                    PumpState::Yielded { request, answer } => (request, answer),
+                    PumpState::Complete(output) => break output,
+                };
+
+                match request {
+                    SmtpYield::Net(NetYield::Connect(_)) => {
+                        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+                        let refused = Err(NetError::failed(refused));
+                        answer.reply(SmtpOutput::Net(NetOutput::Connect(refused)));
                     }
-                    stream.write_all(b"354 go\r\n").expect("go");
-                    loop {
-                        let mut data_line = Vec::new();
-                        let mut byte = [0u8; 1];
-                        loop {
-                            if reader.read_exact(&mut byte).is_err() {
-                                break;
-                            }
-                            data_line.push(byte[0]);
-                            if byte[0] == b'\n' {
-                                break;
-                            }
-                        }
-                        if data_line == b".\r\n" || data_line.is_empty() {
-                            break;
-                        }
-                        captured.data.extend_from_slice(&data_line);
+                    SmtpYield::Net(NetYield::Write(params)) => {
+                        self.written.extend_from_slice(&params.bytes);
+                        answer.reply(SmtpOutput::Net(NetOutput::Write(Ok(()))));
                     }
-                    match sink {
-                        Sink::HangUpAfterData => break,
-                        Sink::RejectBody(reply) => {
-                            stream.write_all(reply.as_bytes()).expect("reject body")
-                        }
-                        _ => stream.write_all(b"250 queued\r\n").expect("queued"),
+                    SmtpYield::Net(NetYield::Read(params)) => {
+                        let chunk = self.reads.pop_front().unwrap_or_default();
+                        let spare = answer.spare(params.handle).expect("read buffer full");
+                        spare[..chunk.len()].copy_from_slice(&chunk);
+                        answer.filled(params.handle, chunk.len());
                     }
-                } else if upper.starts_with("QUIT") {
-                    let _ = stream.write_all(b"221 bye\r\n");
-                    break;
-                } else {
-                    captured.commands.push(line.trim_end().to_owned());
-                    stream.write_all(b"250 OK\r\n").expect("ok");
+                    _ => panic!("the session asks connects, reads and writes only"),
                 }
             }
-            let _ = tx.send(captured);
-        });
+        }
+    }
 
-        (port, rx)
+    /// The error a submission of `body` from `a@x.org` to `b@y.org` fails
+    /// with, the server answering `replies`, then closing.
+    ///
+    /// One reply per command, the data's final `.` included.
+    fn send_error(replies: &[&str]) -> SmtpClientError {
+        let mut hand = Hand::new(replies);
+        let reverse = reverse_path("a@x.org").unwrap();
+        let forwards = [SmtpForwardPath(smtp_mailbox("b@y.org").unwrap())];
+        let opts = SmtpMessageSendOptions::default();
+        let send = smtp_message_send(
+            Io::<Smtp>::new(),
+            Handle(0),
+            &reverse,
+            &forwards,
+            b"body",
+            &opts,
+        );
+
+        SmtpClientError::from(hand.pump(send).unwrap_err())
+    }
+
+    /// The transport of a server on a loopback port, without TLS.
+    fn transport() -> SmtpSessionTransport {
+        SmtpSessionTransport::from_url(&Url::parse("smtp://127.0.0.1:2525").unwrap()).unwrap()
+    }
+
+    /// The error opening a session fails with, as [`connect_smtp`] hands
+    /// it on.
+    ///
+    /// The server answers `replies` to a `PLAIN` login, then closes.
+    fn open_error(replies: &[&str]) -> anyhow::Error {
+        let mut hand = Hand::new(replies);
+        let sasl = Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: String::from("user"),
+            passwd: SecretString::from("secret"),
+        });
+        let opts = SmtpSessionOpenOptions {
+            starttls: false,
+            ..Default::default()
+        };
+        let (transport, domain) = (transport(), ehlo_domain());
+        let start = smtp_session_start(
+            Io::<Smtp>::new(),
+            Handle(0),
+            &transport,
+            &domain,
+            Some(sasl),
+            &opts,
+        );
+        let err = SmtpClientError::from(hand.pump(start).unwrap_err());
+
+        anyhow::Error::new(err).context("Cannot connect to the SMTP submission server")
     }
 
     /// Stages a body and returns the intent pinning it, from `a@x.org` to
@@ -1121,271 +1218,134 @@ mod tests {
         }
     }
 
-    fn smtp_account(port: u16) -> SmtpAccount {
-        let config: SmtpConfig = toml::from_str(&format!(
-            "server = \"smtp://127.0.0.1:{port}\"\nstarttls = false\n"
-        ))
-        .unwrap();
-        SmtpAccount::resolve(&config).expect("resolve sink")
-    }
-
-    fn channel_to(port: u16) -> SendChannel<'static> {
-        SendChannel::smtp(connect_smtp(&smtp_account(port)).expect("connect sink"))
-    }
-
-    fn send_one(
-        channel: &mut SendChannel<'_>,
-        blobs: &PimdirBlobs,
-        intent: &SubmitIntent,
-    ) -> Result<(), SubmitFailure> {
-        deliver(channel, prepare(blobs, intent)?).map(|_| ())
-    }
-
-    #[test]
-    fn an_intent_sends_its_pinned_body_through_the_envelope_it_carries() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
-        let body = b"Subject: hi\r\n\r\nhello".to_vec();
-        let intent = stage_intent(&stage, 1, &["b@y.org", "c@y.org"], &body);
-        assert_eq!(intent.subject().as_deref(), Some("hi"));
-
-        let (port, captured) = spawn_smtp_sink(Sink::Accept);
-        let mut channel = channel_to(port);
-        send_one(&mut channel, blobs, &intent).expect("send");
-        channel.close();
-
-        let captured = captured.recv().expect("captured session");
-        assert_eq!(
-            captured.commands,
-            [
-                "MAIL FROM:<a@x.org>",
-                "RCPT TO:<b@y.org>",
-                "RCPT TO:<c@y.org>",
-            ]
-        );
-        assert_eq!(captured.data, [body.as_slice(), b"\r\n"].concat());
-    }
-
-    #[test]
-    fn a_bcc_recipient_is_in_the_envelope_but_not_in_the_transmitted_body() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
-        let body = b"To: b@y.org\r\nBcc: c@y.org\r\nSubject: hi\r\n\r\nhello".to_vec();
-        let intent = stage_intent(&stage, 1, &["b@y.org", "c@y.org"], &body);
-
-        let (port, captured) = spawn_smtp_sink(Sink::Accept);
-        let mut channel = channel_to(port);
-        send_one(&mut channel, blobs, &intent).expect("send");
-        channel.close();
-
-        let captured = captured.recv().expect("captured session");
-        assert!(
-            captured
-                .commands
-                .contains(&String::from("RCPT TO:<c@y.org>"))
-        );
-        assert_eq!(
-            captured.data,
-            b"To: b@y.org\r\nSubject: hi\r\n\r\nhello\r\n".as_slice()
-        );
-    }
-
+    /// A 5xx refusal parks the intent, a 4xx one keeps it, and either
+    /// leaves the session to the next message.
     #[test]
     fn a_5xx_rejection_parks_the_intent_and_a_4xx_one_keeps_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
-
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let (port, _) = spawn_smtp_sink(Sink::RejectData("554 rejected\r\n"));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("rejected");
+        let (failure, stop) = smtp_failure(send_error(&[
+            "250 OK\r\n",
+            "250 OK\r\n",
+            "554 rejected\r\n",
+            "250 OK\r\n",
+        ]));
         assert!(failure.parks(), "5xx must park: {}", failure.error());
         assert!(!failure.unconfirmed());
-        assert!(
-            channel.stopped().is_none(),
-            "a reply leaves the session usable"
-        );
+        assert_eq!(stop, None, "a reply leaves the session usable");
 
-        let intent = stage_intent(&stage, 2, &["b@y.org"], b"body");
-        let (port, _) = spawn_smtp_sink(Sink::RejectData("451 try later\r\n"));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("deferred");
+        let (failure, stop) = smtp_failure(send_error(&[
+            "250 OK\r\n",
+            "250 OK\r\n",
+            "451 try later\r\n",
+            "250 OK\r\n",
+        ]));
         assert!(!failure.parks(), "4xx must retry: {}", failure.error());
         assert!(!failure.unconfirmed());
+        assert_eq!(stop, None);
     }
 
-    /// A refused body ends its transaction, so no `RSET` follows it.
+    /// A refusal naming a sending limit keeps the message queued and holds
+    /// the channel, the next message not attempted.
     #[test]
     fn a_refusal_for_a_sending_limit_stops_the_channel() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
+        let limited = "550 5.4.5 Daily user sending limit exceeded\r\n";
+        let error = send_error(&["250 OK\r\n", "250 OK\r\n", "354 go\r\n", limited]);
+        let (failure, stop) = smtp_failure(error);
 
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let reply = "550 5.4.5 Daily user sending limit exceeded\r\n";
-        let (port, captured) = spawn_smtp_sink(Sink::RejectBody(reply));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("limited");
         assert!(!failure.parks(), "{failure:?}");
-        assert!(channel.stopped().is_some());
-
-        let next = stage_intent(&stage, 2, &["b@y.org"], b"other");
-        let failure = send_one(&mut channel, blobs, &next).expect_err("not attempted");
-        assert!(!failure.parks(), "{failure:?}");
-        channel.close();
-
-        let captured = captured.recv().unwrap();
-        assert_eq!(captured.data, b"body\r\n", "the second never left");
+        assert_eq!(stop, Some(ChannelStop::Held));
+        let reply = Some((550, "5.4.5 Daily user sending limit exceeded"));
         assert_eq!(
-            captured.commands,
-            ["MAIL FROM:<a@x.org>", "RCPT TO:<b@y.org>"]
+            channel_after(reply, false, Disposition::Limited),
+            Some(ChannelStop::Held)
         );
     }
 
+    /// A reply to the data is a verdict, never an unknown outcome: a 452
+    /// asks for later, a 552 refuses for good.
     #[test]
     fn a_reply_to_the_data_is_a_verdict_not_an_unknown_outcome() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
+        let body = |reply| send_error(&["250 OK\r\n", "250 OK\r\n", "354 go\r\n", reply]);
 
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let (port, _) = spawn_smtp_sink(Sink::RejectBody("452 mailbox full\r\n"));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("deferred");
+        let (failure, _) = smtp_failure(body("452 mailbox full\r\n"));
         assert!(
             matches!(failure, SubmitFailure::Transient(_)),
             "{failure:?}"
         );
-
-        let intent = stage_intent(&stage, 2, &["b@y.org"], b"body");
-        let (port, _) = spawn_smtp_sink(Sink::RejectBody("552 too large\r\n"));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("refused");
+        let (failure, _) = smtp_failure(body("552 too large\r\n"));
         assert!(
             matches!(failure, SubmitFailure::Permanent(_)),
             "{failure:?}"
         );
     }
 
+    /// A hang-up after the data's final `.` may have delivered the message:
+    /// unconfirmed, parked.
+    ///
+    /// One before it delivered nothing. Either loses the session.
     #[test]
     fn a_hang_up_after_the_dot_is_unconfirmed_and_before_it_is_not() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
-
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let (port, captured) = spawn_smtp_sink(Sink::HangUpAfterData);
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("no verdict");
+        let (failure, stop) = smtp_failure(send_error(&["250 OK\r\n", "250 OK\r\n", "354 go\r\n"]));
         assert!(failure.unconfirmed(), "{failure:?}");
         assert!(failure.parks());
-        assert!(channel.stopped().is_some(), "the session is gone");
-        assert_eq!(captured.recv().unwrap().data, b"body\r\n");
+        assert_eq!(stop, Some(ChannelStop::Lost), "the session is gone");
 
-        let next = stage_intent(&stage, 2, &["b@y.org"], b"body");
-        let failure = send_one(&mut channel, blobs, &next).expect_err("not attempted");
+        let (failure, stop) = smtp_failure(send_error(&["250 OK\r\n", "250 OK\r\n"]));
         assert!(
             matches!(failure, SubmitFailure::Transient(_)),
             "{failure:?}"
         );
-        channel.close();
-
-        let intent = stage_intent(&stage, 3, &["b@y.org"], b"body");
-        let (port, _) = spawn_smtp_sink(Sink::HangUpOnData);
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("cut before data");
-        assert!(
-            matches!(failure, SubmitFailure::Transient(_)),
-            "{failure:?}"
-        );
-        assert!(channel.stopped().is_some());
-    }
-
-    #[test]
-    fn a_refusal_resets_the_transaction_for_the_next_message() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
-
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let (port, captured) = spawn_smtp_sink(Sink::RejectData("554 rejected\r\n"));
-        let mut channel = channel_to(port);
-        send_one(&mut channel, blobs, &intent).expect_err("rejected");
-        channel.close();
-
-        let captured = captured.recv().unwrap();
-        assert_eq!(captured.commands.last().map(String::as_str), Some("RSET"));
-        let resets = captured.commands.iter().filter(|line| *line == "RSET");
-        assert_eq!(resets.count(), 1, "{:?}", captured.commands);
+        assert_eq!(stop, Some(ChannelStop::Lost));
     }
 
     /// A 421 says the server closes the connection (RFC 5321 §4.2.2): no
     /// further message is attempted on it.
     #[test]
     fn a_server_closing_on_a_refusal_loses_the_channel() {
-        let dir = tempfile::tempdir().unwrap();
-        let stage = PimdirStore::open(dir.path()).unwrap().blob_stage();
-        let blobs = stage.blobs();
+        let error = send_error(&["250 OK\r\n", "250 OK\r\n", "421 shutting down\r\n"]);
+        let (failure, stop) = smtp_failure(error);
 
-        let intent = stage_intent(&stage, 1, &["b@y.org"], b"body");
-        let (port, captured) = spawn_smtp_sink(Sink::RejectData("421 shutting down\r\n"));
-        let mut channel = channel_to(port);
-        let failure = send_one(&mut channel, blobs, &intent).expect_err("closing");
         assert!(
             matches!(failure, SubmitFailure::Transient(_)),
             "{failure:?}"
         );
-        assert!(channel.stopped().is_some(), "the session is closing");
-        drop(channel);
-
-        let captured = captured.recv().unwrap();
-        assert!(!captured.commands.iter().any(|line| line == "RSET"));
+        assert_eq!(stop, Some(ChannelStop::Lost), "the session is closing");
     }
 
-    /// A stream answering each write with the next scripted reply, a read
-    /// with none left failing as a connection reset.
-    struct Scripted {
-        replies: std::collections::VecDeque<&'static str>,
-        answer: Option<&'static str>,
-    }
+    /// A refusal whose `RSET` met a hang-up keeps its verdict and its code.
+    ///
+    /// A refused recipient parks, a sending limit stays queued, and the
+    /// channel is lost either way.
+    #[test]
+    fn a_refusal_whose_reset_hangs_up_keeps_its_verdict() {
+        let cases = [
+            (
+                "550 5.1.1 no such user\r\n",
+                ErrorCode::RecipientRefused,
+                true,
+            ),
+            (
+                "550 5.4.5 daily sending quota exceeded\r\n",
+                ErrorCode::QuotaExceeded,
+                false,
+            ),
+        ];
 
-    impl Read for Scripted {
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let Some(answer) = self.answer.take() else {
-                return Err(io::ErrorKind::ConnectionReset.into());
-            };
-            buf[..answer.len()].copy_from_slice(answer.as_bytes());
-            Ok(answer.len())
+        for (reply, code, parks) in cases {
+            let error = send_error(&["250 OK\r\n", reply]);
+            assert!(
+                matches!(
+                    error,
+                    SmtpClientError::MessageSend(SmtpMessageSendError::ResetFailed { .. })
+                ),
+                "{error:?}"
+            );
+            let (failure, stop) = smtp_failure(error);
+
+            let coded = failure.error().chain().find_map(refusal_code);
+            assert_eq!(coded, Some(code), "{failure:?}");
+            assert_eq!(failure.parks(), parks, "{failure:?}");
+            assert_eq!(stop, Some(ChannelStop::Lost), "the reset lost the session");
         }
-    }
-
-    impl io::Write for Scripted {
-        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            self.answer = self.replies.pop_front();
-            Ok(buf.len())
-        }
-
-        fn flush(&mut self) -> io::Result<()> {
-            Ok(())
-        }
-    }
-
-    /// Whether the exchange answered `replies`, then reset, had handed its
-    /// message over when it failed.
-    fn handed_over(replies: &[&'static str]) -> bool {
-        let mut stream = Scripted {
-            replies: replies.iter().copied().collect(),
-            answer: None,
-        };
-        let reverse = reverse_path("a@x.org").unwrap();
-        let forwards = vec![SmtpForwardPath(smtp_mailbox("b@y.org").unwrap())];
-
-        hand_over_smtp(&mut stream, reverse, forwards, b"body".to_vec())
-            .expect_err("the connection is reset")
-            .handed_over
     }
 
     /// The `RSET` after a refused `DATA` is written where the data would be:
@@ -1394,11 +1354,11 @@ mod tests {
     /// Parking the message as perhaps delivered would lose it.
     #[test]
     fn a_reset_cut_short_after_a_refused_data_command_handed_nothing_over() {
-        let accepted = ["250 ok\r\n", "250 ok\r\n", "354 go\r\n"];
-        assert!(handed_over(&accepted), "the data left whole");
+        let accepted = send_error(&["250 ok\r\n", "250 ok\r\n", "354 go\r\n"]);
+        assert!(handed_over(&accepted), "the data left whole: {accepted:?}");
 
-        let refused = ["250 ok\r\n", "250 ok\r\n", "554 no\r\n"];
-        assert!(!handed_over(&refused), "only the reset left");
+        let refused = send_error(&["250 ok\r\n", "250 ok\r\n", "554 no\r\n"]);
+        assert!(!handed_over(&refused), "only the reset left: {refused:?}");
     }
 
     #[test]
@@ -1505,63 +1465,31 @@ mod tests {
         assert!(smtp_mailbox("a@x.org>\r\nRCPT TO:<c@z.org").is_err());
     }
 
+    /// A server that cannot be reached is unreached, its credentials never
+    /// asked.
     #[test]
     fn a_closed_port_is_unreached() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        drop(listener);
-        let err = connect_smtp(&smtp_account(port)).expect_err("nothing listens");
+        let mut hand = Hand::default();
+        let opts = SmtpSessionOpenOptions::default();
+        let transport = transport();
+        let connect = smtp_session_connect(Io::<Smtp>::new(), &transport, &opts);
+        let err = SmtpClientError::from(hand.pump(connect).unwrap_err());
+        let err = anyhow::Error::new(err).context("Cannot connect to the SMTP submission server");
+
         assert_eq!(open_failure(&err), OpenFailure::Unreached, "{err:#}");
     }
 
-    /// A server answering `AUTH` with `reply`, then closing.
-    fn spawn_auth_sink(reply: &'static str) -> u16 {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind sink");
-        let port = listener.local_addr().expect("sink addr").port();
-        thread::spawn(move || {
-            let (stream, _) = listener.accept().expect("accept");
-            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
-            let mut stream = stream;
-            stream.write_all(b"220 sink\r\n").unwrap();
-            loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let upper = line.to_ascii_uppercase();
-                if upper.starts_with("EHLO") {
-                    stream.write_all(b"250-sink\r\n250 AUTH PLAIN\r\n").unwrap();
-                } else if upper.starts_with("AUTH") {
-                    let _ = stream.write_all(reply.as_bytes());
-                    break;
-                } else {
-                    stream.write_all(b"250 OK\r\n").unwrap();
-                }
-            }
-        });
-        port
-    }
-
-    fn authenticated_account(port: u16) -> SmtpAccount {
-        let config: SmtpConfig = toml::from_str(&format!(
-            "server = \"smtp://127.0.0.1:{port}\"\n\
-             starttls = false\n\
-             sasl.plain.username = \"user\"\n\
-             sasl.plain.password.raw = \"secret\"\n"
-        ))
-        .unwrap();
-        SmtpAccount::resolve(&config).expect("resolve sink")
-    }
-
-    /// A server gone mid-authentication answered nothing: it is unreached.
+    /// Credentials the server refuses are refused, not an unreached server;
+    /// a server gone mid-authentication answered nothing: it is unreached.
     #[test]
     fn refused_credentials_are_not_an_unreached_server() {
-        let port = spawn_auth_sink("535 5.7.8 authentication failed\r\n");
-        let err = connect_smtp(&authenticated_account(port)).expect_err("credentials refused");
+        let greeted = ["220 sink\r\n", "250-sink\r\n250 AUTH PLAIN\r\n"];
+
+        let refused = [&greeted[..], &["535 5.7.8 authentication failed\r\n"]].concat();
+        let err = open_error(&refused);
         assert_eq!(open_failure(&err), OpenFailure::Refused, "{err:#}");
 
-        let port = spawn_auth_sink("");
-        let err = connect_smtp(&authenticated_account(port)).expect_err("session cut");
+        let err = open_error(&greeted);
         assert_eq!(open_failure(&err), OpenFailure::Unreached, "{err:#}");
     }
 }

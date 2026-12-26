@@ -1,154 +1,123 @@
 //! # IMAP client
 //!
-//! Wrapper around [`io_imap::client::ImapClientStd`], opened once by the sync
-//! engine and reached from the sibling `backend` adapter through the
+//! Wrapper around neverest's [`ImapHost`], opened once per connection by the
+//! sync engine and reached from the sibling `backend` adapter through the
 //! [`Deref`]/[`DerefMut`] passthrough. Construction takes the already-resolved
 //! connect arguments, so this module stays config-agnostic.
 
 use std::{
-    num::NonZeroU32,
+    collections::BTreeMap,
     ops::{Deref, DerefMut},
+    sync::{Arc, Mutex},
 };
 
 use anyhow::{Result, anyhow};
 use io_imap::{
-    client::{ImapClient as _, ImapClientStd as Inner, ImapClientStdConnectOptions},
-    rfc3501::select::ImapMailboxSelectData,
-    send::ImapOutput,
-    session::ImapSessionOpenOptions,
+    client::error::ImapClientError,
+    pim::ImapPimConfig,
+    session::{ImapSessionOpenError, ImapSessionOpenOptions, ImapSessionTransport},
     types::{
         IntoStatic,
-        core::{Atom, IString, NString, Vec1},
-        extensions::enable::CapabilityEnable,
-        mailbox::Mailbox,
+        core::{IString, NString},
         response::Capability,
     },
 };
-#[cfg(test)]
+use io_pim::sasl::PimSasl;
 use io_sasl::mechanism::Sasl;
-use log::{debug, warn};
-#[cfg(test)]
-use pimalaya_stream::{proxy::Proxy, tls::Tls};
-#[cfg(test)]
-use url::Url;
+use log::warn;
+use pimalaya_config::secret::Secret;
+use secrecy::SecretString;
 
-use crate::{account::ImapAccount, config::imap::ImapIdConfig};
+use crate::{
+    account::ImapAccount,
+    config::imap::ImapIdConfig,
+    imap::{
+        host::ImapHost,
+        write::{MovePlan, move_plan},
+    },
+};
 
-/// Live IMAP client wrapping the io-imap session.
+/// Live IMAP client over io-imap's binding on neverest's own host.
 ///
-/// It keeps the server capabilities so the sync can pick QRESYNC/CONDSTORE
-/// enumeration, and ENABLEs QRESYNC on connect: RFC 7162 requires ENABLE
-/// before the QRESYNC SELECT parameter.
+/// It keeps what the server stated when the connection opened, so the sync
+/// picks its listings and its writes even once the connection is lost.
 pub struct ImapClient {
-    inner: Inner,
+    inner: ImapHost,
     capabilities: Vec<Capability<'static>>,
-    /// The mailbox currently SELECTed on this connection.
-    ///
-    /// A run of fetches on one mailbox then re-SELECTs once rather than per
-    /// command. Every select path records it here, so a cached skip is always
-    /// correct.
-    selected: Option<String>,
-    /// The UIDs a round still has to list, kept from the search its first
-    /// page made so a later page of this run searches nothing.
-    pub(crate) round: Option<RoundUids>,
-    /// Whether the server refused to search the messages with no `Date`
-    /// (iCloud answers `NO [UNAVAILABLE]`), so the connection asks no more.
-    pub(crate) undated_refused: bool,
     /// Whether the server enabled QRESYNC, its `ENABLED` naming it: what an
     /// incremental `SELECT` and the delta heads stand on.
     qresync: bool,
-    /// What the connection opened from, kept to open it again.
-    opening: ImapAccount,
-}
-
-/// The UIDs left to list in a round of one mailbox, newest first.
-#[derive(Debug)]
-pub(crate) struct RoundUids {
-    /// The mailbox the round lists.
-    pub mailbox: String,
-    /// The `UIDVALIDITY` the UIDs belong to.
-    pub uid_validity: u32,
-    /// The scope the search narrowed to, as `(since, until)`.
-    pub scope: (Option<String>, Option<String>),
-    /// The UIDs left, highest first.
-    pub left: Vec<u32>,
+    /// The `UIDVALIDITY` each mailbox was listed under, one map for the
+    /// connections of a pool.
+    pub(super) listed: Arc<Mutex<BTreeMap<String, u32>>>,
+    /// The `UIDVALIDITY` the mailbox selected stated, `None` when it stated
+    /// none or a listing selected it.
+    pub(super) validity: Option<u32>,
 }
 
 impl ImapClient {
-    /// Opens a direct IMAP connection to `server`, with no `ID` and the
-    /// advertised `SASL-IR`: what a test server needs.
-    #[cfg(test)]
-    pub fn connect(server: &Url, tls: &Tls, starttls: bool, sasl: Option<Sasl>) -> Result<Self> {
-        Self::open(&ImapAccount {
-            server: server.clone(),
-            tls: tls.clone(),
-            starttls,
-            sasl,
-            proxy: Proxy::None,
-            sasl_ir: None,
-            auto_id: None,
-        })
-    }
-
-    /// Opens the IMAP connection: proxy, TCP/TLS, greeting, SASL, `ID`.
+    /// Opens the IMAP connection: proxy, TCP/TLS, greeting, SASL, `ID`,
+    /// `ENABLE`.
     ///
     /// QRESYNC counts only once `ENABLED` names it: iCloud advertises it,
     /// answers a bare OK, then reports no change. Debug builds drop it under
     /// `NEVEREST_IMAP_NO_QRESYNC`, for band-head tests.
     pub fn open(account: &ImapAccount) -> Result<Self> {
-        let opening = account.clone();
-        let opts = ImapClientStdConnectOptions {
-            tls: account.tls.clone(),
-            proxy: account.proxy.clone(),
-            sasl: account.sasl.clone(),
+        let dropped =
+            cfg!(debug_assertions) && std::env::var_os("NEVEREST_IMAP_NO_QRESYNC").is_some();
+        let (sasl, secret) = match &account.sasl {
+            Some(sasl) => {
+                let (sasl, secret) = split_sasl(sasl)?;
+                (Some(sasl), secret)
+            }
+            None => (None, None),
+        };
+        let config = ImapPimConfig {
+            transport: ImapSessionTransport::from_url(&account.server)
+                .map_err(ImapClientError::from)?,
             session: ImapSessionOpenOptions {
                 starttls: account.starttls,
                 auto_id: account.auto_id.clone(),
                 sasl_ir: account.sasl_ir,
+                alpn: account.alpn.clone(),
+                qresync: !dropped,
                 ..Default::default()
             },
+            sasl,
+            sort_fallback: None,
         };
-        let (inner, mut capabilities) = Inner::connect(&account.server, opts)?;
-        if cfg!(debug_assertions) && std::env::var_os("NEVEREST_IMAP_NO_QRESYNC").is_some() {
-            capabilities.retain(|capability| *capability != Capability::QResync);
-        }
+
+        let inner = ImapHost::connect(config, account.net.clone(), secret.map(Secret::Raw))?;
         let mut client = Self {
             inner,
-            capabilities,
-            selected: None,
-            round: None,
-            undated_refused: false,
+            capabilities: Vec::new(),
             qresync: false,
-            opening,
+            listed: Default::default(),
+            validity: None,
         };
-        if client.capabilities.contains(&Capability::QResync) {
-            let condstore = CapabilityEnable::CondStore;
-            let qresync = CapabilityEnable::from(
-                Atom::try_from("QRESYNC").expect("`QRESYNC` is a valid IMAP atom"),
-            );
-            let caps = Vec1::try_from(vec![condstore, qresync]).expect("two is non-empty");
-            let enabled = client.inner.enable(caps)?.unwrap_or_default();
-            client.qresync = enabled
-                .iter()
-                .any(|cap| cap.to_string().eq_ignore_ascii_case("QRESYNC"));
-            if !client.qresync {
-                debug!("the server advertises QRESYNC and did not enable it");
-            }
-        }
+        client.stated();
         Ok(client)
     }
 
     /// Reopens the connection as it first opened, nothing selected.
-    ///
-    /// The UIDs a round has left are kept, and what the server refused to
-    /// search.
     pub fn reconnect(&mut self) -> Result<()> {
-        let mut fresh = Self::open(&self.opening)?;
-        fresh.round = self.round.take();
-        fresh.undated_refused = self.undated_refused;
-        *self = fresh;
-
+        self.inner.reopen()?;
+        self.stated();
         Ok(())
+    }
+
+    /// Shares the listings of `primary`, the connection of the pool they run
+    /// on.
+    pub fn follow(&mut self, primary: &Self) {
+        self.listed = Arc::clone(&primary.listed);
+    }
+
+    /// Reads what the server stated when the connection opened.
+    fn stated(&mut self) {
+        if let Some(session) = self.inner.live() {
+            self.capabilities = session.capability.clone();
+            self.qresync = session.qresync;
+        }
     }
 
     /// Whether QRESYNC is on for the session: the server advertised it and
@@ -163,49 +132,52 @@ impl ImapClient {
         supports_uid_expunge(&self.capabilities)
     }
 
-    /// Whether the server takes `UID MOVE`: it advertises MOVE (RFC 6851) or
-    /// IMAP4rev2 (RFC 9051, where the command is built in).
-    pub fn supports_move(&self) -> bool {
-        supports_move(&self.capabilities)
+    /// How the server moves a UID set to another mailbox.
+    pub fn move_plan(&self) -> MovePlan {
+        move_plan(&self.capabilities)
     }
+}
 
-    /// A QRESYNC `SELECT (QRESYNC (uid_validity highest_mod_seq))`: the server
-    /// returns only what changed since `highest_mod_seq` plus vanished UIDs.
-    pub fn select_delta(
-        &mut self,
-        mailbox: Mailbox<'static>,
-        uid_validity: NonZeroU32,
-        highest_mod_seq: u64,
-    ) -> Result<ImapOutput<ImapMailboxSelectData>> {
-        Ok(self
-            .inner
-            .select_qresync(mailbox, uid_validity, highest_mod_seq, &self.capabilities)?)
-    }
-
-    /// Records `mailbox` as the connection's current selection, after every
-    /// successful select of it.
-    pub fn mark_selected(&mut self, mailbox: &str) {
-        self.selected = Some(mailbox.to_string());
-    }
-
-    /// Whether `mailbox` is the connection's current selection.
-    pub fn is_selected(&self, mailbox: &str) -> bool {
-        self.selected.as_deref() == Some(mailbox)
-    }
-
-    /// Lightweight liveness check: issues an IMAP `NOOP` round-trip.
-    #[allow(dead_code)]
-    pub fn ping(&mut self) -> Result<()> {
-        self.inner.noop()?;
-        Ok(())
-    }
+/// The mechanism and the password or token of `sasl`, which io-pim keeps
+/// apart.
+fn split_sasl(sasl: &Sasl) -> Result<(PimSasl, Option<SecretString>)> {
+    Ok(match sasl {
+        Sasl::Anonymous(creds) => (PimSasl::Anonymous(creds.message.clone()), None),
+        Sasl::Login(creds) => {
+            let sasl = PimSasl::Login(creds.username.clone());
+            (sasl, Some(creds.password.clone()))
+        }
+        Sasl::Plain(creds) => {
+            let sasl = PimSasl::Plain {
+                authzid: creds.authzid.clone(),
+                authcid: creds.authcid.clone(),
+            };
+            (sasl, Some(creds.passwd.clone()))
+        }
+        Sasl::Oauthbearer(creds) => {
+            let sasl = PimSasl::Oauthbearer(creds.username.clone());
+            (sasl, Some(creds.token.clone()))
+        }
+        Sasl::Xoauth2(creds) => {
+            let sasl = PimSasl::Xoauth2(creds.username.clone());
+            (sasl, Some(creds.token.clone()))
+        }
+        Sasl::ScramSha256(creds) => {
+            let sasl = PimSasl::ScramSha256(creds.username.clone());
+            (sasl, Some(creds.password.clone()))
+        }
+        sasl => {
+            let mechanism = ImapSessionOpenError::UnsupportedMechanism(sasl.mechanism());
+            return Err(ImapClientError::from(mechanism).into());
+        }
+    })
 }
 
 /// Whether `capabilities` carry `UID EXPUNGE` (UIDPLUS or IMAP4rev2).
 ///
 /// imap-types names no IMAP4rev2 variant, so the atom is matched
 /// case-insensitively (RFC 9051 §7.2.2).
-fn supports_uid_expunge(capabilities: &[Capability<'_>]) -> bool {
+pub(crate) fn supports_uid_expunge(capabilities: &[Capability<'_>]) -> bool {
     capabilities.iter().any(|capability| {
         *capability == Capability::UidPlus
             || capability.to_string().eq_ignore_ascii_case("IMAP4rev2")
@@ -216,14 +188,14 @@ fn supports_uid_expunge(capabilities: &[Capability<'_>]) -> bool {
 ///
 /// imap-types names no IMAP4rev2 variant, so the atom is matched
 /// case-insensitively (RFC 9051 §7.2.2).
-fn supports_move(capabilities: &[Capability<'_>]) -> bool {
+pub(crate) fn supports_move(capabilities: &[Capability<'_>]) -> bool {
     capabilities.iter().any(|capability| {
         *capability == Capability::Move || capability.to_string().eq_ignore_ascii_case("IMAP4rev2")
     })
 }
 
 impl Deref for ImapClient {
-    type Target = Inner;
+    type Target = ImapHost;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
@@ -283,7 +255,9 @@ fn canned_id_value(key: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use io_imap::types::core::Atom;
+
+    use crate::imap::client::*;
 
     fn caps(atoms: &[&'static str]) -> Vec<Capability<'static>> {
         atoms

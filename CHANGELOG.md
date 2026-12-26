@@ -6,6 +6,38 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Changed the minimum Rust version to 1.92.
+- Changed the IMAP, CardDAV and CalDAV backends to list and read through io-pim's bindings. A CardDAV or CalDAV item served under a name with an unescaped space or accent, and not synchronized yet, is keyed by its escaped name.
+- Changed every network backend to wait one minute at most for the connect, the TLS handshake and each write, each socket operation its own budget, where a connect waited as long as the system let it (over two minutes on Linux). A read keeps its deadline: one minute on IMAP, SMTP, CardDAV and CalDAV, 30 seconds on Gmail, Google Calendar, Google People and Microsoft Graph.
+- Changed CardDAV, CalDAV, Gmail, Google Calendar and Google People to send a read (`GET`, `PROPFIND`, `REPORT`) again once, on a new connection, when the reused connection it went out on closed before any answer. A write (`PUT`, `DELETE`, `MOVE`, `MKCOL`, `MKCALENDAR`, `PROPPATCH`, `POST`, `PATCH`) is never sent twice: it fails with the network error and is reported rejected, the next run settling it after listing, where CardDAV and CalDAV sent it again.
+- Changed the HTTP backends to check a reused connection before writing on it, so a request never goes out on a connection the server closed while it idled.
+- Changed a CardDAV or CalDAV source to be reached, TLS handshake included, on a connection of its own before the account is initialized: a refused certificate fails `sync --init` with nothing initialized, as an unreachable server did already (exit 4 either way).
+- Changed the errors of the backend libraries to read as their chain, one level per message, the causes in `sources`, an unconfirmed send's row keeping the library's message after its `unconfirmed: ` prefix (`SMTP DATA body sent, reply failed: ...`). Codes and exit statuses are unchanged.
+- Changed each IMAP and SMTP connection authenticating with `scram-sha-256` to draw its own client nonce.
+- Changed the `rustls-ring`, `rustls-aws` and `native-tls` features to enable io-net-std's alone, the io-* crates declaring no TLS feature any more.
+- Changed a CardDAV or CalDAV `auth.basic.username` holding a colon, which Basic authentication cannot carry, to fail the source's resolution instead of sending a header the server splits elsewhere.
+
+### Fixed
+
+- Fixed a Gmail send whose request never went out whole (a write failing on a reused connection) being parked unconfirmed: it stays pending and goes again at the next run, as a Microsoft Graph send does. A send that went out whole and lost its answer is still parked unconfirmed, never sent twice.
+- Fixed a collection deleted on its server being retired from the store with what that server never had: a message waiting to be moved or copied there, an edit, a conflict. The move then deleted its message from the folder it left, the last copy. Such a collection is kept, reported waiting for a person (exit 3).
+- Fixed a collection deleted on one endpoint of a pair, the other configured with `collection.delete = true`, being deleted there with the items the first never had. It is listed first, and kept (exit 4) while it holds one or when the run sees part of it only.
+- Fixed a command naming messages by UID running in an IMAP mailbox renumbered since the run listed it, which flagged, moved, deleted or downloaded other messages. It is refused, and the next run lists the mailbox again.
+- Fixed a run whose queue could not be drained pulling all the same: the next run put the queued update over what was pulled, then over the server's. Such a run pulls nothing (exit 4).
+- Fixed a queued folder deletion running before the messages moved out of the folder, their bodies not downloaded, had left it, which lost them. The deletion waits until they have (exit 4).
+- Fixed a card or an event deleted, then written again while a CardDAV or CalDAV server answered a listing in several pages, being dropped from the store.
+- Fixed a message whose body came empty in a batch being stored empty: it is read again alone.
+- Fixed a flag change or an expunge that an IMAP server stated on a line that does not decode being missed for good, the message losing its flags in the store: the next run lists it again.
+- Fixed a proxy URL's username and password being sent percent-encoded, so `al%40ice` now authenticates as `al@ice`, and `http://proxy:80` reaching port 8080 where it names port 80.
+
+### Security
+
+- Fixed a proxy named `https://`, in `proxy.url` or in a proxy environment variable, being reached as a plain HTTP proxy, its `Proxy-Authorization` sent in clear: Neverest speaks no TLS to a proxy, so such a URL is now refused. A proxy speaking plain HTTP is named `http://`.
+- Fixed a connection taking its proxy from the environment skipping a first proxy variable (`all_proxy` before `https_proxy`, lowercase before uppercase) that is not a proxy URL, going on to the next variable and finally connecting directly: the connection now fails naming the variable.
+- Fixed proxy credentials that could never authenticate being sent anyway, a SOCKS5 username without a password sending an empty password: they are now refused before connecting.
+
 ## [1.0.0] - 2026-11-26
 
 Neverest 1 is rebuilt around the pimdir store: every account syncs into one shared store, which the Pimalaya frontends read, search and queue their writes into. It syncs mail, contacts and calendars over IMAP, Gmail, Microsoft Graph, Google Calendar, Google People, CalDAV and CardDAV. The wizard is gone, unknown keys are refused, and `--json` follows the Pimalaya output contract.

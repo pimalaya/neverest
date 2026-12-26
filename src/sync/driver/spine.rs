@@ -35,7 +35,7 @@ pub(super) fn phase1_spine(
     let scanned = AtomicUsize::new(0);
     let pushing: Mutex<()> = Mutex::new(());
     let settled = match (dry_run, stores.first()) {
-        (false, Some(store)) => Settled::read(store, store_dir)?,
+        (false, Some(store)) => Settled::read(store)?,
         _ => Settled::default(),
     };
     let settled_ref = &settled;
@@ -727,7 +727,7 @@ fn collection_spine(
     }
 
     let push = pushing.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut done = settled.owes_no_push(collection, ctx, store, store_dir, pulled_quiet)?;
+    let mut done = settled.owes_no_push(collection, ctx, store, pulled_quiet)?;
     for _ in 0..=MAX_EXTRA_PASSES {
         if done {
             break;

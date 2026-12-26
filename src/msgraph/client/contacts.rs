@@ -19,20 +19,26 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use io_msgraph::v1::rest::users::{
-    contact_folders::{MsgraphContactFolder, list::MsgraphContactFoldersListParams},
-    contacts::{
-        MsgraphContact,
-        delta::{MsgraphContactDelta, MsgraphContactsDeltaResponse},
-        vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+use io_msgraph::v1::{
+    client::MsgraphRun,
+    rest::users::{
+        contact_folders::{MsgraphContactFolder, list::MsgraphContactFolderListParams},
+        contacts::{
+            MsgraphContact,
+            delta::{MsgraphContactDelta, MsgraphContactDeltaResponse},
+            vcard::MSGRAPH_CONTACT_STASH_EXPAND,
+        },
     },
 };
 use log::{debug, trace, warn};
 
-use super::{GraphClient, chain_not_found, decode_checkpoint, encode_checkpoint, is_expired_link};
 use crate::{
     client::{EnumEntry, Enumeration, WrittenItem},
     collection::Collection,
+    msgraph::client::{
+        GraphClient, chain_not_found, decode_checkpoint, deleted_or_gone, encode_checkpoint,
+        is_expired_link,
+    },
 };
 
 /// The collection id of the default Contacts folder, which the folders
@@ -58,49 +64,44 @@ impl GraphClient {
     pub(super) fn list_contact_folders(&mut self) -> Result<Vec<Collection>> {
         debug!("begin graph contact folder listing");
 
-        let mut collections = vec![Collection {
-            id: CONTACTS_FOLDER.to_owned(),
-            name: String::from("Contacts"),
-            total: None,
-            unread: None,
-            role: Some(String::from("default")),
-            takes_tasks: None,
-        }];
-
-        let mut parents: VecDeque<Option<String>> = VecDeque::from([None]);
-        while let Some(parent) = parents.pop_front() {
+        let mut walk = ContactFolderWalk::new();
+        while let Some(parent) = walk.parents.pop_front() {
             let mut skip = 0;
             loop {
-                let params = MsgraphContactFoldersListParams {
+                let params = MsgraphContactFolderListParams {
                     top: Some(FOLDER_PAGE_SIZE),
                     skip: (skip > 0).then_some(skip),
                     ..Default::default()
                 };
                 let page = match &parent {
                     None => self
-                        .op(|client| client.contact_folders_list(&params))
+                        .op(|client| {
+                            client
+                                .app
+                                .msgraph_contact_folder_list(&mut client.session, &params)
+                        })
                         .context("List contact folders error")?,
                     Some(id) => self
-                        .op(|client| client.contact_child_folders_list(id, &params))
+                        .op(|client| {
+                            client.app.msgraph_contact_child_folder_list(
+                                &mut client.session,
+                                id,
+                                &params,
+                            )
+                        })
                         .with_context(|| format!("List child folders of {id} error"))?,
                 };
 
                 skip += page.value.len() as u32;
-                for folder in &page.value {
-                    push_folder(&mut collections, folder);
-                    if !folder.id.is_empty() {
-                        parents.push_back(Some(folder.id.clone()));
-                    }
-                }
-                if page.next_link.is_none() || page.value.is_empty() {
+                if !walk.fold(&page.value, page.next_link.is_some()) {
                     break;
                 }
             }
         }
 
         debug!("end of graph contact folder listing");
-        trace!("contact folders: {}", collections.len());
-        Ok(collections)
+        trace!("contact folders: {}", walk.collections.len());
+        Ok(walk.collections)
     }
 
     /// Enumerates a contact folder through one delta round: handles and
@@ -153,7 +154,8 @@ impl GraphClient {
         let fresh_round = |client: &mut Self| {
             client
                 .op(|graph| {
-                    graph.contacts_delta_with_page_size(
+                    graph.app.msgraph_contact_delta_with_page_size(
+                        &mut graph.session,
                         folder.as_deref(),
                         Some(DELTA_SELECT),
                         Some(CONTACTS_PAGE_SIZE),
@@ -166,7 +168,11 @@ impl GraphClient {
         let mut page = match link {
             None => fresh_round(self)?,
             Some(link) => match self.op(|graph| {
-                graph.contacts_delta_from_link_with_page_size(&link, Some(CONTACTS_PAGE_SIZE))
+                graph.app.msgraph_contact_delta_from_link_with_page_size(
+                    &mut graph.session,
+                    &link,
+                    Some(CONTACTS_PAGE_SIZE),
+                )
             }) {
                 Ok(page) => page,
                 Err(err) if is_expired_link(&err) => {
@@ -183,7 +189,7 @@ impl GraphClient {
 
         let mut rows = Vec::new();
         loop {
-            let MsgraphContactsDeltaResponse {
+            let MsgraphContactDeltaResponse {
                 value,
                 next_link,
                 delta_link,
@@ -201,7 +207,11 @@ impl GraphClient {
             })?;
             page = self
                 .op(|graph| {
-                    graph.contacts_delta_from_link_with_page_size(&next, Some(CONTACTS_PAGE_SIZE))
+                    graph.app.msgraph_contact_delta_from_link_with_page_size(
+                        &mut graph.session,
+                        &next,
+                        Some(CONTACTS_PAGE_SIZE),
+                    )
                 })
                 .with_context(|| format!("Page contacts delta of {collection} error"))?;
         }
@@ -209,8 +219,14 @@ impl GraphClient {
 
     /// Reads one contact with its stash, the only read a projection trusts.
     fn contact(&mut self, id: &str) -> Result<MsgraphContact> {
-        self.op(|graph| graph.contact_get(id, Some(MSGRAPH_CONTACT_STASH_EXPAND)))
-            .with_context(|| format!("Get contact {id} error"))
+        self.op(|graph| {
+            graph.app.msgraph_contact_get(
+                &mut graph.session,
+                id,
+                Some(MSGRAPH_CONTACT_STASH_EXPAND),
+            )
+        })
+        .with_context(|| format!("Get contact {id} error"))
     }
 
     /// Streams the vCards of an id set, one read per contact.
@@ -270,12 +286,20 @@ impl GraphClient {
         let uid = contact.stashed_uid();
 
         let created = self
-            .create(|graph| graph.contact_create(folder(collection), &contact))
+            .create(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_create(&mut graph.session, folder(collection), &contact)
+            })
             .with_context(|| format!("Create contact in {collection} error"))?;
         let stored = self.contact(&created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            if let Err(err) = self.op(|graph| graph.contact_delete(&created.id)) {
+            if let Err(err) = self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_delete(&mut graph.session, &created.id)
+            }) {
                 warn!(
                     "cannot delete contact {} that lost its UID: {err}",
                     created.id
@@ -307,7 +331,11 @@ impl GraphClient {
 
         let patch = MsgraphContact::update_from_vcard(&vcard, &current.to_vcard())?;
         let updated = self
-            .op(|graph| graph.contact_update(id, &patch))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_contact_update(&mut graph.session, id, &patch)
+            })
             .with_context(|| format!("Update contact {id} error"))?;
 
         Ok(updated.change_key)
@@ -316,13 +344,8 @@ impl GraphClient {
     /// Deletes a contact, conditionally on `if_match`; one gone from the
     /// server already counts as deleted.
     pub(super) fn delete_contact(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
-        match self.delete_contact_once(id, if_match) {
-            Err(err) if chain_not_found(&err) => {
-                debug!("contact {id} gone from the server already, its delete counts as done");
-                Ok(())
-            }
-            deleted => deleted,
-        }
+        let deleted = self.delete_contact_once(id, if_match);
+        deleted_or_gone(deleted, &format!("contact {id}"))
     }
 
     fn delete_contact_once(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
@@ -331,7 +354,7 @@ impl GraphClient {
             check_revision(id, &current, if_match)?;
         }
 
-        self.op(|graph| graph.contact_delete(id))
+        self.op(|graph| graph.app.msgraph_contact_delete(&mut graph.session, id))
             .with_context(|| format!("Delete contact {id} error"))?;
         Ok(())
     }
@@ -340,6 +363,46 @@ impl GraphClient {
 /// The folder segment of a collection id, `None` for the default folder.
 fn folder(collection: &str) -> Option<&str> {
     (collection != CONTACTS_FOLDER).then_some(collection)
+}
+
+/// The breadth-first walk of contact folders: the collections listed so far,
+/// the default Contacts first, and the folders to descend (`None`: top level).
+struct ContactFolderWalk {
+    collections: Vec<Collection>,
+    parents: VecDeque<Option<String>>,
+}
+
+impl ContactFolderWalk {
+    /// The walk before any listing: the default folder, the top level to
+    /// list.
+    fn new() -> Self {
+        let default = Collection {
+            id: CONTACTS_FOLDER.to_owned(),
+            name: String::from("Contacts"),
+            total: None,
+            unread: None,
+            role: Some(String::from("default")),
+            takes_tasks: None,
+        };
+
+        Self {
+            collections: vec![default],
+            parents: VecDeque::from([None]),
+        }
+    }
+
+    /// Folds a page of `folders`, each listed then walked; answers whether
+    /// a next page follows: the page states a link and holds a folder.
+    fn fold(&mut self, folders: &[MsgraphContactFolder], next_link: bool) -> bool {
+        for folder in folders {
+            push_folder(&mut self.collections, folder);
+            if !folder.id.is_empty() {
+                self.parents.push_back(Some(folder.id.clone()));
+            }
+        }
+
+        next_link && !folders.is_empty()
+    }
 }
 
 /// Appends a listed contact folder, keyed by id, skipping a nameless one.
@@ -382,9 +445,60 @@ fn check_revision(id: &str, current: &MsgraphContact, if_match: Option<&str>) ->
 mod tests {
     use std::collections::BTreeSet;
 
-    use crate::{msgraph::client::GraphKind, scripted::Step};
+    use serde_json::json;
 
-    use super::*;
+    use crate::msgraph::client::contacts::*;
+
+    /// A page of contact folders: `ids`.
+    fn folders(ids: &[&str]) -> Vec<MsgraphContactFolder> {
+        let value: Vec<_> = ids
+            .iter()
+            .map(|id| json!({ "id": id, "displayName": id }))
+            .collect();
+        serde_json::from_value(json!(value)).unwrap()
+    }
+
+    /// A folder on a second page, and one three levels down, are the
+    /// account's too: left out of the listing, they would read as deleted.
+    #[test]
+    fn every_page_and_depth_of_contact_folders_is_listed() {
+        let mut walk = ContactFolderWalk::new();
+        let mut asked = Vec::new();
+        let mut pages = vec![
+            (folders(&["f1"]), true),
+            (folders(&["f2"]), false),
+            (folders(&["f1a"]), false),
+            (folders(&[]), false),
+            (folders(&["f1a1"]), false),
+            (folders(&[]), false),
+        ]
+        .into_iter();
+
+        while let Some(parent) = walk.parents.pop_front() {
+            asked.push(parent);
+            for (page, next) in pages.by_ref() {
+                if !walk.fold(&page, next) {
+                    break;
+                }
+            }
+        }
+
+        let listed: BTreeSet<String> = walk.collections.into_iter().map(|f| f.id).collect();
+        let all = [CONTACTS_FOLDER, "f1", "f2", "f1a", "f1a1"];
+        assert_eq!(listed, all.into_iter().map(String::from).collect());
+        let f = |id: &str| Some(String::from(id));
+        assert_eq!(asked, [None, f("f1"), f("f2"), f("f1a"), f("f1a1")]);
+    }
+
+    /// A page with a link and no folder ends the listing: the link would
+    /// answer it again.
+    #[test]
+    fn an_empty_page_ends_a_listing_whatever_its_link() {
+        let mut walk = ContactFolderWalk::new();
+        assert!(!walk.fold(&[], true));
+        assert!(walk.fold(&folders(&["f1"]), true));
+        assert!(!walk.fold(&folders(&["f2"]), false));
+    }
 
     #[test]
     fn the_default_folder_is_addressed_by_omitting_the_segment() {
@@ -402,45 +516,5 @@ mod tests {
         assert!(check_revision("c1", &current, Some("v2")).is_ok());
         assert!(check_revision("c1", &current, None).is_ok());
         assert!(check_revision("c1", &current, Some("v1")).is_err());
-    }
-
-    /// A page of contact folders: `ids`, with a next page when `more`.
-    fn folders(ids: &[&str], more: bool) -> Step {
-        let value: Vec<_> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id, "displayName": id }))
-            .collect();
-        let mut page = serde_json::json!({ "value": value });
-        if more {
-            page["@odata.nextLink"] = "https://graph.microsoft.com/v1.0/me/contactFolders?$skip=1"
-                .to_owned()
-                .into();
-        }
-        Step::ok(page)
-    }
-
-    /// A folder on a second page, and one three levels down, are the
-    /// account's too: left out of the listing, they would read as deleted.
-    #[test]
-    fn every_page_and_depth_of_contact_folders_is_listed() {
-        let script = vec![
-            folders(&["f1"], true),
-            folders(&["f2"], false),
-            folders(&["f1a"], false),
-            folders(&[], false),
-            folders(&["f1a1"], false),
-            folders(&[], false),
-        ];
-        let (mut client, _) = GraphClient::scripted_as(GraphKind::Contacts, vec![script], &[]);
-
-        let listed: BTreeSet<String> = client
-            .list_contact_folders()
-            .unwrap()
-            .into_iter()
-            .map(|folder| folder.id)
-            .collect();
-
-        let all = [CONTACTS_FOLDER, "f1", "f2", "f1a", "f1a1"];
-        assert_eq!(listed, all.into_iter().map(String::from).collect());
     }
 }

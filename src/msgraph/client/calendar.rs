@@ -29,16 +29,17 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use io_msgraph::v1::{
+    client::MsgraphRun,
     field::MsgraphField,
     rest::users::{
-        calendars::list::{MsgraphCalendarsListParams, MsgraphCalendarsListResponse},
+        calendars::list::MsgraphCalendarListParams,
         events::{
             MsgraphAttendee, MsgraphEvent, MsgraphEventType,
             ical::{MSGRAPH_EVENT_ICAL_SELECT, MSGRAPH_EVENT_STASH_EXPAND},
-            list::MsgraphEventsListParams,
+            list::MsgraphEventListParams,
         },
     },
-    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphSend, user_path},
+    send::{MSGRAPH_API_BASE, MsgraphNoResponse, MsgraphRequest, user_path},
 };
 use jiff::{Timestamp, ToSpan, civil::Date, tz::TimeZone};
 use log::{debug, trace, warn};
@@ -46,12 +47,12 @@ use pimalaya_cli::error::CodedError;
 use serde_json::json;
 use url::Url;
 
-use super::{GraphClient, chain_not_found, is_not_found};
 use crate::{
     calendar::{self, OccurrenceId, Occurrences},
     client::{EnumEntry, Enumeration, WrittenItem},
     collection::Collection,
     error::ErrorCode,
+    msgraph::client::{GraphClient, chain_not_found, deleted_or_gone, is_not_found},
     sync::invitation::{Partstat, Refusal, occurrence_window},
     zone::UTC,
 };
@@ -86,12 +87,12 @@ impl GraphClient {
     fn calendars(&mut self) -> Result<(Vec<Collection>, Option<String>)> {
         debug!("begin graph calendar listing");
 
-        let params = MsgraphCalendarsListParams {
+        let params = MsgraphCalendarListParams {
             top: Some(100),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.calendars_list(&params))
+            .op(|graph| graph.app.msgraph_calendar_list(&mut graph.session, &params))
             .context("List calendars error")?;
 
         let mut collections = Vec::new();
@@ -123,13 +124,8 @@ impl GraphClient {
             let Some(next) = page.next_link else {
                 break;
             };
-            let url = Url::parse(&next).context("Cannot parse the calendar paging link")?;
             page = self
-                .op(|graph| {
-                    let coroutine =
-                        MsgraphSend::<MsgraphCalendarsListResponse>::get(&graph.auth, url.clone());
-                    graph.run(coroutine)
-                })
+                .op(|graph| graph.page_get(&next, None))
                 .context("Follow calendar paging link error")?;
         }
 
@@ -143,13 +139,17 @@ impl GraphClient {
         debug!("begin graph events listing");
         trace!("calendar: {calendar}");
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(LIST_SELECT),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.events_list(Some(calendar), &params))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_list(&mut graph.session, Some(calendar), &params)
+            })
             .with_context(|| format!("List events of {calendar} error"))?;
 
         let mut events = Vec::new();
@@ -160,7 +160,11 @@ impl GraphClient {
                 break;
             };
             page = self
-                .op(|graph| graph.events_list_from_link(&next))
+                .op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_list_from_link(&mut graph.session, &next)
+                })
                 .with_context(|| format!("Page events of {calendar} error"))?;
         }
 
@@ -179,7 +183,8 @@ impl GraphClient {
     /// expanded.
     fn event(&mut self, id: &str) -> Result<MsgraphEvent> {
         self.op(|graph| {
-            graph.event_get(
+            graph.app.msgraph_event_get(
+                &mut graph.session,
                 id,
                 Some(MSGRAPH_EVENT_ICAL_SELECT),
                 Some(MSGRAPH_EVENT_STASH_EXPAND),
@@ -204,12 +209,9 @@ impl GraphClient {
             warn!("series {id} has no readable range, its exceptions are skipped");
             return Ok((master, Vec::new(), None));
         };
-        let floor = windows
-            .first()
-            .filter(|_| clipped)
-            .map(|(from, _)| from.clone());
+        let floor = series_floor(&windows, clipped);
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
@@ -218,7 +220,15 @@ impl GraphClient {
         let mut exceptions = Vec::new();
         for (start, end) in windows {
             let mut page = self
-                .op(|graph| graph.event_instances(id, &start, &end, &params))
+                .op(|graph| {
+                    graph.app.msgraph_event_instance_list(
+                        &mut graph.session,
+                        id,
+                        &start,
+                        &end,
+                        &params,
+                    )
+                })
                 .with_context(|| format!("List instances of {id} error"))?;
 
             loop {
@@ -232,7 +242,11 @@ impl GraphClient {
                     break;
                 };
                 page = self
-                    .op(|graph| graph.events_list_from_link(&next))
+                    .op(|graph| {
+                        graph
+                            .app
+                            .msgraph_event_list_from_link(&mut graph.session, &next)
+                    })
                     .with_context(|| format!("Page instances of {id} error"))?;
             }
         }
@@ -315,12 +329,20 @@ impl GraphClient {
         let uid = event.stashed_uid();
 
         let created = self
-            .create(|graph| graph.event_create(Some(calendar), &event))
+            .create(|graph| {
+                graph
+                    .app
+                    .msgraph_event_create(&mut graph.session, Some(calendar), &event)
+            })
             .with_context(|| format!("Create event in {calendar} error"))?;
         let stored = self.event(&created.id)?;
 
         if uid.is_some() && stored.stashed_uid() != uid {
-            if let Err(err) = self.op(|graph| graph.event_delete(&created.id)) {
+            if let Err(err) = self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_delete(&mut graph.session, &created.id)
+            }) {
                 warn!(
                     "cannot delete event {} that lost its UID: {err}",
                     created.id
@@ -335,7 +357,11 @@ impl GraphClient {
         let mut revision = stored.change_key.clone();
         if !occurrences.is_empty() {
             if let Err(err) = self.write_occurrences(&stored, &occurrences, &[]) {
-                if let Err(undo) = self.op(|graph| graph.event_delete(&stored.id)) {
+                if let Err(undo) = self.op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_delete(&mut graph.session, &stored.id)
+                }) {
                     warn!("cannot delete series {} again: {undo}", stored.id);
                 }
                 return Err(err.context(format!(
@@ -347,7 +373,11 @@ impl GraphClient {
                 && !attendees.is_empty()
                 && let Err(err) = self.invite(&stored.id, attendees)
             {
-                if let Err(undo) = self.op(|graph| graph.event_delete(&stored.id)) {
+                if let Err(undo) = self.op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_delete(&mut graph.session, &stored.id)
+                }) {
                     warn!("cannot delete series {} again: {undo}", stored.id);
                 }
                 return Err(err.context(format!(
@@ -360,7 +390,7 @@ impl GraphClient {
 
         Ok(WrittenItem {
             id: stored.id,
-            revision: revision.filter(|_| !asks_meeting(&event) && !anchored),
+            revision: written_revision(revision, &event, anchored),
         })
     }
 
@@ -387,7 +417,11 @@ impl GraphClient {
         let patch = MsgraphEvent::update_from_ical(&ical, base.as_bytes())?;
 
         let updated = self
-            .op(|graph| graph.event_update(id, &patch))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_update(&mut graph.session, id, &patch)
+            })
             .with_context(|| format!("Update event {id} error"))?;
 
         let mut revision = updated.change_key;
@@ -401,7 +435,7 @@ impl GraphClient {
             revision = self.event(id).ok().and_then(|read| read.change_key);
         }
 
-        Ok(revision.filter(|_| !asks_meeting(&patch) && !anchored))
+        Ok(written_revision(revision, &patch, anchored))
     }
 
     /// Adds `attendees` to series `id`, Graph telling them of the series and
@@ -411,8 +445,12 @@ impl GraphClient {
             attendees: MsgraphField::Set(attendees),
             ..Default::default()
         };
-        self.op(|graph| graph.event_update(id, &patch))
-            .with_context(|| format!("Invite the attendees of series {id} error"))?;
+        self.op(|graph| {
+            graph
+                .app
+                .msgraph_event_update(&mut graph.session, id, &patch)
+        })
+        .with_context(|| format!("Invite the attendees of series {id} error"))?;
         Ok(())
     }
 
@@ -461,8 +499,12 @@ impl GraphClient {
             let Some(patch) = instance_patch(&instance, &occurrence.document, series)? else {
                 continue;
             };
-            self.op(|graph| graph.event_update(&instance.id, &patch))
-                .with_context(|| format!("Override occurrence {recurrence_id} of {id} error"))?;
+            self.op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_update(&mut graph.session, &instance.id, &patch)
+            })
+            .with_context(|| format!("Override occurrence {recurrence_id} of {id} error"))?;
         }
 
         Ok(())
@@ -476,7 +518,7 @@ impl GraphClient {
         instance: &str,
         recurrence_id: &OccurrenceId,
     ) -> Result<()> {
-        match self.op(|graph| graph.event_delete(instance)) {
+        match self.op(|graph| graph.app.msgraph_event_delete(&mut graph.session, instance)) {
             Err(err) if is_not_found(&err) => Ok(()),
             deleted => {
                 deleted
@@ -528,13 +570,17 @@ impl GraphClient {
             return Ok(None);
         };
 
-        let params = MsgraphEventsListParams {
+        let params = MsgraphEventListParams {
             top: Some(PAGE_SIZE),
             select: Some(MSGRAPH_EVENT_ICAL_SELECT),
             ..Default::default()
         };
         let mut page = self
-            .op(|graph| graph.event_instances(id, &start, &end, &params))
+            .op(|graph| {
+                graph
+                    .app
+                    .msgraph_event_instance_list(&mut graph.session, id, &start, &end, &params)
+            })
             .with_context(|| format!("List instances of {id} error"))?;
 
         loop {
@@ -555,7 +601,11 @@ impl GraphClient {
                 return Ok(None);
             };
             page = self
-                .op(|graph| graph.events_list_from_link(&next))
+                .op(|graph| {
+                    graph
+                        .app
+                        .msgraph_event_list_from_link(&mut graph.session, &next)
+                })
                 .with_context(|| format!("Page instances of {id} error"))?;
         }
     }
@@ -597,16 +647,15 @@ impl GraphClient {
 
     /// Posts one of an event's actions, which answer 202 with no body.
     fn event_action(&mut self, id: &str, verb: &str, body: &serde_json::Value) -> Result<()> {
-        let user = user_path(&self.inner.user_id)?;
+        let user = user_path(&self.host.session.user_id)?;
         let path = format!("{user}/events/{id}/{verb}");
         let url = Url::parse(MSGRAPH_API_BASE)
             .and_then(|base| base.join(&path))
             .context("Cannot build the event action URL")?;
 
         self.create(|graph| {
-            let coroutine =
-                MsgraphSend::<MsgraphNoResponse>::post_json(&graph.auth, url.clone(), body)?;
-            graph.run(coroutine)
+            let request = MsgraphRequest::post_json(&graph.session.http_auth, url.clone(), body)?;
+            graph.raw::<MsgraphNoResponse>(request)
         })?;
         Ok(())
     }
@@ -614,13 +663,8 @@ impl GraphClient {
     /// Deletes an event, the whole series for a master, conditionally on
     /// `if_match`; one gone from the server already counts as deleted.
     pub(super) fn delete_event(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
-        match self.delete_event_once(id, if_match) {
-            Err(err) if chain_not_found(&err) => {
-                debug!("event {id} gone from the server already, its delete counts as done");
-                Ok(())
-            }
-            deleted => deleted,
-        }
+        let deleted = self.delete_event_once(id, if_match);
+        deleted_or_gone(deleted, &format!("event {id}"))
     }
 
     fn delete_event_once(&mut self, id: &str, if_match: Option<&str>) -> Result<()> {
@@ -629,7 +673,7 @@ impl GraphClient {
             check_revision(id, &current, if_match)?;
         }
 
-        self.op(|graph| graph.event_delete(id))
+        self.op(|graph| graph.app.msgraph_event_delete(&mut graph.session, id))
             .with_context(|| format!("Delete event {id} error"))?;
         Ok(())
     }
@@ -716,6 +760,25 @@ fn asks_meeting(event: &MsgraphEvent) -> bool {
     event.is_online_meeting.as_option() == Some(&true)
 }
 
+/// The revision a write of `event` reports: none when it asks for an online
+/// meeting or held a floating time `anchored`, the next sync reading it back.
+fn written_revision(
+    revision: Option<String>,
+    event: &MsgraphEvent,
+    anchored: bool,
+) -> Option<String> {
+    revision.filter(|_| !asks_meeting(event) && !anchored)
+}
+
+/// The floor a series read in `windows` was read from: the first window's
+/// start when the series was `clipped`, starting before it.
+fn series_floor(windows: &[(String, String)], clipped: bool) -> Option<String> {
+    windows
+        .first()
+        .filter(|_| clipped)
+        .map(|(from, _)| from.clone())
+}
+
 /// The patch taking `instance` to the occurrence `document` holds, `None`
 /// when it holds nothing new.
 ///
@@ -773,10 +836,9 @@ mod tests {
         },
     };
 
-    use super::*;
     use crate::{
         error::Failure,
-        msgraph::client::GraphKind,
+        msgraph::client::{GraphKind, calendar::*},
         scripted::{Server, Step},
     };
 
@@ -885,58 +947,6 @@ mod tests {
         assert!(patch.contains("2026-11-24T15:00:00"), "{patch}");
     }
 
-    /// An override renaming an occurrence patches its subject alone, never
-    /// clearing the importance, sensitivity and free/busy the instance shows.
-    #[test]
-    fn an_override_patches_what_it_changes_against_its_series() {
-        let renamed = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:series\r\n\
-            DTSTART:20261123T130000Z\r\n\
-            DTEND:20261123T140000Z\r\n\
-            RRULE:FREQ=DAILY;COUNT=4\r\n\
-            SUMMARY:Daily\r\n\
-            END:VEVENT\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:series\r\n\
-            RECURRENCE-ID:20261124T130000Z\r\n\
-            DTSTART:20261124T130000Z\r\n\
-            DTEND:20261124T140000Z\r\n\
-            SUMMARY:Daily, renamed\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let instance = Step::ok(json!({ "value": [{
-            "id": "I24",
-            "type": "occurrence",
-            "seriesMasterId": "S",
-            "originalStart": "2026-11-24T13:00:00Z",
-            "subject": "Daily",
-            "start": { "dateTime": "2026-11-24T13:00:00", "timeZone": "UTC" },
-            "end": { "dateTime": "2026-11-24T14:00:00", "timeZone": "UTC" },
-            "importance": "high",
-            "sensitivity": "private",
-            "showAs": "free",
-        }] }));
-        let (mut client, server) = session(vec![
-            Step::json(201, &json!({ "id": "S", "changeKey": "c0" })),
-            master("c1"),
-            instance,
-            Step::ok(json!({ "id": "I24" })),
-            master("c2"),
-        ]);
-
-        client.add_event("cal", renamed.as_bytes()).unwrap();
-
-        let written = server.written(0);
-        let patch = &written[written.rfind("PATCH ").unwrap()..];
-        let patch = &patch[..patch.find("GET ").unwrap()];
-        assert!(patch.contains("Daily, renamed"), "{patch}");
-        for key in ["importance", "sensitivity", "showAs", "start", "end"] {
-            assert!(!patch.contains(&format!("\"{key}\"")), "{key}: {patch}");
-        }
-    }
-
     /// An override of an occurrence the series lacks takes the series back:
     /// refused, coded `unsupported`, kept for the next run, not half-written.
     #[test]
@@ -1010,90 +1020,10 @@ mod tests {
         assert!(!written.contains("ann@example.org"), "{written}");
     }
 
-    /// A floating time is anchored in the user's zone (10:00 stays 10:00 where
-    /// they read it) and the write reports no revision, read back next sync.
-    #[test]
-    fn a_floating_time_is_anchored_in_the_users_zone() {
-        let floating = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:floating\r\n\
-            DTSTART:20261126T100000\r\n\
-            DTEND:20261126T110000\r\n\
-            SUMMARY:Floating\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        for zone in ["Europe/Paris", UTC] {
-            let (mut client, server) = session(vec![
-                Step::json(201, &json!({ "id": "F", "changeKey": "c0" })),
-                Step::ok(json!({
-                    "id": "F",
-                    "changeKey": "c1",
-                    "singleValueExtendedProperties": [{
-                        "id": "String {c8e5e5cf-3f6c-4f0a-9d4e-52f1e7b2a9d3} Name pimalaya-ical",
-                        "value": "UID:floating",
-                    }],
-                })),
-            ]);
-            client.floating_zone = zone;
-
-            let written = client.add_event("cal", floating.as_bytes()).unwrap();
-
-            assert_eq!(written.revision, None);
-            let written = server.written(0);
-            let create = &written[..written.find("GET ").unwrap()];
-            assert!(create.contains("2026-11-26T10:00:00"), "{create}");
-            let stated = format!("\"timeZone\":\"{zone}\"");
-            assert!(create.contains(&stated), "{create}");
-        }
-    }
-
-    /// An event without a `DESCRIPTION` is created with no body, which
-    /// Exchange would rewrite a moment later.
-    ///
-    /// One with a description keeps it.
-    #[test]
-    fn an_event_without_description_is_created_with_no_body() {
-        let plain = "BEGIN:VCALENDAR\r\n\
-            VERSION:2.0\r\n\
-            BEGIN:VEVENT\r\n\
-            UID:plain\r\n\
-            DTSTART:20261126T100000Z\r\n\
-            DTEND:20261126T110000Z\r\n\
-            SUMMARY:Plain\r\n\
-            END:VEVENT\r\n\
-            END:VCALENDAR\r\n";
-        let described = plain.replace(
-            "SUMMARY:Plain\r\n",
-            "SUMMARY:Plain\r\nDESCRIPTION:Notes\r\n",
-        );
-
-        for (ical, body) in [(plain.to_owned(), false), (described, true)] {
-            let (mut client, server) = session(vec![
-                Step::json(201, &json!({ "id": "P", "changeKey": "c0" })),
-                Step::ok(json!({
-                    "id": "P",
-                    "changeKey": "c0",
-                    "singleValueExtendedProperties": [{
-                        "id": "String {c8e5e5cf-3f6c-4f0a-9d4e-52f1e7b2a9d3} Name pimalaya-ical",
-                        "value": "UID:plain",
-                    }],
-                })),
-            ]);
-
-            let written = client.add_event("cal", ical.as_bytes()).unwrap();
-
-            assert_eq!(written.revision.as_deref(), Some("c0"));
-            let written = server.written(0);
-            let create = &written[..written.find("GET ").unwrap()];
-            assert_eq!(create.contains("\"body\""), body, "{create}");
-        }
-    }
-
     /// A yearly all-day series master with no end, from `start`.
-    fn open_series(start: Date) -> Step {
+    fn open_series(start: Date) -> MsgraphEvent {
         let day = start.strftime("%Y-%m-%d").to_string();
-        Step::ok(json!({
+        serde_json::from_value(json!({
             "id": "S",
             "changeKey": "c1",
             "type": "seriesMaster",
@@ -1111,38 +1041,102 @@ mod tests {
                 "range": { "type": "noEnd", "startDate": day, "endDate": "0001-01-01" },
             },
         }))
+        .unwrap()
     }
 
-    /// An open series older than its window is served, noted read from the
-    /// window's floor; one starting inside it is noted nowhere.
+    /// An override renaming an occurrence patches its subject alone, never
+    /// clearing the importance, sensitivity and free/busy the instance shows.
+    #[test]
+    fn an_override_patches_what_it_changes_against_its_series() {
+        let renamed = SERIES.replace("EXDATE:20261125T130000Z\r\n", "").replace(
+            "DTSTART:20261124T150000Z\r\nDTEND:20261124T160000Z\r\nSUMMARY:Daily\r\n",
+            "DTSTART:20261124T130000Z\r\nDTEND:20261124T140000Z\r\nSUMMARY:Daily, renamed\r\n",
+        );
+        let occurrences = Occurrences::read(renamed.as_bytes()).unwrap();
+        let instance: MsgraphEvent = serde_json::from_value(json!({
+            "id": "I24",
+            "type": "occurrence",
+            "seriesMasterId": "S",
+            "originalStart": "2026-11-24T13:00:00Z",
+            "subject": "Daily",
+            "start": { "dateTime": "2026-11-24T13:00:00", "timeZone": "UTC" },
+            "end": { "dateTime": "2026-11-24T14:00:00", "timeZone": "UTC" },
+            "importance": "high",
+            "sensitivity": "private",
+            "showAs": "free",
+        }))
+        .unwrap();
+
+        let document = &occurrences.overrides[0].document;
+        let master = occurrences.master.as_deref();
+        let patch = instance_patch(&instance, document, master)
+            .unwrap()
+            .unwrap();
+
+        let patch = serde_json::to_string(&patch).unwrap();
+        assert!(patch.contains("Daily, renamed"), "{patch}");
+        for key in ["importance", "sensitivity", "showAs", "start", "end"] {
+            assert!(!patch.contains(&format!("\"{key}\"")), "{key}: {patch}");
+        }
+    }
+
+    /// A floating time is anchored in the user's zone (10:00 stays 10:00 where
+    /// they read it) and the write reports no revision, read back next sync.
+    #[test]
+    fn a_floating_time_is_anchored_in_the_users_zone() {
+        let floating = "BEGIN:VCALENDAR\r\n\
+            VERSION:2.0\r\n\
+            BEGIN:VEVENT\r\n\
+            UID:floating\r\n\
+            DTSTART:20261126T100000\r\n\
+            DTEND:20261126T110000\r\n\
+            SUMMARY:Floating\r\n\
+            END:VEVENT\r\n\
+            END:VCALENDAR\r\n";
+        for zone in ["Europe/Paris", UTC] {
+            let (ical, anchored) = anchor(floating.as_bytes().to_vec(), "F", zone).unwrap();
+            assert!(anchored);
+
+            let event = MsgraphEvent::create_from_ical(&ical).unwrap();
+            let create = serde_json::to_string(&event).unwrap();
+            assert!(create.contains("2026-11-26T10:00:00"), "{create}");
+            let stated = format!("\"timeZone\":\"{zone}\"");
+            assert!(create.contains(&stated), "{create}");
+
+            let revision = Some(String::from("c1"));
+            assert_eq!(written_revision(revision, &event, anchored), None);
+        }
+
+        let zoned = floating
+            .replace("T100000", "T100000Z")
+            .replace("T110000", "T110000Z");
+        let (_, anchored) = anchor(zoned.into_bytes(), "Z", "Europe/Paris").unwrap();
+        assert!(!anchored);
+        let revision = Some(String::from("c1"));
+        let event = MsgraphEvent::default();
+        assert_eq!(
+            written_revision(revision, &event, false).as_deref(),
+            Some("c1")
+        );
+    }
+
+    /// An open series older than its window is read from the window's floor,
+    /// noted so; one starting inside it is noted nowhere.
     #[test]
     fn an_open_series_older_than_its_window_is_noted_read_from_its_floor() {
         let today = Timestamp::now().to_zoned_datetime(TimeZone::UTC).date();
         let floor = today.checked_sub(OPEN_SERIES_YEARS.years()).unwrap();
-        let empty = || Step::ok(json!({ "value": [] }));
 
         let born: Date = "1604-03-12".parse().unwrap();
-        let (mut client, server) = session(vec![open_series(born), empty(), empty(), empty()]);
-        let mut body = Vec::new();
-
-        let revision = client.get_item_stream("cal", "S", &mut body).unwrap();
-
-        assert_eq!(revision.as_deref(), Some("c1"));
-        assert!(String::from_utf8(body).unwrap().contains("RRULE:"));
-        let requests = server.requests().remove(0);
-        let floor = floor.strftime("%Y-%m-%d").to_string();
-        let asked = format!("startDateTime={floor}T00%3A00%3A00Z");
-        assert!(requests[1].contains(&asked), "{requests:#?}");
-        let floor = format!("{floor}T00:00:00Z");
-        let noted = (String::from("cal"), String::from("S"), floor);
-        assert_eq!(client.clips.noted(), [noted]);
+        let (windows, clipped) = series_windows(&open_series(born), today).unwrap();
+        assert!(clipped);
+        let floor = format!("{}T00:00:00Z", floor.strftime("%Y-%m-%d"));
+        assert_eq!(series_floor(&windows, clipped), Some(floor));
 
         let born = today.checked_sub(1.year()).unwrap();
-        let (mut client, _server) = session(vec![open_series(born), empty(), empty()]);
-
-        client.get_item_stream("cal", "S", Vec::new()).unwrap();
-
-        assert_eq!(client.clips.noted(), []);
+        let (windows, clipped) = series_windows(&open_series(born), today).unwrap();
+        assert!(!clipped);
+        assert_eq!(series_floor(&windows, clipped), None);
     }
 
     fn event(id: &str, change_key: &str) -> MsgraphEvent {

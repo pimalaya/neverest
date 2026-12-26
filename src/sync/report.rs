@@ -205,6 +205,13 @@ pub struct SyncOutput {
     /// No warning, no exit code: a capped source lists the same part at every
     /// round. Every narrowed round of neverest counts here too.
     pub unlisted: Vec<UnlistedMembers>,
+    /// The members excluded by the `Date` scope check, per collection:
+    /// counted when the listing returned them, or `count: null` when the
+    /// server narrowed the round by `Date` itself (IMAP `SENTSINCE`, Graph
+    /// band rounds).
+    ///
+    /// No warning, no exit code: the configured scope asked for it.
+    pub out_of_scope: Vec<OutOfScopeMembers>,
     /// The open series a source read from a floor later than their start, an
     /// exception before it left out of the body (warnings).
     ///
@@ -259,6 +266,7 @@ impl SyncOutput {
             waiting,
             disagreed,
             unlisted,
+            out_of_scope,
             clipped,
             interrupted,
             errors,
@@ -285,6 +293,7 @@ impl SyncOutput {
         self.waiting.extend(waiting);
         self.disagreed.extend(disagreed);
         self.unlisted.extend(unlisted);
+        self.out_of_scope.extend(out_of_scope);
         self.clipped.extend(clipped);
         self.errors.extend(errors);
         self.interrupted |= interrupted;
@@ -344,6 +353,7 @@ impl SyncOutput {
         endpoints.extend(self.waiting.iter_mut().map(|w| &mut w.side));
         endpoints.extend(self.disagreed.iter_mut().map(|d| &mut d.side));
         endpoints.extend(self.unlisted.iter_mut().map(|u| &mut u.side));
+        endpoints.extend(self.out_of_scope.iter_mut().map(|o| &mut o.side));
         endpoints.extend(self.clipped.iter_mut().map(|c| &mut c.side));
 
         for endpoint in endpoints {
@@ -685,6 +695,44 @@ impl fmt::Display for UnlistedMembers {
             f,
             "{count} item(s) of {collection} not listed by {side}, which is capped: kept"
         )
+    }
+}
+
+/// The members a scoped listing excluded by the `Date` header check, counted
+/// per collection when the listing returned them.
+///
+/// A round narrowed by `Date` on the server (IMAP `SENTSINCE`, Graph
+/// `sentDateTime` band rounds) never receives those members and reports
+/// `count: None` (`null` in JSON, "not countable" in text).
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct OutOfScopeMembers {
+    /// The side whose listing was scoped.
+    pub side: String,
+    /// The collection, as the side names it.
+    pub collection: String,
+    /// How many listed members the `Date` check dropped, or `None` when the
+    /// server narrowed the round by `Date` itself so they cannot be counted.
+    pub count: Option<usize>,
+}
+
+impl fmt::Display for OutOfScopeMembers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            side,
+            collection,
+            count,
+        } = self;
+        match count {
+            Some(count) => write!(
+                f,
+                "{count} item(s) of {collection} on {side} dropped as out of scope (Date header)"
+            ),
+            None => write!(
+                f,
+                "out-of-scope item(s) of {collection} on {side} not countable (filtered by Date on server)"
+            ),
+        }
     }
 }
 
@@ -1767,6 +1815,14 @@ impl fmt::Display for SyncOutput {
             writeln!(f, "Unlisted ({n}):", n = self.unlisted.len())?;
             for unlisted in &self.unlisted {
                 writeln!(f, " - {unlisted}")?;
+            }
+            writeln!(f)?;
+        }
+
+        if !self.out_of_scope.is_empty() {
+            writeln!(f, "Out of scope ({n}):", n = self.out_of_scope.len())?;
+            for entry in &self.out_of_scope {
+                writeln!(f, " - {entry}")?;
             }
             writeln!(f)?;
         }

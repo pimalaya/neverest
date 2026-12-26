@@ -213,10 +213,16 @@ neverest sync --queue-only
 # Build the store's search index whole, for a large first sync
 neverest sync --index-only
 
+# Sync only mail whose Date: header is within the last 30 days
+neverest sync --since 30d
+
 # Settle what both sides changed differently, through the configured merger
 neverest conflict list
 neverest conflict resolve <id> -a work --interactive
 ```
+
+> [!NOTE]
+> `mail.filter.since` and `sync --since` bound mail by the sender-supplied `Date:` header, not arrival time. Recently delivered mail carrying an older `Date:` (backdated spam, imports, delayed delivery, skewed clocks) is skipped, so a provider's arrival-based "newer than" search is not a completeness check. Each run reports dropped out-of-scope counts under `Out of scope` (`outOfScope` under `--json`), or marks them not countable when the server narrows by `Date` itself (IMAP `SENTSINCE`, Graph band rounds).
 
 ## Alternatives
 

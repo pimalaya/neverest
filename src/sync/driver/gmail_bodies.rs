@@ -26,10 +26,10 @@ use crate::{
     },
     scripted::{Server, ok},
     sync::driver::{
-        Authority, GoneBodies, Noted, Pacing, SourceCtx, hydrate_plans, open_store, phase2_hydrate,
-        projection_view, sync_side,
+        Authority, GoneBodies, Noted, Pacing, SourceCtx, hydrate_plans, itemize_noted, open_store,
+        phase2_hydrate, projection_view, sync_side,
     },
-    sync::progress::Progress,
+    sync::{progress::Progress, report::SyncOutput},
     throttle::Throttle,
 };
 
@@ -180,4 +180,84 @@ fn two_messages_of_one_message_id_keep_their_own_bodies() {
     );
     assert_ne!(inbox[0].1, work[0].1, "each its own body");
     assert_eq!(api.left() + batch.left(), 0, "{:?}", batch.lines());
+}
+
+/// A scoped Gmail round whose `after:` superset returns backdated mail counts
+/// the members `keep_in_scope` dropped under `outOfScope` with no warning.
+#[test]
+fn a_scoped_gmail_round_reports_out_of_scope_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store_holding(dir.path(), Vec::new());
+    let (mut ctx, api, batch) = connection();
+    ctx.scope = PimdirScope::since("2026-11-01T00:00:00Z");
+    let blobs = store.blob_stage();
+
+    let meta = |id: &str, msg_id: &str, date: &str| {
+        json!({
+            "id": id,
+            "labelIds": ["INBOX"],
+            "sizeEstimate": 46,
+            "payload": {"headers": [
+                {"name": "Message-ID", "value": msg_id},
+                {"name": "Date", "value": date},
+            ]}
+        })
+    };
+
+    api.answer(ok(json!({
+        "emailAddress": "user@example.org",
+        "historyId": "600"
+    })));
+    api.answer(ids(&["in1", "old1", "old2"]));
+    batch.answer(batch_answer(&[
+        (
+            0,
+            "200 OK",
+            meta(
+                "in1",
+                "<in1@example.org>",
+                "Tue, 10 Nov 2026 12:00:00 +0000",
+            ),
+        ),
+        (
+            1,
+            "200 OK",
+            meta(
+                "old1",
+                "<old1@example.org>",
+                "Tue, 20 Oct 2026 16:30:51 +0000",
+            ),
+        ),
+        (
+            2,
+            "200 OK",
+            meta(
+                "old2",
+                "<old2@example.org>",
+                "Mon, 05 Oct 2026 13:49:05 +0000",
+            ),
+        ),
+    ]));
+    api.answer(ids(&["in1", "old1", "old2"]));
+
+    sync_side(INBOX, &mut ctx, &mut store, &blobs, false, None).unwrap();
+    assert_eq!(api.left() + batch.left(), 0, "{:?}", batch.lines());
+    assert_eq!(bodies(&store, INBOX).len(), 1);
+
+    let mut report = SyncOutput::default();
+    itemize_noted(&mut ctx, &mut report);
+    assert_eq!(
+        serde_json::to_value(&report).unwrap()["outOfScope"],
+        json!([{ "side": "gmail", "collection": "INBOX", "count": 2 }])
+    );
+    let text = report.to_string();
+    assert!(text.contains("Out of scope (1):"), "{text}");
+    assert!(
+        text.contains("2 item(s) of INBOX on gmail dropped as out of scope (Date header)"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Warnings"),
+        "out of scope is no warning: {text}"
+    );
 }

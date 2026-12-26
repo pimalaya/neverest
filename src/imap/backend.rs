@@ -834,6 +834,8 @@ fn page_of(page: PimSyncPage) -> Enumeration {
         enumerated: page.enumerated,
         truncated: page.truncated,
         errored: page.errored,
+        out_of_scope: 0,
+        date_narrowed: page.round && page.narrowed,
     }
 }
 

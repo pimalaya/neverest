@@ -78,6 +78,7 @@ fn rebuild_collection(
         .with_context(|| format!("Rebuild {collection}"));
     ctx.noted.truncated.extend(remote.take_truncated());
     ctx.noted.errored.extend(remote.take_errored());
+    ctx.noted.note_out_of_scope(remote.take_out_of_scope());
     rebuilt
 }
 
@@ -135,6 +136,7 @@ pub(super) fn sync_side(
     ctx.rejected.extend(rejected);
     ctx.noted.truncated.extend(remote.take_truncated());
     ctx.noted.errored.extend(remote.take_errored());
+    ctx.noted.note_out_of_scope(remote.take_out_of_scope());
 
     let report = match report {
         Err(err) if renumbered => Err(err.context(Renumbered)),

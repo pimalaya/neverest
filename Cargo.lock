@@ -742,8 +742,7 @@ dependencies = [
 [[package]]
 name = "ical-rs"
 version = "0.7.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87c99e9e61b28da43ab66a0c676ba4678b3060cd4ba6690e6295f5e0085b6496"
+source = "git+https://github.com/pimalaya/ical?branch=master#bf3b89ad5d0e56772aacb75f304a7a9c4b590b79"
 dependencies = [
  "base64-codec",
  "encoding_rs",
@@ -853,7 +852,7 @@ dependencies = [
 [[package]]
 name = "io-gcal"
 version = "0.6.0"
-source = "git+https://github.com/pimalaya/io-gcal?branch=master#09bf7313afe33323c61c0cfb4d3e1f7817808e44"
+source = "git+https://github.com/pimalaya/io-gcal?branch=master#49c0fd6010993363f22fd894ff36fc256221043e"
 dependencies = [
  "ical-rs",
  "io-free",
@@ -1031,7 +1030,7 @@ dependencies = [
 [[package]]
 name = "io-pimdir"
 version = "1.0.0"
-source = "git+https://github.com/pimalaya/io-pimdir?branch=master#a2340967e823d3ca7caf1b2c0a22814f646afffa"
+source = "git+https://github.com/pimalaya/io-pimdir?branch=master#335cc1a69a3fb73528c62a9b7eaf7f9326f34c8c"
 dependencies = [
  "blake3",
  "encoding_rs",

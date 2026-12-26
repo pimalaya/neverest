@@ -21,6 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Fixed
 
+- Fixed one event removing its own every occurrence (`RRULE:FREQ=MINUTELY` beside `EXRULE:FREQ=MINUTELY`), which an invitation is enough to add, holding `neverest sync` for ever while it refreshed the search index, whatever `store.index-timeout` said.
 - Fixed a Gmail send whose request never went out whole (a write failing on a reused connection) being parked unconfirmed: it stays pending and goes again at the next run, as a Microsoft Graph send does. A send that went out whole and lost its answer is still parked unconfirmed, never sent twice.
 - Fixed a collection deleted on its server being retired from the store with what that server never had: a message waiting to be moved or copied there, an edit, a conflict. The move then deleted its message from the folder it left, the last copy. Such a collection is kept, reported waiting for a person (exit 3).
 - Fixed a collection deleted on one endpoint of a pair, the other configured with `collection.delete = true`, being deleted there with the items the first never had. It is listed first, and kept (exit 4) while it holds one or when the run sees part of it only.

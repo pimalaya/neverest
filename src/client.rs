@@ -1433,6 +1433,7 @@ mod tests {
                 unread: None,
                 role: None,
                 takes_tasks: None,
+                presentation: None,
             })
             .collect()
     }

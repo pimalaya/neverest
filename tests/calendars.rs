@@ -27,7 +27,7 @@ mod common;
 
 use std::{fs, path::Path, process::Command};
 
-use io_pimdir::client::reader::PimdirItem;
+use io_pimdir::client::reader::{PimdirItem, PimdirReader};
 
 use crate::common::link_ids;
 
@@ -42,6 +42,10 @@ const SERIES_CAL: &str = "neverest-series";
 const SOURCE: &str = "test";
 /// The target endpoint's principal.
 const TARGET: &str = "test2";
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
 
 /// A single event, addressed on the server by `<uid>.ics`, carrying the two
 /// fields each endpoint edits one of.
@@ -105,7 +109,7 @@ fn disjoint_edits_on_two_calendar_endpoints_merge_into_one_event() {
     let state = root.join("state");
     let config = root.join("config.toml");
     fs::create_dir_all(&state).unwrap();
-    fs::write(&config, account()).unwrap();
+    fs::write(&config, account(&state.join("neverest"))).unwrap();
 
     create_calendar(root, SOURCE, MERGE_CAL);
     create_calendar(root, TARGET, MERGE_CAL);
@@ -162,6 +166,36 @@ fn disjoint_edits_on_two_calendar_endpoints_merge_into_one_event() {
     );
 }
 
+#[test]
+#[ignore = "requires a Radicale instance (./tests/radicale.sh) on :5232 and --ignored"]
+fn a_paired_calendar_keeps_the_source_presentation() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    let state = root.join("state");
+    let config = root.join("config.toml");
+    let calendar = "neverest-presentation";
+    fs::create_dir_all(&state).unwrap();
+    fs::write(&config, account(&state.join("neverest"))).unwrap();
+
+    create_calendar(root, SOURCE, calendar);
+    create_calendar(root, TARGET, calendar);
+    patch_calendar_presentation(root, SOURCE, calendar, "#336699", "Source calendar");
+    patch_calendar_presentation(root, TARGET, calendar, "#993366", "Target calendar");
+
+    neverest(&["init", "-a", "cal"], &config, &state, 0);
+    sync(&config, &state, calendar, 0);
+
+    let collection = PimdirReader::open(state.join("neverest"))
+        .unwrap()
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|collection| collection.id == format!("cal/a/{calendar}"))
+        .expect("the paired calendar is in the store");
+    assert_eq!(collection.color.as_deref(), Some("#336699"));
+    assert_eq!(collection.description.as_deref(), Some("Source calendar"));
+}
+
 /// A disagreement over one calendar field parks instead of resolving.
 ///
 /// The base says both sides moved the summary: the run ends conflicted, each
@@ -175,7 +209,7 @@ fn a_same_field_collision_on_two_calendar_endpoints_parks_and_never_overwrites()
     let state = root.join("state");
     let config = root.join("config.toml");
     fs::create_dir_all(&state).unwrap();
-    fs::write(&config, account()).unwrap();
+    fs::write(&config, account(&state.join("neverest"))).unwrap();
 
     create_calendar(root, SOURCE, CLASH_CAL);
     create_calendar(root, TARGET, CLASH_CAL);
@@ -275,7 +309,7 @@ fn a_recurring_series_and_its_override_stay_one_item_through_a_merge() {
     let state = root.join("state");
     let config = root.join("config.toml");
     fs::create_dir_all(&state).unwrap();
-    fs::write(&config, account()).unwrap();
+    fs::write(&config, account(&state.join("neverest"))).unwrap();
 
     create_calendar(root, SOURCE, SERIES_CAL);
     create_calendar(root, TARGET, SERIES_CAL);
@@ -396,9 +430,11 @@ fn conflict_id(listing: &str, uid: &str, config: &Path, state: &Path) -> String 
 
 /// The account every test runs: one source and one target, each a CalDAV
 /// principal of the same Radicale, keeping a local copy of what crosses.
-fn account() -> String {
+fn account(store: &Path) -> String {
+    let store = store.display().to_string();
     format!(
         "[accounts.cal]\n\
+         store.root = {store:?}\n\
          retain = true\n\
          sources.a.caldav.server = \"{DAV}/\"\n\
          sources.a.caldav.auth.basic.username = \"{SOURCE}\"\n\
@@ -417,7 +453,7 @@ fn account() -> String {
 /// calendar is deleted and made again with an explicit `MKCALENDAR`.
 fn create_calendar(root: &Path, user: &str, calendar: &str) {
     let output = Command::new("curl")
-        .args(["-sS", "-o", "/dev/null", "-X", "DELETE"])
+        .args(["-sS", "-o", NULL_DEVICE, "-X", "DELETE"])
         .args(["-u", &format!("{user}:{user}")])
         .arg(format!("{DAV}/{user}/{calendar}/"))
         .output()
@@ -452,6 +488,39 @@ fn create_calendar(root: &Path, user: &str, calendar: &str) {
     assert!(
         output.status.success(),
         "MKCALENDAR {user}/{calendar} failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn patch_calendar_presentation(
+    root: &Path,
+    user: &str,
+    calendar: &str,
+    color: &str,
+    description: &str,
+) {
+    let file = root.join(format!("presentation-{user}-{calendar}.xml"));
+    fs::write(
+        &file,
+        format!(
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:A=\"http://apple.com/ns/ical/\">\
+             <D:set><D:prop><A:calendar-color>{color}</A:calendar-color>\
+             <C:calendar-description>{description}</C:calendar-description></D:prop></D:set>\
+             </D:propertyupdate>",
+        ),
+    )
+    .unwrap();
+    let output = Command::new("curl")
+        .args(["-fsS", "-X", "PROPPATCH", "-u", &format!("{user}:{user}")])
+        .args(["-H", "Content-Type: application/xml; charset=utf-8"])
+        .arg("--data-binary")
+        .arg(format!("@{}", file.display()))
+        .arg(format!("{DAV}/{user}/{calendar}/"))
+        .output()
+        .expect("spawn curl proppatch");
+    assert!(
+        output.status.success(),
+        "PROPPATCH {user}/{calendar} failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
 }

@@ -755,6 +755,7 @@ fn mailbox_from(row: ListRow) -> Collection {
         unread: None,
         role,
         takes_tasks: None,
+        presentation: None,
     }
 }
 

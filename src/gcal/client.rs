@@ -229,6 +229,7 @@ impl GcalClient {
                     unread: None,
                     role: is_primary.then(|| String::from("default")),
                     takes_tasks: None,
+                    presentation: None,
                 });
             }
 

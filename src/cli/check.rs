@@ -670,6 +670,7 @@ mod tests {
             unread: None,
             role: None,
             takes_tasks,
+            presentation: None,
         };
         let json = |collection| {
             let checked = checked(collection, &mut BTreeMap::new(), None);

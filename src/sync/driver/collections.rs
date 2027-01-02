@@ -26,6 +26,37 @@ pub(super) fn names_by_id(listed: &[Collection]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// 按 endpoint 顺序返回首个报告展示信息的集合
+pub(super) fn first_presentation<'a>(
+    id: &str,
+    listings: &[&'a [Collection]],
+) -> Option<&'a CollectionPresentation> {
+    listings.iter().find_map(|listed| {
+        listed
+            .iter()
+            .find(|collection| collection.id == id)?
+            .presentation
+            .as_ref()
+    })
+}
+
+/// 写入集合展示信息，并保留 pimdir 当前的排序值
+pub(super) fn declare_presentation(
+    store: &PimdirSourceStore,
+    collection: &str,
+    presentation: &CollectionPresentation,
+    sort_order: Option<i64>,
+) {
+    if let Err(err) = store.set_collection_presentation(
+        collection,
+        presentation.color.as_deref(),
+        presentation.description.as_deref(),
+        sort_order,
+    ) {
+        warn!("cannot record the presentation of {collection}: {err}");
+    }
+}
+
 /// Records what a collection is called, the id staying what addresses it.
 ///
 /// Sources are read in declared order, the first with something to say
@@ -350,4 +381,94 @@ pub(super) fn apply_collection_hunk(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::collection::{Collection, CollectionPresentation};
+
+    use super::first_presentation;
+
+    fn collection(presentation: Option<CollectionPresentation>) -> Collection {
+        Collection {
+            id: String::from("agenda"),
+            name: String::from("agenda"),
+            total: None,
+            unread: None,
+            role: None,
+            takes_tasks: None,
+            presentation,
+        }
+    }
+
+    #[test]
+    fn the_first_endpoint_reporting_presentation_wins() {
+        let source_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#336699")),
+            description: None,
+        }))];
+        let target_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: Some(String::from("Target")),
+        }))];
+        let listings: [&[Collection]; 2] = [&source_list, &target_list];
+
+        assert_eq!(
+            first_presentation("agenda", &listings),
+            source_list[0].presentation.as_ref(),
+        );
+    }
+
+    #[test]
+    fn the_first_target_reporting_presentation_wins() {
+        let source_list = [collection(None)];
+        let first_target_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#336699")),
+            description: None,
+        }))];
+        let second_target_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: None,
+        }))];
+        let listings: [&[Collection]; 3] = [&source_list, &first_target_list, &second_target_list];
+
+        assert_eq!(
+            first_presentation("agenda", &listings),
+            first_target_list[0].presentation.as_ref(),
+        );
+    }
+
+    #[test]
+    fn an_endpoint_without_presentation_is_skipped() {
+        let source_list = [collection(None)];
+        let target_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: None,
+        }))];
+        let listings: [&[Collection]; 2] = [&source_list, &target_list];
+
+        assert_eq!(
+            first_presentation("agenda", &listings),
+            target_list[0].presentation.as_ref(),
+        );
+        assert!(first_presentation("agenda", &[&source_list]).is_none());
+    }
+
+    #[test]
+    fn a_reported_presentation_with_missing_values_is_still_selected() {
+        let source_list = [collection(Some(CollectionPresentation {
+            color: None,
+            description: None,
+        }))];
+        let target_list = [collection(Some(CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: None,
+        }))];
+        let listings: [&[Collection]; 2] = [&source_list, &target_list];
+
+        assert_eq!(
+            first_presentation("agenda", &listings),
+            source_list[0].presentation.as_ref(),
+        );
+    }
 }

@@ -302,6 +302,7 @@ impl GmailClient {
                 unread,
                 role,
                 takes_tasks: None,
+                presentation: None,
             });
         }
 

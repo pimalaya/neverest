@@ -127,6 +127,7 @@ impl GpeopleClient {
             unread: None,
             role: Some(String::from("default")),
             takes_tasks: None,
+            presentation: None,
         }])
     }
 

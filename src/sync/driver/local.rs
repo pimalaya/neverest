@@ -411,16 +411,16 @@ pub(super) fn record_listing(
 ) -> Result<Vec<String>> {
     record_taskless(state, source, &taskless_ids(source, listing.listed));
 
-    let held: HashSet<String> = store
+    let held: HashMap<String, Option<i64>> = store
         .list_collections()
         .context("List the store's collections")?
         .into_iter()
-        .map(|collection| collection.id)
+        .map(|collection| (collection.id, collection.sort_order))
         .collect();
     let mut fresh = Vec::new();
     for id in listing.kept {
         let collection = &hub_id(source, id);
-        if !held.contains(collection) {
+        if !held.contains_key(collection) {
             fresh.push(id.clone());
         }
         store
@@ -433,6 +433,14 @@ pub(super) fn record_listing(
     }
 
     if !dry_run {
+        for id in listing.kept {
+            let Some(presentation) = first_presentation(id, &[listing.listed]) else {
+                continue;
+            };
+            let collection = hub_id(source, id);
+            let sort_order = held.get(&collection).copied().flatten();
+            declare_presentation(store, &collection, presentation, sort_order);
+        }
         let kept: Vec<String> = listing.kept.iter().map(|id| hub_id(source, id)).collect();
         register_listed(store, &kept);
         declaring.again(state);

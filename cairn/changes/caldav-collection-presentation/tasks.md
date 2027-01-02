@@ -11,4 +11,4 @@ change: caldav-collection-presentation
 - [ ] After the change lands, fold the behavior into the sync specification and write the dated Cairn log.
 - [x] Run focused tests, formatting, lint, and the repository Cairn verifier. Record the unrelated full-suite Windows failures in the worklog.
 - [x] Complete independent final diff audits.
-- [ ] Commit the change, create the PR, and verify its remote state.
+- [x] Commit the change, create PR #48, and verify its remote state.

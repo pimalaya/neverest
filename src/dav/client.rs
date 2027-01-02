@@ -54,7 +54,7 @@ use url::Url;
 use crate::{
     account::{DavAccount, DavEndpoint},
     client::{EnumEntry, Enumeration, Gone, WrittenItem},
-    collection::Collection,
+    collection::{Collection, CollectionPresentation},
     dav::host::{App, DavHost},
     error::{ErrorCode, names_the_request},
     flag::Flag,
@@ -252,7 +252,7 @@ impl DavClient {
                         .map(|book| {
                             let key = listed_key(book.id, &book.href);
                             token(&key, book.sync_token);
-                            (key, (book.display_name, None))
+                            (key, (book.display_name, None, None))
                         })
                         .collect()
                 }),
@@ -265,7 +265,17 @@ impl DavClient {
                             let tasks = takes_tasks(&calendar.components);
                             let key = listed_key(calendar.id, &calendar.href);
                             token(&key, calendar.sync_token);
-                            (key, (calendar.display_name, tasks))
+                            (
+                                key,
+                                (
+                                    calendar.display_name,
+                                    tasks,
+                                    Some(CollectionPresentation {
+                                        color: calendar.color,
+                                        description: calendar.description,
+                                    }),
+                                ),
+                            )
                         })
                         .collect()
                 }),
@@ -278,7 +288,7 @@ impl DavClient {
 
         Ok(collections
             .into_iter()
-            .map(|(id, (display, takes_tasks))| Collection {
+            .map(|(id, (display, takes_tasks, presentation))| Collection {
                 name: display
                     .filter(|name| !name.trim().is_empty())
                     .unwrap_or_else(|| id.clone()),
@@ -287,6 +297,7 @@ impl DavClient {
                 unread: None,
                 role: None,
                 takes_tasks,
+                presentation,
             })
             .collect())
     }
@@ -1127,8 +1138,8 @@ fn names_precondition(body: &str) -> bool {
     body.contains(":error") || body.contains("<error")
 }
 
-/// A listed collection's display name, and whether it takes tasks.
-type Listed = (Option<String>, Option<bool>);
+/// A listed collection's name, task support and presentation.
+type Listed = (Option<String>, Option<bool>, Option<CollectionPresentation>);
 
 /// `result`, a 401 answered to a session with no `auth` saying so: the
 /// server asks for credentials the account never configured.

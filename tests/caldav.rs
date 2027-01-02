@@ -25,16 +25,24 @@ mod common;
 
 use std::{fs, path::Path, process::Command};
 
+use io_pimdir::client::{PimdirStore, reader::PimdirReader};
+
 use crate::common::{link_ids, retained_items, store_items, summary_text};
 
 const DAV: &str = "http://127.0.0.1:5232";
 const USER: &str = "test";
 const PASS: &str = "test";
 const CALENDAR: &str = "agenda";
+#[cfg(windows)]
+const NULL_DEVICE: &str = "NUL";
+#[cfg(not(windows))]
+const NULL_DEVICE: &str = "/dev/null";
 /// The calendar as the store keys it: account, source, then calendar.
 ///
 /// For the direct-backend sugar the source name is the protocol name.
 const COLLECTION: &str = "calendar/caldav/agenda";
+const PRESENTATION_CALENDAR: &str = "presentation";
+const PRESENTATION_COLLECTION: &str = "calendar/caldav/presentation";
 
 /// An event, addressed on the server by `<uid>.ics` (the same resource name
 /// the DAV adapter derives from a `UID`).
@@ -68,6 +76,7 @@ fn a_caldav_side_syncs_edits_and_retains_a_server_delete() {
         &config,
         format!(
             "[accounts.calendar]\n\
+             store.root = {store:?}\n\
              caldav.server = \"{DAV}/\"\n\
              caldav.auth.basic.username = \"{USER}\"\n\
              caldav.auth.basic.password.raw = \"{PASS}\"\n",
@@ -75,7 +84,7 @@ fn a_caldav_side_syncs_edits_and_retains_a_server_delete() {
     )
     .unwrap();
 
-    create_calendar(root);
+    create_calendar(root, CALENDAR);
     put(
         root,
         "event-1",
@@ -152,17 +161,91 @@ fn a_caldav_side_syncs_edits_and_retains_a_server_delete() {
     );
 }
 
+#[test]
+#[ignore = "requires a Radicale instance (./tests/radicale.sh) on :5232 and --ignored"]
+fn a_caldav_collection_keeps_its_presentation() {
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let root = tmp.path();
+    let state = root.join("state");
+    let store = state.join("neverest");
+    let config = root.join("config.toml");
+    fs::create_dir_all(&state).unwrap();
+
+    fs::write(
+        &config,
+        format!(
+            "[accounts.calendar]\n\
+             store.root = {store:?}\n\
+             caldav.server = \"{DAV}/\"\n\
+             caldav.auth.basic.username = \"{USER}\"\n\
+             caldav.auth.basic.password.raw = \"{PASS}\"\n",
+        ),
+    )
+    .unwrap();
+
+    create_calendar(root, PRESENTATION_CALENDAR);
+    set_calendar_presentation(root, PRESENTATION_CALENDAR, "#336699", "Work calendar");
+    neverest(&["init", "-a", "calendar"], &config, &state);
+    neverest(&["sync", "-a", "calendar"], &config, &state);
+
+    let collection = PimdirReader::open(&store)
+        .unwrap()
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|collection| collection.id == PRESENTATION_COLLECTION)
+        .expect("the CalDAV collection is in the store");
+    assert_eq!(collection.color.as_deref(), Some("#336699"));
+    assert_eq!(collection.description.as_deref(), Some("Work calendar"));
+
+    PimdirStore::open(&store)
+        .unwrap()
+        .set_collection_presentation(
+            PRESENTATION_COLLECTION,
+            Some("#336699"),
+            Some("Work calendar"),
+            Some(17),
+        )
+        .unwrap();
+
+    remove_calendar_color(root, PRESENTATION_CALENDAR);
+    neverest(&["sync", "-a", "calendar"], &config, &state);
+    let collection = PimdirReader::open(&store)
+        .unwrap()
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|collection| collection.id == PRESENTATION_COLLECTION)
+        .expect("the CalDAV collection remains in the store");
+    assert_eq!(collection.color, None);
+    assert_eq!(collection.description.as_deref(), Some("Work calendar"));
+    assert_eq!(collection.sort_order, Some(17));
+
+    remove_calendar_description(root, PRESENTATION_CALENDAR);
+    neverest(&["sync", "-a", "calendar"], &config, &state);
+    let collection = PimdirReader::open(&store)
+        .unwrap()
+        .list_collections()
+        .unwrap()
+        .into_iter()
+        .find(|collection| collection.id == PRESENTATION_COLLECTION)
+        .expect("the CalDAV collection remains in the store");
+    assert_eq!(collection.color, None);
+    assert_eq!(collection.description, None);
+    assert_eq!(collection.sort_order, Some(17));
+}
+
 /// Recreates the calendar on the server, so a run starts from an empty one
 /// whatever the previous run left behind.
 ///
 /// Radicale does not create a collection on a member write (it answers the PUT
 /// with a 409), and the container keeps its storage between runs, so the
 /// calendar is deleted and made again with an explicit `MKCALENDAR`.
-fn create_calendar(root: &Path) {
+fn create_calendar(root: &Path, calendar: &str) {
     let output = Command::new("curl")
-        .args(["-sS", "-o", "/dev/null", "-X", "DELETE"])
+        .args(["-sS", "-o", NULL_DEVICE, "-X", "DELETE"])
         .args(["-u", &format!("{USER}:{PASS}")])
-        .arg(format!("{DAV}/{USER}/{CALENDAR}/"))
+        .arg(format!("{DAV}/{USER}/{calendar}/"))
         .output()
         .expect("spawn curl delete calendar");
     assert!(output.status.success(), "DELETE of the calendar failed");
@@ -170,11 +253,13 @@ fn create_calendar(root: &Path) {
     let body = root.join("mkcalendar.xml");
     fs::write(
         &body,
-        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-         <C:mkcalendar xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
-         <D:set><D:prop>\
-         <D:displayname>agenda</D:displayname>\
-         </D:prop></D:set></C:mkcalendar>",
+        format!(
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+             <C:mkcalendar xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+             <D:set><D:prop>\
+             <D:displayname>{calendar}</D:displayname>\
+             </D:prop></D:set></C:mkcalendar>",
+        ),
     )
     .unwrap();
 
@@ -183,13 +268,64 @@ fn create_calendar(root: &Path) {
         .args(["-H", "Content-Type: application/xml; charset=utf-8"])
         .arg("--data-binary")
         .arg(format!("@{}", body.display()))
-        .arg(format!("{DAV}/{USER}/{CALENDAR}/"))
+        .arg(format!("{DAV}/{USER}/{calendar}/"))
         .output()
         .expect("spawn curl mkcalendar");
 
     assert!(
         output.status.success(),
-        "MKCALENDAR {CALENDAR} failed: {}",
+        "MKCALENDAR {calendar} failed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+}
+
+fn set_calendar_presentation(root: &Path, calendar: &str, color: &str, description: &str) {
+    patch_calendar(
+        root,
+        calendar,
+        &format!(
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\" xmlns:A=\"http://apple.com/ns/ical/\">\
+             <D:set><D:prop><A:calendar-color>{color}</A:calendar-color>\
+             <C:calendar-description>{description}</C:calendar-description></D:prop></D:set>\
+             </D:propertyupdate>",
+        ),
+    );
+}
+
+fn remove_calendar_color(root: &Path, calendar: &str) {
+    patch_calendar(
+        root,
+        calendar,
+        "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:A=\"http://apple.com/ns/ical/\">\
+         <D:remove><D:prop><A:calendar-color/></D:prop></D:remove>\
+         </D:propertyupdate>",
+    );
+}
+
+fn remove_calendar_description(root: &Path, calendar: &str) {
+    patch_calendar(
+        root,
+        calendar,
+        "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">\
+         <D:remove><D:prop><C:calendar-description/></D:prop></D:remove>\
+         </D:propertyupdate>",
+    );
+}
+
+fn patch_calendar(root: &Path, calendar: &str, body: &str) {
+    let file = root.join("calendar-presentation.xml");
+    fs::write(&file, body).unwrap();
+    let output = Command::new("curl")
+        .args(["-fsS", "-X", "PROPPATCH", "-u", &format!("{USER}:{PASS}")])
+        .args(["-H", "Content-Type: application/xml; charset=utf-8"])
+        .arg("--data-binary")
+        .arg(format!("@{}", file.display()))
+        .arg(format!("{DAV}/{USER}/{calendar}/"))
+        .output()
+        .expect("spawn curl proppatch");
+    assert!(
+        output.status.success(),
+        "PROPPATCH of the calendar failed: {}",
         String::from_utf8_lossy(&output.stderr),
     );
 }

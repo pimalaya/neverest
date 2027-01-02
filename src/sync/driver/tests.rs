@@ -152,6 +152,7 @@ fn listed(roles: &[(&str, Option<&str>)]) -> Vec<Collection> {
             unread: None,
             role: role.map(String::from),
             takes_tasks: None,
+            presentation: None,
         })
         .collect()
 }
@@ -2568,6 +2569,7 @@ fn an_events_only_calendar_refuses_a_task_before_it_is_queued() {
                 unread: None,
                 role: None,
                 takes_tasks,
+                presentation: None,
             })
             .collect()
     };
@@ -2622,6 +2624,7 @@ fn calendar(id: &str, takes_tasks: Option<bool>) -> Collection {
         unread: None,
         role: None,
         takes_tasks,
+        presentation: None,
     }
 }
 

@@ -147,6 +147,7 @@ struct PairFilters {
 pub(super) struct PairTaskless {
     previous: BTreeSet<String>,
     listed: BTreeSet<String>,
+    presented: BTreeSet<String>,
 }
 
 impl PairTaskless {
@@ -154,7 +155,21 @@ impl PairTaskless {
         Self {
             previous: state.taskless.get(source).cloned().unwrap_or_default(),
             listed: BTreeSet::new(),
+            presented: BTreeSet::new(),
         }
+    }
+
+    fn claim_presentation(
+        &mut self,
+        collection: &str,
+        presentation: Option<&CollectionPresentation>,
+    ) -> Option<CollectionPresentation> {
+        if self.presented.contains(collection) {
+            return None;
+        }
+        let presentation = presentation?.clone();
+        self.presented.insert(collection.to_owned());
+        Some(presentation)
     }
 }
 
@@ -181,6 +196,30 @@ pub(super) fn record_pair_listing(
     record_taskless(state, &namespace, &known);
 
     if !dry_run {
+        let sort_orders = match store.list_collections() {
+            Ok(collections) => Some(
+                collections
+                    .into_iter()
+                    .map(|collection| (collection.id, collection.sort_order))
+                    .collect::<HashMap<_, _>>(),
+            ),
+            Err(err) => {
+                warn!("cannot list collection sort orders: {err}");
+                None
+            }
+        };
+        if let Some(sort_orders) = sort_orders {
+            for collection in common {
+                let id = wire_name(&namespace, collection);
+                let presentation = first_presentation(id, &listings);
+                let Some(presentation) = taskless.claim_presentation(collection, presentation)
+                else {
+                    continue;
+                };
+                let sort_order = sort_orders.get(collection).copied().flatten();
+                declare_presentation(store, collection, &presentation, sort_order);
+            }
+        }
         register_listed(store, common);
         declaring.again(state);
     }
@@ -834,4 +873,70 @@ fn reconcile_side(
 /// Whether a side's sync changed anything, used to detect convergence.
 pub(super) fn moved(report: &PimdirSyncReport) -> bool {
     report.pulled > 0 || report.pushed > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{collection::CollectionPresentation, sync::state::AccountState};
+
+    use super::PairTaskless;
+
+    #[test]
+    fn the_first_endpoint_claims_presentation_for_the_run() {
+        let source = CollectionPresentation {
+            color: Some(String::from("#336699")),
+            description: None,
+        };
+        let target = CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: Some(String::from("Target")),
+        };
+        let mut taskless = PairTaskless::new(&AccountState::default(), "a");
+
+        assert_eq!(
+            taskless.claim_presentation("cal/a/agenda", Some(&source)),
+            Some(source.clone()),
+        );
+        assert_eq!(
+            taskless.claim_presentation("cal/a/agenda", Some(&target)),
+            None,
+        );
+    }
+
+    #[test]
+    fn an_unsupported_endpoint_does_not_claim_presentation() {
+        let target = CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: None,
+        };
+        let mut taskless = PairTaskless::new(&AccountState::default(), "a");
+
+        assert!(taskless.claim_presentation("cal/a/agenda", None).is_none());
+        assert_eq!(
+            taskless.claim_presentation("cal/a/agenda", Some(&target)),
+            Some(target),
+        );
+    }
+
+    #[test]
+    fn a_supported_endpoint_with_missing_values_still_claims_presentation() {
+        let source = CollectionPresentation {
+            color: None,
+            description: None,
+        };
+        let target = CollectionPresentation {
+            color: Some(String::from("#993366")),
+            description: None,
+        };
+        let mut taskless = PairTaskless::new(&AccountState::default(), "a");
+
+        assert_eq!(
+            taskless.claim_presentation("cal/a/agenda", Some(&source)),
+            Some(source),
+        );
+        assert_eq!(
+            taskless.claim_presentation("cal/a/agenda", Some(&target)),
+            None,
+        );
+    }
 }

@@ -383,6 +383,7 @@ impl ContactFolderWalk {
             unread: None,
             role: Some(String::from("default")),
             takes_tasks: None,
+            presentation: None,
         };
 
         Self {
@@ -417,6 +418,7 @@ fn push_folder(collections: &mut Vec<Collection>, folder: &MsgraphContactFolder)
         unread: None,
         role: None,
         takes_tasks: None,
+        presentation: None,
     });
 }
 

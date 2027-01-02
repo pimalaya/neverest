@@ -89,7 +89,7 @@ use crate::msgraph::client::GraphKind;
 use crate::{
     account::{Account, SourceAccount},
     client::{Client, Pool, Renamed, WrittenItem},
-    collection::Collection,
+    collection::{Collection, CollectionPresentation},
     config::{
         AccountConfig,
         filter::CollectionFilter,

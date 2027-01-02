@@ -480,6 +480,7 @@ impl GraphClient {
                 unread: None,
                 role: None,
                 takes_tasks: None,
+                presentation: None,
             })
             .collect())
     }

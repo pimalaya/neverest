@@ -118,6 +118,7 @@ impl GraphClient {
                     unread: None,
                     role: is_default.then(|| String::from("default")),
                     takes_tasks: None,
+                    presentation: None,
                 });
             }
 

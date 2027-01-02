@@ -41,4 +41,19 @@ pub struct Collection {
     /// takes any component, and for every other backend.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes_tasks: Option<bool>,
+    /// Backend-reported collection presentation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation: Option<CollectionPresentation>,
+}
+
+/// 集合展示信息
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionPresentation {
+    /// 集合颜色
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// 集合描述
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
